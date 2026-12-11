@@ -136,14 +136,22 @@ fn topbar_installed() -> bool {
     program_files().join(r"topbar\topbar.exe").is_file()
 }
 
-/// debloat.exe: установленный плагин или копия рядом с диспетчером (её кладёт установщик).
+/// debloat.exe: копия рядом с диспетчером (обновляется вместе с ним) или установленный плагин.
 fn debloat_exe() -> Option<PathBuf> {
     let near = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("debloat.exe")));
-    [Some(program_files().join(r"debloat\debloat.exe")), near].into_iter().flatten().find(|p| p.is_file())
+    [near, Some(program_files().join(r"debloat\debloat.exe"))].into_iter().flatten().find(|p| p.is_file())
 }
 
 fn debloat_applied(group: &str) -> bool {
     program_data().join("winrust-debloat").join(format!("undo-{group}.txt")).is_file()
+}
+
+fn svchost_already_merged() -> bool {
+    winrust_common::reg::get_dword(r"HKLM\SYSTEM\CurrentControlSet\Control", "SvcHostSplitThresholdInKB").is_some_and(|v| v >= 67_108_864)
+}
+
+fn svc_merge_active() -> bool {
+    debloat_applied("svcmerge") || svchost_already_merged()
 }
 
 pub fn state(id: Id, is_admin: bool) -> State {
@@ -157,7 +165,11 @@ pub fn state(id: Id, is_admin: bool) -> State {
     match id {
         Id::PresetLite => match debloat_exe() {
             None => State::Unavailable(t!("нет debloat.exe (переустановите диспетчер задач)", "no debloat.exe (reinstall the task manager)", ja: "debloat.exe がありません (タスク マネージャーを再インストールしてください)", pt: "sem debloat.exe (reinstale o gerenciador de tarefas)", zh: "找不到 debloat.exe（请重新安装任务管理器）").into()),
-            Some(_) => on(debloat_applied("lite") && debloat_applied("svcmerge") && debloat_applied("background") && (!topbar_installed() || (shell_blocked() && winrust_common::mem::auto_on()))),
+            Some(_) => on(debloat_applied("lite") && svc_merge_active() && debloat_applied("background") && (!topbar_installed() || (shell_blocked() && winrust_common::mem::auto_on()))),
+        },
+        Id::SvcMerge => match debloat_exe() {
+            None => State::Unavailable(t!("нет debloat.exe (переустановите диспетчер задач)", "no debloat.exe (reinstall the task manager)", ja: "debloat.exe がありません (タスク マネージャーを再インストールしてください)", pt: "sem debloat.exe (reinstale o gerenciador de tarefas)", zh: "找不到 debloat.exe（请重新安装任务管理器）").into()),
+            Some(_) => on(svc_merge_active()),
         },
         Id::Game | Id::Work | Id::DevPause => on(active_profile() == Some(id)),
         Id::MemNow => match winrust_common::mem::lists() {
@@ -249,6 +261,12 @@ fn run(id: Id, on: bool, donors: &[u32]) -> Result<String, String> {
             }
         }
         Id::Shell => shell_set(on),
+        Id::SvcMerge if on && !debloat_applied("svcmerge") && svchost_already_merged() => {
+            Ok(t!("уже объединено (система / ReviOS >= 64 ГБ)", "already merged (OS / ReviOS >= 64 GB)", id: "sudah digabung (OS / ReviOS >= 64 GB)").into())
+        }
+        Id::SvcMerge if !on && !debloat_applied("svcmerge") => {
+            Ok(t!("задано не WinRust (не трогаем)", "not set by WinRust (left untouched)", id: "bukan diset WinRust (tidak diubah)").into())
+        }
         _ => {
             let exe = debloat_exe().ok_or("debloat.exe")?;
             let g = id.debloat_group().unwrap();
