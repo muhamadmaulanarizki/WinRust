@@ -1218,6 +1218,11 @@ pub fn extract(archive: &Path, out: &Path, total: impl FnOnce(u64), step: impl F
 /// Only the entries under the given archive paths (files or folders, '/' separated): each lands in `out` under its own name,
 /// with the path above it cut off. Used to take a few things out of an archive that is browsed like a folder.
 pub fn extract_some(archive: &Path, names: &[String], out: &Path) -> Result<(), String> {
+    extract_some_with(archive, names, out, |_| {}, |_| true)
+}
+
+/// Like `extract_some`, reporting picked unpacked byte totals and streaming progress (`step` returning false cancels).
+pub fn extract_some_with(archive: &Path, names: &[String], out: &Path, total: impl FnOnce(u64), step: impl FnMut(u64) -> bool) -> Result<(), String> {
     let pick = |n: &str| {
         let n = n.replace('\\', "/");
         let n = n.trim_start_matches('/');
@@ -1227,17 +1232,17 @@ pub fn extract_some(archive: &Path, names: &[String], out: &Path) -> Result<(), 
             (n.trim_end_matches('/') == sel || n.starts_with(&format!("{sel}/"))).then(|| n[cut..].to_string())
         })
     };
-    extract_where(archive, out, pick, |_| {}, |_| true)
+    extract_where(archive, out, pick, total, step)
 }
 
 fn extract_where(archive: &Path, out: &Path, pick: impl Fn(&str) -> Option<String>, total: impl FnOnce(u64), mut step: impl FnMut(u64) -> bool) -> Result<(), String> {
     let mut f = fs::File::open(archive).map_err(|e| e.to_string())?;
     let entries = central_directory(&mut f).map_err(|e| e.to_string())?;
+    let picked: Vec<_> = entries.into_iter().filter_map(|e| pick(&e.name).map(|rel| (e, rel))).collect();
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
-    total(entries.iter().map(|e| e.usize).sum());
+    total(picked.iter().map(|(e, _)| e.usize).sum());
     let mut dirs = vec![];
-    for e in entries {
-        let Some(rel) = pick(&e.name) else { continue };
+    for (e, rel) in picked {
         let Some(path) = safe_path(out, &rel)? else { continue };
         if e.name.ends_with('/') || e.name.ends_with('\\') {
             fs::create_dir_all(&path).map_err(|x| format!("{}: {x}", e.name))?;

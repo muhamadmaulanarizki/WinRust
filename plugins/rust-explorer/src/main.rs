@@ -510,10 +510,11 @@ fn zip_menu(h: HWND, paths: &[PathBuf]) {
             Err(e) => warn(h, &e),
         },
         3 => {
-            // next to the archive, in a new folder named after it; no progress yet (shortcut: fire and forget)
             let (Some(parent), Some(stem)) = (arc.parent(), arc.file_stem()) else { return };
             let out = jobs::free_name(parent, &stem.to_string_lossy(), true);
-            std::thread::spawn(move || _ = zipx::extract_some(&arc, &names, &out));
+            if !jobs::unpack_some(h as isize, arc, names, out) {
+                warn(h, t!("Уже выполняется другая операция", "Another operation is already running", ja: "別の操作が実行中です", pt: "Outra operação já está em andamento", zh: "另一个操作正在运行中"));
+            }
         }
         _ => {}
     }
@@ -1087,10 +1088,12 @@ fn search(h: HWND, q: &str) {
     unsafe { SetWindowTextW(h, w(&searching).as_ptr()) };
     let hw = h as isize;
     std::thread::spawn(move || {
+        let stale = || GEN.load(std::sync::atomic::Ordering::Relaxed) != era;
         let mut rows = vec![];
         let mut more = String::new();
         let mut indexed = false;
         for d in 'A'..='Z' {
+            if stale() { return; }
             let Some(reply) = ask(d, &q_owned) else { continue };
             indexed = true;
             for line in reply.lines() {
@@ -1099,8 +1102,10 @@ fn search(h: HWND, q: &str) {
                 rows.push(row(line.to_string(), m.as_ref()));
             }
         }
+        if stale() { return; }
         if !indexed {
-            let (local, cut, flipped) = local_search(&dir, &q_owned);
+            let (local, cut, flipped) = local_search_until(&dir, &q_owned, stale);
+            if stale() { return; }
             if flipped { more = tf!(" для «{}»", " for \u{201C}{}\u{201D}", ja: "「{}」として", pt: " para \u{201C}{}\u{201D}", zh: "（按「{}」）", flip_layout(&q_owned)); }
             rows = local;
             if cut { more += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围"); }
@@ -1129,11 +1134,15 @@ fn flip_layout(q: &str) -> String {
 }
 
 /// Files and folders under `dir` whose name contains `q` (any case), as rows with absolute names. Walks breadth-first and
-/// stops after LOCAL_MAX hits or LOCAL_MS so a search from C:\ cannot hang the window. The same walk also matches `q` typed
-/// in the other keyboard layout; those hits are used only when `q` itself found nothing.
+/// stops after LOCAL_MAX hits, LOCAL_MS, or when `abort()` turns true so a search from C:\ cannot hang the window. The same walk
+/// also matches `q` typed in the other keyboard layout; those hits are used only when `q` itself found nothing.
 /// Returns (rows, stopped early, rows are for the other layout).
-/// shortcut: blocks the UI while it walks (up to LOCAL_MS); move to a thread if deeper searches are wanted.
+#[cfg(test)]
 fn local_search(dir: &Path, q: &str) -> (Vec<Row>, bool, bool) {
+    local_search_until(dir, q, || false)
+}
+
+fn local_search_until(dir: &Path, q: &str, abort: impl Fn() -> bool) -> (Vec<Row>, bool, bool) {
     const LOCAL_MAX: usize = 500;
     const LOCAL_MS: u128 = 1500;
     let (q, t0) = (q.to_lowercase(), std::time::Instant::now());
@@ -1142,7 +1151,7 @@ fn local_search(dir: &Path, q: &str) -> (Vec<Row>, bool, bool) {
     let mut cut = false;
     'walk: while let Some(d) = queue.pop_front() {
         for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            if out.len() >= LOCAL_MAX || t0.elapsed().as_millis() > LOCAL_MS { cut = true; break 'walk; }
+            if abort() || out.len() >= LOCAL_MAX || t0.elapsed().as_millis() > LOCAL_MS { cut = true; break 'walk; }
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() && !ft.is_symlink() { queue.push_back(e.path()); } // no junction loops
             let name = e.file_name().to_string_lossy().to_lowercase();

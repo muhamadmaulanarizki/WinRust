@@ -741,21 +741,65 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Saves a profile for a new network and connects. shortcut: only open and WPA/WPA2/WPA3 personal (password) networks; enterprise ones go to Windows settings.
+fn is_enterprise(auth: i32) -> bool {
+    matches!(auth, 3 | 6)
+}
+
+fn mask_prompt(input: &str, enterprise: bool) -> String {
+    if !enterprise {
+        return "•".repeat(input.chars().count());
+    }
+    match input.split_once(':') {
+        Some((user, pass)) => format!("{user}:{}", "•".repeat(pass.chars().count())),
+        None => input.to_string(),
+    }
+}
+
+fn parse_eap_creds(input: &str) -> Option<(&str, &str)> {
+    let (user, pass) = input.split_once(':')?;
+    (!user.is_empty() && !pass.is_empty()).then_some((user, pass))
+}
+
+fn eap_profile_xml(ssid: &str, auth_algo: i32) -> String {
+    let hex: String = ssid.as_bytes().iter().map(|b| format!("{b:02X}")).collect();
+    let name = esc(ssid);
+    let (auth, enc) = if auth_algo == 3 { ("WPA", "TKIP") } else { ("WPA2", "AES") };
+    format!(
+        r#"<?xml version="1.0"?><WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1"><name>{name}</name><SSIDConfig><SSID><hex>{hex}</hex><name>{name}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption><authentication>{auth}</authentication><encryption>{enc}</encryption><useOneX>true</useOneX></authEncryption><OneX xmlns="http://www.microsoft.com/networking/OneX/v1"><authMode>user</authMode><EAPConfig><EapHostConfig xmlns="http://www.microsoft.com/provisioning/EapHostConfig" xmlns:eapCommon="http://www.microsoft.com/provisioning/EapCommon" xmlns:baseEap="http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1"><EapMethod><eapCommon:Type>25</eapCommon:Type><eapCommon:AuthorId>0</eapCommon:AuthorId></EapMethod><Config xmlns:baseEap="http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1" xmlns:msPeap="http://www.microsoft.com/provisioning/MsPeapConnectionPropertiesV1" xmlns:msChapV2="http://www.microsoft.com/provisioning/MsChapV2ConnectionPropertiesV1"><baseEap:Eap><baseEap:Type>25</baseEap:Type><msPeap:EapType><msPeap:ServerValidation><msPeap:DisableUserPromptForServerValidation>true</msPeap:DisableUserPromptForServerValidation><msPeap:ServerNames></msPeap:ServerNames></msPeap:ServerValidation><msPeap:FastReconnect>true</msPeap:FastReconnect><msPeap:InnerEapOptional>false</msPeap:InnerEapOptional><baseEap:Eap><baseEap:Type>26</baseEap:Type><msChapV2:EapType><msChapV2:UseWinLogonCredentials>false</msChapV2:UseWinLogonCredentials></msChapV2:EapType></baseEap:Eap><msPeap:EnableQuarantineChecks>false</msPeap:EnableQuarantineChecks><msPeap:RequireCryptoBinding>false</msPeap:RequireCryptoBinding><msPeap:PeapExtensions/></msPeap:EapType></baseEap:Eap></Config></EapHostConfig></EAPConfig></OneX></security></MSM></WLANProfile>"#
+    )
+}
+
+fn eap_user_xml(user: &str, pass: &str) -> String {
+    let (domain, user) = user.split_once('\\').unwrap_or(("", user));
+    let (d, u, p) = (esc(domain), esc(user), esc(pass));
+    format!(
+        r#"<?xml version="1.0"?><EapHostUserCredentials xmlns="http://www.microsoft.com/provisioning/EapHostUserCredentials" xmlns:eapCommon="http://www.microsoft.com/provisioning/EapCommon" xmlns:baseEap="http://www.microsoft.com/provisioning/BaseEapMethodUserCredentials"><EapMethod><eapCommon:Type>25</eapCommon:Type><eapCommon:AuthorId>0</eapCommon:AuthorId></EapMethod><Credentials xmlns:eapUser="http://www.microsoft.com/provisioning/EapUserPropertiesV1" xmlns:baseEap="http://www.microsoft.com/provisioning/BaseEapUserPropertiesV1" xmlns:MsPeap="http://www.microsoft.com/provisioning/MsPeapUserPropertiesV1" xmlns:MsChapV2="http://www.microsoft.com/provisioning/MsChapV2UserPropertiesV1"><baseEap:Eap><baseEap:Type>25</baseEap:Type><MsPeap:EapType><baseEap:Eap><baseEap:Type>26</baseEap:Type><MsChapV2:EapType><MsChapV2:Username>{u}</MsChapV2:Username><MsChapV2:Password>{p}</MsChapV2:Password><MsChapV2:LogonDomain>{d}</MsChapV2:LogonDomain></MsChapV2:EapType></baseEap:Eap></MsPeap:EapType></baseEap:Eap></Credentials></EapHostUserCredentials>"#
+    )
+}
+
+/// Saves a profile for a new network (open, WPA/WPA2/WPA3 personal, or WPA/WPA2 Enterprise PEAP-MSCHAPv2) and connects.
 unsafe fn wifi_join(n: &Net, pass: &str) {
-    let (auth, key) = match n.auth {
-        1 => ("open", String::new()),
-        4 => ("WPAPSK", pass.into()),
-        7 => ("WPA2PSK", pass.into()),
-        _ => ("WPA3SAE", pass.into()),
-    };
-    let sec = if auth == "open" {
-        "<authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption>".to_string()
+    let (xml, eap_creds) = if is_enterprise(n.auth) {
+        let Some((u, p)) = parse_eap_creds(pass) else {
+            NOTE.set(t!("Введите логин:пароль", "Enter user:password", ja: "user:password の形式で入力してください", pt: "Digite usuário:senha", zh: "请输入 用户名:密码").into());
+            return;
+        };
+        (eap_profile_xml(&n.ssid, n.auth), Some(eap_user_xml(u, p)))
     } else {
-        format!("<authEncryption><authentication>{auth}</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>", esc(&key))
+        let (auth, key) = match n.auth {
+            1 => ("open", String::new()),
+            4 => ("WPAPSK", pass.into()),
+            7 => ("WPA2PSK", pass.into()),
+            _ => ("WPA3SAE", pass.into()),
+        };
+        let sec = if auth == "open" {
+            "<authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption>".to_string()
+        } else {
+            format!("<authEncryption><authentication>{auth}</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>", esc(&key))
+        };
+        let name = esc(&n.ssid);
+        (format!("<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{name}</name><SSIDConfig><SSID><name>{name}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security>{sec}</security></MSM></WLANProfile>"), None)
     };
-    let name = esc(&n.ssid);
-    let xml = format!("<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{name}</name><SSIDConfig><SSID><name>{name}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security>{sec}</security></MSM></WLANProfile>");
     let ssid = n.ssid.clone();
     let iface = n.g;
     let hw = FH.get() as isize;
@@ -764,10 +808,22 @@ unsafe fn wifi_join(n: &Net, pass: &str) {
         let x = wide(&xml);
         let mut reason = 0u32;
         let ok = with_iface(&iface, |h, g| WlanSetProfile(h, g, 0, x.as_ptr(), null(), 1, null_mut(), &mut reason) == 0).unwrap_or(false);
-        if ok {
+        let cred_ok = match (ok, eap_creds) {
+            (true, Some(creds)) => {
+                let mut uc = wide(&creds);
+                let res = with_iface(&iface, |h, g| WlanSetProfileEapXmlUserData(h, g, wide(&ssid).as_ptr(), 0, uc.as_ptr(), null()) == 0).unwrap_or(false);
+                uc.fill(0);
+                if !res {
+                    let _ = with_iface(&iface, |h, g| WlanDeleteProfile(h, g, wide(&ssid).as_ptr(), null()));
+                }
+                res
+            }
+            (res, _) => res,
+        };
+        if cred_ok {
             wifi_connect_sync(&ssid, &iface);
         } else {
-            *PENDING_NET_NOTE.lock().unwrap() = Some(t!("Не удалось сохранить сеть (неверный формат пароля?)", "Could not save the network (wrong password format?)", ja: "ネットワークを保存できませんでした (パスワードの形式が違いませんか?)", pt: "Não foi possível salvar a rede (formato de senha errado?)", zh: "无法保存网络（密码格式有误？）").into());
+            *PENDING_NET_NOTE.lock().unwrap() = Some(t!("Не удалось сохранить сеть (неверные данные?)", "Could not save the network (wrong credentials?)", ja: "ネットワークを保存できませんでした (資格情報や形式を確認してください)", pt: "Não foi possível salvar a rede (credenciais inválidas?)", zh: "无法保存网络（凭据或格式有误？）").into());
         }
         let res = fetch_nets(false);
         *PENDING_NETS.lock().unwrap() = Some(res);
@@ -1566,7 +1622,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 start_connecting(&ssid);
             } else if !secure {
                 NETS.with_borrow(|l| wifi_join(&l[i], ""));
-            } else if matches!(auth, 4 | 7 | 8 | 9) {
+            } else if matches!(auth, 3 | 4 | 6 | 7 | 8 | 9) {
                 PASS.set(Some((i, String::new())));
             } else {
                 open(&wide("ms-settings:network-wifi"));
@@ -1912,12 +1968,17 @@ unsafe fn paint(hw: HWND, k: Kind) {
             let rs = rects(k);
             let pass = PASS.with_borrow(|p| p.clone());
             if let Some((i, p)) = pass {
-                let name = NETS.with_borrow(|n| n.get(i).map(|n| n.ssid.clone()).unwrap_or_default());
+                let (name, ent) = NETS.with_borrow(|n| n.get(i).map(|n| (n.ssid.clone(), is_enterprise(n.auth))).unwrap_or_default());
                 SelectObject(dc, f_txt);
-                text(dc, &tf!("Пароль для «{name}»", "Password for “{name}”", ja: "「{name}」のパスワード", pt: "Senha de “{name}”", zh: "“{name}”的密码"), r(18, 62, w - 18, 84), pal().text, DT_LEFT);
+                let title = if ent {
+                    tf!("Логин для «{name}»", "Enterprise login for “{name}”", ja: "「{name}」のログイン", pt: "Login corporativo de “{name}”", zh: "“{name}”的企业登录")
+                } else {
+                    tf!("Пароль для «{name}»", "Password for “{name}”", ja: "「{name}」のパスワード", pt: "Senha de “{name}”", zh: "“{name}”的密码")
+                };
+                text(dc, &title, r(18, 62, w - 18, 84), pal().text, DT_LEFT);
                 fill(dc, r(16, 90, w - 16, 128), pal().accent, sc(10));
                 fill(dc, r(18, 92, w - 18, 126), card, sc(8));
-                let dots = "•".repeat(p.chars().count());
+                let dots = mask_prompt(&p, ent);
                 text(dc, &dots, r(30, 90, w - 30, 128), pal().text, DT_LEFT);
                 // a blinking caret after the dots
                 if now_ms() / 530 % 2 == 0 {
@@ -1929,7 +1990,12 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 }
                 BUSY.set(true);
                 SelectObject(dc, f_small);
-                text(dc, t!("Enter — подключиться · Esc — отмена", "Enter — connect · Esc — cancel", ja: "Enter — 接続 · Esc — キャンセル", pt: "Enter — conectar · Esc — cancelar", zh: "Enter — 连接 · Esc — 取消"), r(18, 136, w - 18, 156), pal().dim, DT_LEFT);
+                let hint = if ent {
+                    t!("логин:пароль (пусто = Настройки) · Enter — вход", "user:password (empty = Settings) · Enter — connect", ja: "user:password (空欄 = 設定) · Enter — 接続", pt: "usuário:senha (vazio = Configurações) · Enter — conectar", zh: "用户名:密码（留空=设置）· Enter — 连接")
+                } else {
+                    t!("Enter — подключиться · Esc — отмена", "Enter — connect · Esc — cancel", ja: "Enter — 接続 · Esc — キャンセル", pt: "Enter — conectar · Esc — cancelar", zh: "Enter — 连接 · Esc — 取消")
+                };
+                text(dc, hint, r(18, 136, w - 18, 156), pal().dim, DT_LEFT);
             } else {
                 let (rows, label, _) = wifi_rows();
                 let conn = CONN.with_borrow(|c| c.as_ref().map(|c| (c.q, c.phy, c.rx, c.tx)));
@@ -2442,7 +2508,13 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             } else if k == Kind::Wifi && PASS.with_borrow(|p| p.is_some()) {
                 if c == 13 {
                     if let Some((i, p)) = PASS.take() {
-                        NETS.with_borrow(|n| wifi_join(&n[i], &p));
+                        let ent = NETS.with_borrow(|n| n.get(i).is_some_and(|n| is_enterprise(n.auth)));
+                        if ent && p.is_empty() {
+                            open(&wide("ms-settings:network-wifi"));
+                            close();
+                            return 0;
+                        }
+                        NETS.with_borrow(|n| if let Some(net) = n.get(i) { wifi_join(net, &p); });
                     }
                 } else if let Some(p) = PASS.with_borrow_mut(|p| p.as_mut().map(|p| &mut p.1 as *mut String)) {
                     let p = &mut *p;
@@ -2591,5 +2663,34 @@ mod tile_tests {
         assert_eq!(moved(o, 0, 2), [1, 2, 0, 3, 4, 5, 6, 7, 8]);
         assert_eq!(moved(o, 8, 0), [8, 0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(moved(o, 4, 4), o);
+    }
+}
+
+#[cfg(test)]
+mod wifi_tests {
+    use super::*;
+
+    #[test]
+    fn enterprise_detection_and_masking() {
+        assert!(is_enterprise(3));
+        assert!(is_enterprise(6));
+        assert!(!is_enterprise(7));
+        assert_eq!(mask_prompt("secret", false), "••••••");
+        assert_eq!(mask_prompt("corp\\alice", true), "corp\\alice");
+        assert_eq!(mask_prompt("corp\\alice:pw12", true), "corp\\alice:••••");
+        assert_eq!(parse_eap_creds("alice"), None);
+        assert_eq!(parse_eap_creds(":pw"), None);
+        assert_eq!(parse_eap_creds("corp\\alice:s:ecret"), Some(("corp\\alice", "s:ecret")));
+    }
+
+    #[test]
+    fn enterprise_xml_escapes_and_splits_domain() {
+        let p = eap_profile_xml("Corp&Net", 6);
+        assert!(p.contains("<name>Corp&amp;Net</name>"));
+        assert!(p.contains("<authentication>WPA2</authentication><encryption>AES</encryption><useOneX>true</useOneX>"));
+        let u = eap_user_xml("ACME\\alice", "a<b&c");
+        assert!(u.contains("<MsChapV2:Username>alice</MsChapV2:Username>"));
+        assert!(u.contains("<MsChapV2:LogonDomain>ACME</MsChapV2:LogonDomain>"));
+        assert!(u.contains("<MsChapV2:Password>a&lt;b&amp;c</MsChapV2:Password>"));
     }
 }

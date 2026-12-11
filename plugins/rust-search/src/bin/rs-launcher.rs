@@ -131,7 +131,8 @@ struct St {
     y: i32,
     last: Option<Instant>,
     caret: bool,
-    all: bool, // Ctrl+A: the whole field is selected
+    cursor: usize,         // UTF-16 code unit offset of the caret
+    anchor: Option<usize>, // selection anchor when Shift/Ctrl+A selects a span
     mouse: (i32, i32),
     icons: HashMap<String, isize>,
     rename: Option<String>, // full path being renamed in the input box
@@ -244,7 +245,8 @@ unsafe fn show(h: HWND, run: bool) {
     };
     st(|s| {
         s.text.clear();
-        s.all = false;
+        s.cursor = 0;
+        s.anchor = None;
         s.run = run;
         // Run mode opens on the recent history; search starts empty
         (s.results, s.run_src) = if run { run::suggest("", &run::history(), &[]).into_iter().unzip() } else { (vec![], vec![]) };
@@ -700,15 +702,144 @@ fn row_at(y: i32) -> Option<usize> {
     })
 }
 
+fn sel_range(len: usize, cursor: usize, anchor: Option<usize>) -> Option<(usize, usize)> {
+    let c = cursor.min(len);
+    let a = anchor?.min(len);
+    (a != c).then(|| (a.min(c), a.max(c)))
+}
+
+fn prev_boundary(t: &[u16], i: usize) -> usize {
+    let i = i.min(t.len());
+    if i == 0 {
+        return 0;
+    }
+    let j = i - 1;
+    if j > 0 && (0xDC00..0xE000).contains(&t[j]) && (0xD800..0xDC00).contains(&t[j - 1]) {
+        j - 1
+    } else {
+        j
+    }
+}
+
+fn next_boundary(t: &[u16], i: usize) -> usize {
+    let i = i.min(t.len());
+    if i >= t.len() {
+        return t.len();
+    }
+    if (0xD800..0xDC00).contains(&t[i]) && i + 1 < t.len() && (0xDC00..0xE000).contains(&t[i + 1]) {
+        i + 2
+    } else {
+        i + 1
+    }
+}
+
+fn word_left(t: &[u16], mut i: usize) -> usize {
+    i = i.min(t.len());
+    while i > 0 && t[prev_boundary(t, i)] == 0x20 {
+        i = prev_boundary(t, i);
+    }
+    while i > 0 && t[prev_boundary(t, i)] != 0x20 {
+        i = prev_boundary(t, i);
+    }
+    i
+}
+
+fn word_right(t: &[u16], mut i: usize) -> usize {
+    i = i.min(t.len());
+    while i < t.len() && t[i] != 0x20 {
+        i = next_boundary(t, i);
+    }
+    while i < t.len() && t[i] == 0x20 {
+        i = next_boundary(t, i);
+    }
+    i
+}
+
+fn take_sel(t: &mut Vec<u16>, cursor: &mut usize, anchor: &mut Option<usize>) -> bool {
+    let Some((l, r)) = sel_range(t.len(), *cursor, *anchor) else {
+        *anchor = None;
+        return false;
+    };
+    t.drain(l..r);
+    *cursor = l;
+    *anchor = None;
+    true
+}
+
+fn insert_utf16(t: &mut Vec<u16>, cursor: &mut usize, anchor: &mut Option<usize>, units: &[u16]) {
+    take_sel(t, cursor, anchor);
+    let mut pos = (*cursor).min(t.len());
+    for &c in units {
+        if t.len() >= 200 {
+            break;
+        }
+        t.insert(pos, c);
+        pos += 1;
+    }
+    *cursor = pos;
+}
+
+fn backspace_edit(t: &mut Vec<u16>, cursor: &mut usize, anchor: &mut Option<usize>, word: bool) {
+    if !take_sel(t, cursor, anchor) {
+        let cur = (*cursor).min(t.len());
+        let to = if word { word_left(t, cur) } else { prev_boundary(t, cur) };
+        if to < cur {
+            t.drain(to..cur);
+            *cursor = to;
+        }
+    }
+}
+
+fn delete_edit(t: &mut Vec<u16>, cursor: &mut usize, anchor: &mut Option<usize>, word: bool) {
+    if !take_sel(t, cursor, anchor) {
+        let cur = (*cursor).min(t.len());
+        let to = if word { word_right(t, cur) } else { next_boundary(t, cur) };
+        if to > cur {
+            t.drain(cur..to);
+        }
+        *cursor = cur;
+    }
+}
+
+fn move_caret(t: &[u16], cursor: &mut usize, anchor: &mut Option<usize>, target: usize, select: bool) {
+    let target = target.min(t.len());
+    if select {
+        if anchor.is_none() {
+            *anchor = Some((*cursor).min(t.len()));
+        }
+        *cursor = target;
+        if *anchor == Some(*cursor) {
+            *anchor = None;
+        }
+    } else {
+        *cursor = target;
+        *anchor = None;
+    }
+}
+
+fn step_lr(t: &[u16], cursor: &mut usize, anchor: &mut Option<usize>, right: bool, word: bool, select: bool) {
+    if !select && !word {
+        if let Some((l, r)) = sel_range(t.len(), *cursor, *anchor) {
+            *cursor = if right { r } else { l };
+            *anchor = None;
+            return;
+        }
+    }
+    let cur = (*cursor).min(t.len());
+    let to = match (right, word) {
+        (false, false) => prev_boundary(t, cur),
+        (false, true) => word_left(t, cur),
+        (true, false) => next_boundary(t, cur),
+        (true, true) => word_right(t, cur),
+    };
+    move_caret(t, cursor, anchor, to, select);
+}
+
 unsafe fn on_char(h: HWND, c: u16) {
     if c >= 0x20 && c != 0x7f && st(|s| s.menu.is_none() && s.purge.is_none()) {
         st(|s| {
-            if std::mem::take(&mut s.all) {
-                s.text.clear(); // typing replaces the selection
-            }
-            if s.text.len() < 200 {
-                s.text.push(c);
-            }
+            insert_utf16(&mut s.text, &mut s.cursor, &mut s.anchor, &[c]);
+            s.caret = true;
         });
         text_changed(h);
     }
@@ -716,30 +847,13 @@ unsafe fn on_char(h: HWND, c: u16) {
 
 unsafe fn backspace(h: HWND, word: bool) {
     st(|s| {
-        let drop_one = |t: &mut Vec<u16>| {
-            if let Some(c) = t.pop() {
-                if (0xDC00..0xE000).contains(&c) {
-                    t.pop(); // second half of a surrogate pair
-                }
-            }
-        };
-        if std::mem::take(&mut s.all) {
-            s.text.clear();
-        } else {
-            drop_one(&mut s.text);
-        }
-        if word {
-            while s.text.last().is_some_and(|c| *c != 0x20) {
-                drop_one(&mut s.text);
-            }
-        }
+        backspace_edit(&mut s.text, &mut s.cursor, &mut s.anchor, word);
         s.caret = true;
     });
     text_changed(h);
 }
 
 unsafe fn text_changed(h: HWND) {
-    st(|s| s.all = false);
     QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst); // any answer still in flight is for older text
     if st(|s| s.rename.is_some()) {
         // editing a file name: the results must stay put
@@ -895,6 +1009,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 return 0;
             }
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+            let shift = GetKeyState(VK_SHIFT as i32) < 0;
             match wp as u16 {
                 VK_ESCAPE => {
                     if st(|s| s.rename.is_some()) { end_rename(h, None) } else { hide(h) }
@@ -906,23 +1021,98 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 VK_UP => move_sel(-1),
                 VK_NEXT => move_sel(MAX_ROWS as isize),
                 VK_PRIOR => move_sel(-(MAX_ROWS as isize)),
-                VK_BACK => backspace(h, ctrl),
-                // shortcut: no partial selection: copy/cut take the whole field (#289)
-                0x41 if ctrl => {
-                    st(|s| s.all = !s.text.is_empty());
+                VK_LEFT => {
+                    st(|s| {
+                        step_lr(&s.text, &mut s.cursor, &mut s.anchor, false, ctrl, shift);
+                        s.caret = true;
+                    });
+                    place_ime(h);
                     InvalidateRect(h, null(), 0);
                 }
-                VK_DELETE if st(|s| s.all) => backspace(h, false),
-                0x43 if ctrl => set_clip(&st(|s| String::from_utf16_lossy(&s.text))),
-                0x58 if ctrl => {
-                    set_clip(&st(|s| String::from_utf16_lossy(&std::mem::take(&mut s.text))));
+                VK_RIGHT => {
+                    st(|s| {
+                        step_lr(&s.text, &mut s.cursor, &mut s.anchor, true, ctrl, shift);
+                        s.caret = true;
+                    });
+                    place_ime(h);
+                    InvalidateRect(h, null(), 0);
+                }
+                VK_HOME => {
+                    st(|s| {
+                        move_caret(&s.text, &mut s.cursor, &mut s.anchor, 0, shift);
+                        s.caret = true;
+                    });
+                    place_ime(h);
+                    InvalidateRect(h, null(), 0);
+                }
+                VK_END => {
+                    st(|s| {
+                        let len = s.text.len();
+                        move_caret(&s.text, &mut s.cursor, &mut s.anchor, len, shift);
+                        s.caret = true;
+                    });
+                    place_ime(h);
+                    InvalidateRect(h, null(), 0);
+                }
+                VK_BACK => backspace(h, ctrl),
+                VK_DELETE => {
+                    st(|s| {
+                        delete_edit(&mut s.text, &mut s.cursor, &mut s.anchor, ctrl);
+                        s.caret = true;
+                    });
                     text_changed(h);
                 }
-                0x56 if ctrl => get_clip().lines().next().unwrap_or("").encode_utf16().for_each(|c| on_char(h, c)),
+                0x41 if ctrl => {
+                    st(|s| if !s.text.is_empty() {
+                        s.anchor = Some(0);
+                        s.cursor = s.text.len();
+                        s.caret = true;
+                    });
+                    place_ime(h);
+                    InvalidateRect(h, null(), 0);
+                }
+                0x43 if ctrl => set_clip(&st(|s| match sel_range(s.text.len(), s.cursor, s.anchor) {
+                    Some((l, r)) => String::from_utf16_lossy(&s.text[l..r]),
+                    None => String::from_utf16_lossy(&s.text),
+                })),
+                0x58 if ctrl => {
+                    let clip = st(|s| match sel_range(s.text.len(), s.cursor, s.anchor) {
+                        Some((l, r)) => {
+                            let cut = String::from_utf16_lossy(&s.text[l..r]);
+                            s.text.drain(l..r);
+                            s.cursor = l;
+                            s.anchor = None;
+                            s.caret = true;
+                            cut
+                        }
+                        None => {
+                            s.cursor = 0;
+                            s.anchor = None;
+                            s.caret = true;
+                            String::from_utf16_lossy(&std::mem::take(&mut s.text))
+                        }
+                    });
+                    set_clip(&clip);
+                    text_changed(h);
+                }
+                0x56 if ctrl => {
+                    let line = get_clip();
+                    let units: Vec<u16> = line.lines().next().unwrap_or("").encode_utf16().collect();
+                    st(|s| {
+                        insert_utf16(&mut s.text, &mut s.cursor, &mut s.anchor, &units);
+                        s.caret = true;
+                    });
+                    text_changed(h);
+                }
                 VK_TAB if st(|s| s.run) => {
                     // completes the input with the selected row (a folder row ends in \, so its entries show next)
                     if let Some(r) = st(|s| s.results.get(s.sel).cloned()) {
-                        st(|s| (s.text, s.caret) = (r.encode_utf16().collect(), true));
+                        st(|s| {
+                            s.text = r.encode_utf16().collect();
+                            s.cursor = s.text.len();
+                            s.anchor = None;
+                            s.caret = true;
+                        });
                         text_changed(h);
                     }
                 }
@@ -1187,7 +1377,8 @@ unsafe fn begin_rename(h: HWND, p: &str) {
         let name = p.rsplit('\\').next().unwrap_or(p);
         s.saved = std::mem::replace(&mut s.text, name.encode_utf16().collect());
         s.rename = Some(p.to_string());
-        s.all = false;
+        s.cursor = s.text.len();
+        s.anchor = None;
         s.caret = true;
     });
     InvalidateRect(h, null(), 0);
@@ -1201,7 +1392,8 @@ unsafe fn end_rename(h: HWND, renamed_to: Option<String>) {
             }
         }
         s.text = std::mem::take(&mut s.saved);
-        s.all = false;
+        s.cursor = s.text.len();
+        s.anchor = None;
     });
     InvalidateRect(h, null(), 0);
 }
@@ -1507,7 +1699,8 @@ struct View {
     total: usize,
     sel_f: f32,
     caret: bool,
-    all: bool,
+    cursor: usize,
+    sel: Option<(usize, usize)>,
     renaming: bool,
     menu: Option<(i32, i32, usize)>, // left, top, hot item
     menu_pinned: bool, // the menu's file is already in Start: item 3 reads "Remove from Start"
@@ -1670,18 +1863,25 @@ static ICONS_DONE: std::sync::Mutex<Vec<(String, isize)>> = std::sync::Mutex::ne
 /// then open under the typed text instead of at the card's corner, hidden by it (#138).
 unsafe fn place_ime(h: HWND) {
     use windows_sys::Win32::UI::Input::Ime::{CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow};
-    let (scale, font, text) = st(|s| (s.scale, s.fonts[F_INPUT], s.text.clone()));
+    let (scale, font, text, cursor) = st(|s| (s.scale, s.fonts[F_INPUT], s.text.clone(), s.cursor.min(s.text.len())));
     let p = |v: i32| (v as f32 * scale).round() as i32;
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
     let dc = GetDC(h);
     let old = SelectObject(dc, font as _);
-    let mut size: SIZE = zeroed();
-    GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size);
+    let (mut total, mut caret_sz): (SIZE, SIZE) = (zeroed(), zeroed());
+    if !text.is_empty() {
+        GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut total);
+    }
+    if cursor > 0 {
+        GetTextExtentPoint32W(dc, text.as_ptr(), cursor as i32, &mut caret_sz);
+    }
     SelectObject(dc, old);
     ReleaseDC(h, dc);
-    // the same spot draw() puts the caret: the end of the text, kept inside the input area
-    let x = (p(58) + size.cx + p(2)).min(rc.right - p(24));
+    let box_w = (rc.right - p(24) - p(58) - p(4)).max(0);
+    let overflow = if total.cx <= box_w || caret_sz.cx <= box_w { 0 } else { (caret_sz.cx - box_w).min(total.cx - box_w) };
+    // the same spot draw() puts the caret, kept inside the input area
+    let x = (p(58) - overflow + caret_sz.cx + p(2)).clamp(p(58), (rc.right - p(24)).max(p(58)));
     let (top, bottom) = (p(INPUT_H) / 2 - p(14), p(INPUT_H) / 2 + p(14));
     let imc = ImmGetContext(h);
     if imc.is_null() {
@@ -1748,7 +1948,8 @@ unsafe fn paint(h: HWND) {
         total: s.results.len(),
         sel_f: s.sel_f,
         caret: s.caret,
-        all: s.all,
+        cursor: s.cursor.min(s.text.len()),
+        sel: sel_range(s.text.len(), s.cursor, s.anchor),
         renaming: s.rename.is_some(),
         menu: s.menu.as_ref().map(|m| {
             let (l, t, ..) = menu_rect(s, m);
@@ -1835,19 +2036,29 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         let hint = if v.run { winrust_common::t!("Программа, папка, документ или сайт", "Type a program, folder, document or website", ja: "プログラム、フォルダー、ドキュメント、Web サイトを入力", pt: "Digite um programa, pasta, documento ou site", zh: "键入程序、文件夹、文档或网站") } else { winrust_common::t!("Файлы, приложения, команды  ·  mods — магазин модов", "Files, apps, commands  ·  mods opens the mod store", ja: "ファイル、アプリ、コマンド  ·  mods で MOD ストア", pt: "Arquivos, apps, comandos  ·  mods abre a loja de mods", zh: "文件、应用、命令  ·  输入 mods 打开模组商店") };
         text(dc, v.fonts[F_INPUT], c_faint(), area, hint, DT_SINGLELINE | DT_VCENTER);
     } else {
-        let mut size: SIZE = zeroed();
+        let extent = |n: usize| -> i32 {
+            let mut size: SIZE = zeroed();
+            if n > 0 {
+                GetTextExtentPoint32W(dc, v.text.as_ptr(), n.min(v.text.len()) as i32, &mut size);
+            }
+            size.cx
+        };
         let old = SelectObject(dc, v.fonts[F_INPUT] as _);
-        GetTextExtentPoint32W(dc, v.text.as_ptr(), v.text.len() as i32, &mut size);
-        SelectObject(dc, old);
-        let overflow = (size.cx - (area.right - area.left - p(4))).max(0); // keep the end (caret) in view
+        let total_w = extent(v.text.len());
+        let caret_x = extent(v.cursor);
+        let box_w = (area.right - area.left - p(4)).max(0);
+        let overflow = if total_w <= box_w || caret_x <= box_w { 0 } else { (caret_x - box_w).min(total_w - box_w) };
         let saved = SaveDC(dc);
         IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
-        if v.all {
-            fill(dc, area.left - overflow, mid - p(13), area.left - overflow + size.cx, mid + p(13), c_border());
+        if let Some((sl, sr)) = v.sel {
+            let (x0, x1) = (area.left - overflow + extent(sl), area.left - overflow + extent(sr));
+            fill(dc, x0, mid - p(13), x1, mid + p(13), c_border());
         }
+        SelectObject(dc, old);
         text(dc, v.fonts[F_INPUT], c_text(), RECT { left: area.left - overflow, ..area }, &shown, DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
         if v.caret {
-            fill(dc, area.left - overflow + size.cx + p(2), mid - p(13), area.left - overflow + size.cx + p(4), mid + p(13), c_accent());
+            let cx = area.left - overflow + caret_x;
+            fill(dc, cx + p(1), mid - p(13), cx + p(3), mid + p(13), c_accent());
         }
         RestoreDC(dc, saved);
     }
@@ -2050,5 +2261,40 @@ mod tests {
         assert_eq!(size_text(512), "512 B");
         assert_eq!(size_text(1536), "1.5 KB");
         assert_eq!(size_text(5 * 1_048_576), "5.0 MB");
+    }
+
+    #[test]
+    fn input_selection_and_caret_editing() {
+        let mut t: Vec<u16> = "hello world".encode_utf16().collect();
+        let mut cur = t.len();
+        let mut anc = None;
+
+        // Shift+Ctrl+Left selects "world", typing replaces just "world"
+        step_lr(&t, &mut cur, &mut anc, false, true, true);
+        assert_eq!(sel_range(t.len(), cur, anc), Some((6, 11)));
+        insert_utf16(&mut t, &mut cur, &mut anc, &"rust".encode_utf16().collect::<Vec<_>>());
+        assert_eq!(String::from_utf16_lossy(&t), "hello rust");
+        assert_eq!((cur, anc), (10, None));
+
+        // Left without Shift moves inside, Shift+Home selects prefix, Delete removes prefix
+        step_lr(&t, &mut cur, &mut anc, false, true, false); // to start of "rust" (6)
+        assert_eq!(cur, 6);
+        move_caret(&t, &mut cur, &mut anc, 0, true);
+        assert_eq!(sel_range(t.len(), cur, anc), Some((0, 6)));
+        delete_edit(&mut t, &mut cur, &mut anc, false);
+        assert_eq!(String::from_utf16_lossy(&t), "rust");
+        assert_eq!((cur, anc), (0, None));
+
+        // Surrogate pairs move as a single unit
+        let mut surf: Vec<u16> = "a🦀b".encode_utf16().collect();
+        let mut sc = surf.len();
+        let mut sa = None;
+        step_lr(&surf, &mut sc, &mut sa, false, false, false); // before 'b'
+        assert_eq!(sc, 3);
+        step_lr(&surf, &mut sc, &mut sa, false, false, true); // select surrogate pair
+        assert_eq!(sel_range(surf.len(), sc, sa), Some((1, 3)));
+        backspace_edit(&mut surf, &mut sc, &mut sa, false);
+        assert_eq!(String::from_utf16_lossy(&surf), "ab");
+        assert_eq!((sc, sa), (1, None));
     }
 }

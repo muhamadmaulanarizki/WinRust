@@ -428,6 +428,12 @@ fn shell_blocked() -> bool {
     SHELL_EXES.iter().all(|e| debugger(e).is_some_and(|d| ours(&d)))
 }
 
+fn kill_shell_proc(pid: u32) {
+    if !sys::kill(pid) {
+        let _ = Command::new("taskkill.exe").args(["/F", "/T", "/PID", &pid.to_string()]).creation_flags(0x0800_0000).output();
+    }
+}
+
 fn shell_set(on: bool) -> Result<String, String> {
     let mut n = 0;
     for exe in SHELL_EXES {
@@ -439,7 +445,7 @@ fn shell_set(on: bool) -> Result<String, String> {
             }
             let v = w(&noop_debugger());
             let rc = unsafe { RegSetKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), w("Debugger").as_ptr(), REG_SZ, v.as_ptr() as *const _, (v.len() * 2) as u32) };
-            processes().iter().filter(|p| p.1.eq_ignore_ascii_case(exe)).for_each(|p| { sys::kill(p.0); });
+            processes().iter().filter(|p| p.1.eq_ignore_ascii_case(exe)).for_each(|p| kill_shell_proc(p.0));
             rc
         } else if cur.as_deref().is_some_and(ours) {
             unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), w("Debugger").as_ptr()) }

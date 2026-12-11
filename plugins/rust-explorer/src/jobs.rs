@@ -332,6 +332,19 @@ pub fn extract(h: isize, archives: Vec<PathBuf>, dir: PathBuf) -> bool {
     })
 }
 
+/// Unpacks selected entries from a zip archive into `out` with status-line progress and cancel support.
+pub fn unpack_some(h: isize, archive: PathBuf, names: Vec<String>, out: PathBuf) -> bool {
+    let what = tf!("Распаковка {}", "Extracting {}", ja: "{} を展開中", pt: "Extraindo {}", zh: "正在解压 {}", archive.file_name().unwrap_or_default().to_string_lossy());
+    spawn(h, what, move |p| {
+        let r = crate::zipx::extract_some_with(&archive, &names, &out, |t| _ = p.total_bytes.fetch_add(t, Relaxed), |n| { p.bytes.fetch_add(n, Relaxed); !p.cancelled() });
+        if r.is_err() && p.cancelled() {
+            let _ = fs::remove_dir_all(&out);
+            return Ok(());
+        }
+        r.map_err(|e| format!("{}: {e}", archive.display()))
+    })
+}
+
 /// Entry names that would land outside `out` are refused (zip-slip).
 #[cfg(test)]
 fn extract_one(archive: &Path, out: &Path) -> Result<(), String> {
