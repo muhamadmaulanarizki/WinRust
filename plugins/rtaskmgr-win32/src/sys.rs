@@ -526,3 +526,23 @@ pub fn kill(pid: u32) -> bool {
     use winapi::um::{processthreadsapi::TerminateProcess, winnt::PROCESS_TERMINATE};
     with_proc(pid, PROCESS_TERMINATE, |h| unsafe { TerminateProcess(h, 1) != 0 }).unwrap_or(false)
 }
+
+/// Сбрасывает неиспользуемые страницы рабочего набора процесса (`EmptyWorkingSet`).
+pub fn trim_ws(pid: u32) -> bool {
+    use winapi::um::{psapi::EmptyWorkingSet, winnt::PROCESS_SET_QUOTA};
+    with_proc(pid, PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe { EmptyWorkingSet(h) != 0 }).unwrap_or(false)
+}
+
+/// PID процесса текущего активного окна (0, если нет).
+pub fn foreground_pid() -> u32 {
+    use winapi::um::winuser::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.is_null() {
+            return 0;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, &mut pid);
+        pid
+    }
+}

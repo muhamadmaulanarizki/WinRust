@@ -11,11 +11,11 @@ struct Counter(PDH_HCOUNTER);
 
 pub struct Perf {
     query: PDH_HQUERY,
-    disk_time: Option<Counter>,
+    disk_idle: Option<Counter>,
     disk_read: Option<Counter>,
     disk_write: Option<Counter>,
     disk_lat: Option<Counter>,
-    disk_time_a: Option<Counter>, // то же по каждому физическому диску (PhysicalDisk(*))
+    disk_idle_a: Option<Counter>, // по каждому физическому диску (PhysicalDisk(*))
     disk_read_a: Option<Counter>,
     disk_write_a: Option<Counter>,
     disk_lat_a: Option<Counter>,
@@ -105,11 +105,11 @@ impl Perf {
             };
             let p = Perf {
                 query,
-                disk_time: add(r"\PhysicalDisk(_Total)\% Disk Time"),
+                disk_idle: add(r"\PhysicalDisk(_Total)\% Idle Time"),
                 disk_read: add(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec"),
                 disk_write: add(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec"),
                 disk_lat: add(r"\PhysicalDisk(_Total)\Avg. Disk sec/Transfer"),
-                disk_time_a: add(r"\PhysicalDisk(*)\% Disk Time"),
+                disk_idle_a: add(r"\PhysicalDisk(*)\% Idle Time"),
                 disk_read_a: add(r"\PhysicalDisk(*)\Disk Read Bytes/sec"),
                 disk_write_a: add(r"\PhysicalDisk(*)\Disk Write Bytes/sec"),
                 disk_lat_a: add(r"\PhysicalDisk(*)\Avg. Disk sec/Transfer"),
@@ -131,16 +131,20 @@ impl Perf {
         }
     }
 
-    fn value(c: &Option<Counter>) -> f64 {
-        let Some(c) = c else { return 0.0 };
+    fn value_opt(c: &Option<Counter>) -> Option<f64> {
+        let c = c.as_ref()?;
         unsafe {
             let mut v: PDH_FMT_COUNTERVALUE = std::mem::zeroed();
-            if PdhGetFormattedCounterValue(c.0, PDH_FMT_DOUBLE, null_mut(), &mut v) == 0 && v.CStatus == 0 {
-                v.Anonymous.doubleValue
-            } else {
-                0.0
-            }
+            (PdhGetFormattedCounterValue(c.0, PDH_FMT_DOUBLE, null_mut(), &mut v) == 0 && v.CStatus == 0).then(|| v.Anonymous.doubleValue)
         }
+    }
+
+    fn value(c: &Option<Counter>) -> f64 {
+        Self::value_opt(c).unwrap_or(0.0)
+    }
+
+    fn active_from_idle(idle_pct: f64) -> f32 {
+        (100.0 - idle_pct).clamp(0.0, 100.0) as f32
     }
 
     /// Все экземпляры счётчика с подстановкой (*): (имя экземпляра, значение).
@@ -177,7 +181,7 @@ impl Perf {
     pub fn sample(&mut self) -> Sample {
         unsafe { PdhCollectQueryData(self.query) };
         let mut s = Sample {
-            disk_active: Self::value(&self.disk_time).clamp(0.0, 100.0) as f32,
+            disk_active: Self::value_opt(&self.disk_idle).map_or(0.0, Self::active_from_idle),
             disk_read: Self::value(&self.disk_read),
             disk_write: Self::value(&self.disk_write),
             disk_ms: (Self::value(&self.disk_lat) * 1000.0) as f32,
@@ -227,9 +231,9 @@ impl Perf {
         }
 
         // физические диски: экземпляры вида «0 C:» или «1 D: E:»
-        let (act, rd, wr, lat) = (Self::array(&self.disk_time_a), Self::array(&self.disk_read_a), Self::array(&self.disk_write_a), Self::array(&self.disk_lat_a));
+        let (idle, rd, wr, lat) = (Self::array(&self.disk_idle_a), Self::array(&self.disk_read_a), Self::array(&self.disk_write_a), Self::array(&self.disk_lat_a));
         let (rd, wr, lat): (HashMap<String, f64>, HashMap<String, f64>, HashMap<String, f64>) = (rd.into_iter().collect(), wr.into_iter().collect(), lat.into_iter().collect());
-        for (name, a) in act {
+        for (name, id) in idle {
             if name == "_Total" {
                 continue;
             }
@@ -238,7 +242,7 @@ impl Perf {
                 s.disks.push(DiskSample {
                     number,
                     letters: letters.to_string(),
-                    active: a.clamp(0.0, 100.0) as f32,
+                    active: Self::active_from_idle(id),
                     rd: rd.get(&name).copied().unwrap_or(0.0),
                     wr: wr.get(&name).copied().unwrap_or(0.0),
                     ms: (lat.get(&name).copied().unwrap_or(0.0) * 1000.0) as f32,
@@ -430,6 +434,13 @@ mod tests {
         assert_eq!(parse_luid("pid_4_luid_0x00000000_0x0000E4F8_phys_0_eng_0_engtype_3D"), Some((0xE4F8, 0)));
         assert_eq!(parse_luid("luid_0x00000001_0x0000F4C0_phys_0"), Some((0xF4C0, 1)));
         assert_eq!(parse_luid("no luid here"), None);
+    }
+
+    #[test]
+    fn idle_converts_to_active_clamped() {
+        assert_eq!(Perf::active_from_idle(97.5), 2.5);
+        assert_eq!(Perf::active_from_idle(105.0), 0.0);
+        assert_eq!(Perf::active_from_idle(-5.0), 100.0);
     }
 
     #[test]

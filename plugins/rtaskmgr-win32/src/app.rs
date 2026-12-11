@@ -99,6 +99,7 @@ pub enum Act {
     EndTree,
     Efficiency,
     Suspend(bool),
+    TrimWs,
     Prio(u32),
     Affinity(bool),
     OpenDir,
@@ -864,6 +865,7 @@ impl App {
                     MI::Item(t!("Режим эффективности", "Efficiency mode", ja: "効率モード", pt: "Modo de eficiência", zh: "能效模式"), Act::Efficiency),
                     MI::Item(t!("Приостановить", "Suspend", ja: "中断", pt: "Suspender", zh: "挂起"), Act::Suspend(true)),
                     MI::Item(t!("Возобновить", "Resume", ja: "再開", pt: "Retomar", zh: "继续"), Act::Suspend(false)),
+                    MI::Item(t!("Очистить рабочий набор (RAM)", "Trim working set (RAM)", ja: "ワーキング セットをトリム (RAM)", pt: "Liberar working set (RAM)", zh: "精简工作集 (RAM)", id: "Pangkas working set (RAM)"), Act::TrimWs),
                     MI::Sep,
                     MI::Sub(t!("Приоритет", "Priority", ja: "優先度", pt: "Prioridade", zh: "优先级"), sys::PRIORITIES.iter().map(|p| MI::Item(p.0, Act::Prio(p.1))).collect()),
                     MI::Sub(t!("Ядра процессора", "CPU cores", ja: "CPU コア", pt: "Núcleos da CPU", zh: "CPU 核心"), vec![MI::Item(t!("Все ядра", "All cores", ja: "すべてのコア", pt: "Todos os núcleos", zh: "所有核心"), Act::Affinity(false)), MI::Item(t!("Только половина ядер", "Half of the cores only", ja: "コアの半分のみ", pt: "Apenas metade dos núcleos", zh: "仅一半核心"), Act::Affinity(true))]),
@@ -1044,7 +1046,7 @@ impl App {
         if pids.is_empty() {
             return;
         }
-        if matches!(act, Act::EndTask | Act::EndTree | Act::Suspend(true)) {
+        if matches!(act, Act::EndTask | Act::EndTree | Act::Suspend(true) | Act::TrimWs) {
             let d = self.data.borrow();
             let total = pids.len();
             pids.retain(|&p| d.sys.process(sysinfo::Pid::from_u32(p)).is_none_or(|x| !CRITICAL.contains(&x.name().to_string_lossy().to_lowercase().as_str())));
@@ -1083,10 +1085,19 @@ impl App {
                 {
                     let mut d = self.data.borrow_mut();
                     for p in &ok {
-                        if on { d.suspended.insert(*p) } else { d.suspended.remove(p) };
+                        if on {
+                            d.suspended.insert(*p);
+                            let _ = sys::trim_ws(*p);
+                        } else {
+                            d.suspended.remove(p);
+                        }
                     }
                 }
                 report(if on { t!("Приостановка", "Suspending", ja: "中断中", pt: "Suspendendo", zh: "正在挂起") } else { t!("Возобновление", "Resuming", ja: "再開中", pt: "Retomando", zh: "正在继续") }, ok.len());
+            }
+            Act::TrimWs => {
+                let ok = pids.iter().filter(|&&p| p != std::process::id() && sys::trim_ws(p)).count();
+                report(t!("Очистка памяти", "Trimming memory", ja: "メモリをトリム", pt: "Liberando memória", zh: "精简内存", id: "Pemangkasan memori"), ok);
             }
             Act::Efficiency => {
                 let on = !pids.iter().all(|p| self.data.borrow().efficiency.contains(p));

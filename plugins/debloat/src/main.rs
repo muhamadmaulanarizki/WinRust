@@ -159,8 +159,22 @@ fn lite_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
         (r"HKCU\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1, t!("запрет фоновой работы всех UWP-приложений", "disable all UWP background apps", id: "matikan semua aplikasi UWP di latar belakang")),
         (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, t!("отключить веб-поиск Bing в меню", "disable Bing web search", id: "matikan pencarian web Bing")),
         (r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", 10, t!("меньше резерва CPU под фон (20% -> 10%)", "lower background CPU reservation (20% -> 10%)", id: "turunkan reservasi CPU latar belakang (20% -> 10%)")),
-        (r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "DisablePagingExecutive", 1, t!("держать драйверы и ядро в RAM", "keep kernel and drivers in RAM", id: "simpan kernel dan driver di RAM")),
     ]
+}
+
+fn svchost_split_threshold_kb(total_ram_bytes: u64) -> u32 {
+    let kb = (total_ram_bytes / 1024).min(u32::MAX as u64) as u32;
+    kb.max(67_108_864)
+}
+
+fn svc_merge_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
+    let kb = svchost_split_threshold_kb(winrust_common::mem::total_ram());
+    vec![(
+        r"HKLM\SYSTEM\CurrentControlSet\Control",
+        "SvcHostSplitThresholdInKB",
+        kb,
+        t!("объединить процессы svchost (после перезагрузки)", "merge svchost processes (after reboot)", id: "gabungkan proses svchost (setelah restart)"),
+    )]
 }
 
 const DEF_PROCS: &[&str] = &["cargo.exe", "rustc.exe"];
@@ -209,6 +223,7 @@ enum Group {
     Background,
     Vbs,
     Lite,
+    SvcMerge,
 }
 
 impl Group {
@@ -221,6 +236,7 @@ impl Group {
             "background" => Group::Background,
             "vbs" => Group::Vbs,
             "lite" => Group::Lite,
+            "svcmerge" => Group::SvcMerge,
             _ => return None,
         })
     }
@@ -234,6 +250,7 @@ impl Group {
             Group::Background => "undo-background.txt",
             Group::Vbs => "undo-vbs.txt",
             Group::Lite => "undo-lite.txt",
+            Group::SvcMerge => "undo-svcmerge.txt",
         }
     }
 }
@@ -396,6 +413,7 @@ fn plan(g: Group) {
         Group::Background => (vec![], bg_regs()),
         Group::Vbs => (vec![], vbs_regs()),
         Group::Lite => (lite_services(), lite_regs()),
+        Group::SvcMerge => (vec![], svc_merge_regs()),
         _ => (vec![], vec![]),
     };
     for (svc, why) in svcs {
@@ -594,6 +612,7 @@ fn apply(g: Group) -> Result<(), String> {
         Group::Background => apply_regs(&bg_regs(), &mut log)?,
         Group::Vbs => apply_regs(&vbs_regs(), &mut log)?,
         Group::Lite => apply_services(&lite_services(), &mut log)? + apply_regs(&lite_regs(), &mut log)?,
+        Group::SvcMerge => apply_regs(&svc_merge_regs(), &mut log)?,
     };
     drop(log);
     // nothing was changed (all skipped): no undo file, so the group does not show as applied
@@ -772,7 +791,7 @@ fn main() {
         Some(g) => match Group::parse(g) {
             Some(g) => g,
             None => {
-                eprintln!("{}", tf!("неизвестная группа '{g}' (updaters, defender, ntfs, dns, background, vbs, lite)", "unknown group '{g}' (updaters, defender, ntfs, dns, background, vbs, lite)", ja: "不明なグループ '{g}' (updaters、defender、ntfs、dns、background、vbs、lite)", pt: "grupo desconhecido '{g}' (updaters, defender, ntfs, dns, background, vbs, lite)", zh: "未知的组 '{g}'（updaters、defender、ntfs、dns、background、vbs、lite）", id: "grup tidak dikenal '{g}' (updaters, defender, ntfs, dns, background, vbs, lite)"));
+                eprintln!("{}", tf!("неизвестная группа '{g}' (updaters, defender, ntfs, dns, background, vbs, lite, svcmerge)", "unknown group '{g}' (updaters, defender, ntfs, dns, background, vbs, lite, svcmerge)", ja: "不明なグループ '{g}' (updaters、defender、ntfs、dns、background、vbs、lite、svcmerge)", pt: "grupo desconhecido '{g}' (updaters, defender, ntfs, dns, background, vbs, lite, svcmerge)", zh: "未知的组 '{g}'（updaters、defender、ntfs、dns、background、vbs、lite、svcmerge）", id: "grup tidak dikenal '{g}' (updaters, defender, ntfs, dns, background, vbs, lite, svcmerge)"));
                 std::process::exit(2);
             }
         },
@@ -911,7 +930,7 @@ mod tests {
     #[test]
     fn every_registry_item_is_hkcu_or_hklm_and_unique() {
         let mut seen = std::collections::HashSet::new();
-        for (k, v, _, _) in regs().into_iter().chain(ntfs_regs()).chain(bg_regs()).chain(vbs_regs()).chain(lite_regs()) {
+        for (k, v, _, _) in regs().into_iter().chain(ntfs_regs()).chain(bg_regs()).chain(vbs_regs()).chain(lite_regs()).chain(svc_merge_regs()) {
             assert!(k.starts_with("HKLM\\") || k.starts_with("HKCU\\"), "{k}");
             assert!(seen.insert((k, v)), "duplicate {k} {v}");
         }
@@ -954,9 +973,15 @@ mod tests {
 
     #[test]
     fn groups_parse_and_have_own_files() {
-        let gs = ["updaters", "defender", "ntfs", "dns", "background", "vbs", "lite"].map(|g| Group::parse(g).unwrap());
+        let gs = ["updaters", "defender", "ntfs", "dns", "background", "vbs", "lite", "svcmerge"].map(|g| Group::parse(g).unwrap());
         let files: std::collections::HashSet<_> = gs.iter().map(|g| g.file()).chain([Group::Base.file()]).collect();
-        assert_eq!(files.len(), 8);
+        assert_eq!(files.len(), 9);
         assert_eq!(Group::parse("x"), None);
+    }
+
+    #[test]
+    fn svchost_split_threshold_respects_floor_and_ram() {
+        assert_eq!(svchost_split_threshold_kb(16 * 1024 * 1024 * 1024), 67_108_864);
+        assert_eq!(svchost_split_threshold_kb(128 * 1024 * 1024 * 1024), 128 * 1024 * 1024);
     }
 }
