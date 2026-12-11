@@ -92,8 +92,8 @@ fn parse(out: &str) -> Vec<Item> {
 }
 
 fn found() -> Result<Vec<Item>, String> {
-    let (ok, out) = ps(r#"Get-AppxPackage -AllUsers | ForEach-Object { "appx|$($_.PackageFullName)|$($_.Name)|$($_.NonRemovable)" }; Get-AppxProvisionedPackage -Online | ForEach-Object { "prov|$($_.PackageName)|$($_.DisplayName)" }"#);
-    if !ok && out.trim().is_empty() {
+    let (ok, out) = ps(r#"$ErrorActionPreference = 'Stop'; Get-AppxPackage -AllUsers | ForEach-Object { "appx|$($_.PackageFullName)|$($_.Name)|$($_.NonRemovable)" }; Get-AppxProvisionedPackage -Online | ForEach-Object { "prov|$($_.PackageName)|$($_.DisplayName)" }"#);
+    if !ok {
         return Err(t!("не удалось получить список приложений (нужны права администратора)", "cannot list apps (run as administrator)", ja: "アプリの一覧を取得できません (管理者として実行してください)", pt: "não foi possível listar os aplicativos (execute como administrador)", zh: "无法列出应用（请以管理员身份运行）").into());
     }
     Ok(parse(&out))

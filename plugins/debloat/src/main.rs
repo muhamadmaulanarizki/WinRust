@@ -502,12 +502,6 @@ fn apply_defender(log: &mut Log) -> Result<u32, String> {
         println!("{}", t!("пропуск новых исключений нет", "skip   nothing new to exclude", ja: "スキップ 新しく除外するものはありません", pt: "ignorar nada novo para excluir", zh: "跳过   没有新的排除项"));
         return Ok(0);
     }
-    for p in &paths {
-        log.line(&format!("mpx|path|{p}"))?;
-    }
-    for p in &procs {
-        log.line(&format!("mpx|proc|{p}"))?;
-    }
     let list = |v: &[&str]| v.iter().map(|s| psq(s)).collect::<Vec<_>>().join(",");
     let mut cmd = "Add-MpPreference -ErrorAction Stop".to_string();
     if !paths.is_empty() {
@@ -517,6 +511,14 @@ fn apply_defender(log: &mut Log) -> Result<u32, String> {
         cmd += &format!(" -ExclusionProcess {}", list(&procs));
     }
     let ok = ps(&cmd).0;
+    if ok {
+        for p in &paths {
+            log.line(&format!("mpx|path|{p}"))?;
+        }
+        for p in &procs {
+            log.line(&format!("mpx|proc|{p}"))?;
+        }
+    }
     for p in paths.iter().map(String::as_str).chain(procs.iter().copied()) {
         println!("{}", tf!("{0}  исключить {1}", "{0}  exclude {1}", ja: "{0}  除外 {1}", pt: "{0}  excluir {1}", zh: "{0}  排除 {1}", done(ok), p));
     }
@@ -530,9 +532,11 @@ fn apply_dns(log: &mut Log) -> Result<u32, String> {
         println!("{}", t!("пропуск hosts: блок уже на месте", "skip   hosts: the block is already there", ja: "スキップ hosts: ブロックはすでにあります", pt: "ignorar hosts: o bloco já está lá", zh: "跳过   hosts：该区块已存在"));
         return Ok(0);
     }
-    log.line("hosts|block")?;
     let new = format!("{}\r\n\r\n{}", text.trim_end_matches(['\r', '\n']), hosts_block());
     let ok = fs::write(&path, new.trim_start_matches(['\r', '\n'])).is_ok();
+    if ok {
+        log.line("hosts|block")?;
+    }
     let _ = run("ipconfig.exe", &["/flushdns"]);
     println!("{}", tf!("{0}  hosts: заблокировано доменов: {1}", "{0}  hosts: {1} domains blocked", ja: "{0}  hosts: {1} 個のドメインをブロックしました", pt: "{0}  hosts: {1} domínios bloqueados", zh: "{0}  hosts：已拦截 {1} 个域名", done(ok), BLOCK.len()));
     Ok(!ok as u32)

@@ -126,7 +126,10 @@ fn fixed_drives() -> Vec<char> {
     ('A'..='Z').filter(|c| mask & (1 << (*c as u8 - b'A')) != 0 && unsafe { GetDriveTypeW(wide(&format!("{c}:\\")).as_ptr()) } == DRIVE_FIXED).collect()
 }
 
+static SCAN_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 fn rescan(hwnd: HWND, drive: char) {
+    let token = SCAN_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     APP.with_borrow_mut(|a| {
         (a.tree, a.drive, a.cur, a.hot, a.cells) = (None, drive, ROOT, None, vec![]);
         a.status = tf!("Чтение MFT диска {drive}: ...", "Reading the MFT of {drive}: ...", ja: "ドライブ {drive}: の MFT を読み込んでいます...", pt: "Lendo a MFT de {drive}: ...", zh: "正在读取 {drive}: 的 MFT…");
@@ -135,7 +138,7 @@ fn rescan(hwnd: HWND, drive: char) {
     let h = hwnd as isize;
     std::thread::spawn(move || {
         let r: Result<Tree, String> = scan(drive).map(build);
-        unsafe { PostMessageW(h as HWND, WM_DONE, 0, Box::into_raw(Box::new(r)) as isize) };
+        unsafe { PostMessageW(h as HWND, WM_DONE, token as usize, Box::into_raw(Box::new(r)) as isize) };
     });
 }
 
@@ -246,14 +249,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_ERASEBKGND => 1,
             WM_DONE => {
-                match *Box::from_raw(lp as *mut Result<Tree, String>) {
-                    Ok(t) => APP.with_borrow_mut(|a| {
-                        a.status = String::new();
-                        a.tree = Some(t);
-                    }),
-                    Err(e) => APP.with_borrow_mut(|a| a.status = e),
+                let res = *Box::from_raw(lp as *mut Result<Tree, String>);
+                if wp as u32 == SCAN_GEN.load(std::sync::atomic::Ordering::Relaxed) {
+                    match res {
+                        Ok(t) => APP.with_borrow_mut(|a| {
+                            a.status = String::new();
+                            a.tree = Some(t);
+                        }),
+                        Err(e) => APP.with_borrow_mut(|a| a.status = e),
+                    }
+                    InvalidateRect(hwnd, null(), 0);
                 }
-                InvalidateRect(hwnd, null(), 0);
                 0
             }
             WM_MOUSEMOVE => {
@@ -268,13 +274,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_LBUTTONDOWN => {
+                let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
                 let act = APP.with_borrow_mut(|a| {
-                    let id = a.hot.and_then(|n| a.cells.get(n))?.1;
+                    let n = a.cells.iter().position(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+                    let id = n.and_then(|n| a.cells.get(n))?.1;
                     let t = a.tree.as_ref()?;
                     if t.recs[&id].dir {
-                        let p = None;
                         (a.cur, a.hot) = (id, None);
-                        p
+                        None
                     } else {
                         Some(path_of(&t.recs, id, a.drive).0)
                     }
@@ -308,6 +315,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_DESTROY => {
+                let f = APP.with_borrow_mut(|a| std::mem::replace(&mut a.font, 0));
+                if f != 0 {
+                    DeleteObject(f as _);
+                }
                 PostQuitMessage(0);
                 0
             }

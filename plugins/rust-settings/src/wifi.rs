@@ -218,10 +218,16 @@ pub fn radio() -> Option<(bool, bool)> {
 pub fn set_radio(on: bool) {
     std::thread::spawn(move || {
         use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+        use windows::Win32::{Foundation::{S_FALSE, S_OK}, System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize}};
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let _ = Radio::RequestAccessAsync().and_then(|a| a.join());
-        let Ok(radios) = Radio::GetRadiosAsync().and_then(|a| a.join()) else { return };
-        for r in radios.into_iter().filter(|r| r.Kind().is_ok_and(|k| k == RadioKind::WiFi)) {
-            let _ = r.SetStateAsync(if on { RadioState::On } else { RadioState::Off }).and_then(|a| a.join());
+        if let Ok(radios) = Radio::GetRadiosAsync().and_then(|a| a.join()) {
+            for r in radios.into_iter().filter(|r| r.Kind().is_ok_and(|k| k == RadioKind::WiFi)) {
+                let _ = r.SetStateAsync(if on { RadioState::On } else { RadioState::Off }).and_then(|a| a.join());
+            }
+        }
+        if hr == S_OK || hr == S_FALSE {
+            unsafe { CoUninitialize() };
         }
     });
 }

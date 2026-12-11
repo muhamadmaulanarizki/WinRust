@@ -59,13 +59,35 @@ pub(crate) fn card_at(rects: &[RECT], x: i32, y: i32) -> Option<usize> {
 thread_local! {
     // Each popup owns copies of its icons until it is relaid out or closed.
     static CARD_ICONS: RefCell<HashMap<usize, Vec<HICON>>> = RefCell::new(HashMap::new());
+    static CARD_EXE_ICONS: RefCell<HashMap<String, HICON>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) unsafe fn clear_cache() {
+    CARD_EXE_ICONS.with_borrow_mut(|m| {
+        for ic in m.values() {
+            if !ic.is_null() { DestroyIcon(*ic); }
+        }
+        m.clear();
+    });
 }
 
 unsafe fn load_card_icon(w: HWND) -> HICON {
     let exe = exe_of(w);
     // Generic hosts represent many unrelated applications; preserve the window's icon.
-    let shell_icon = if exe.is_empty() || is_host(&exe) { null_mut() } else { item_icon(&exe, sc(48)) };
-    if !shell_icon.is_null() { return shell_icon; }
+    if !exe.is_empty() && !is_host(&exe) {
+        let cached = CARD_EXE_ICONS.with_borrow_mut(|m| {
+            if let Some(&ic) = m.get(&exe) {
+                ic
+            } else {
+                let ic = item_icon(&exe, sc(48));
+                m.insert(exe, ic);
+                ic
+            }
+        });
+        if !cached.is_null() {
+            return CopyIcon(cached);
+        }
+    }
     let window_icon = icon_of(w);
     if window_icon.is_null() { null_mut() } else { CopyIcon(window_icon) }
 }

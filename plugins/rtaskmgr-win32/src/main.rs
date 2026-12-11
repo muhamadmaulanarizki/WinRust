@@ -271,6 +271,11 @@ fn main() {
                 a.on_lbutton_up();
                 None
             }
+            0x0215 => { // WM_CAPTURECHANGED
+                a.ui.borrow_mut().drag = None;
+                a.invalidate();
+                None
+            }
             WM_RBUTTONUP => {
                 let (x, y) = xy(l);
                 a.on_rbutton_up(hwnd, x, y);

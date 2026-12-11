@@ -161,23 +161,46 @@ fn mpath(drive: char) -> PathBuf {
 
 /// Closes the quarantine folder to everyone but administrators and SYSTEM (inherited from a drive root, users could edit it).
 // shortcut: a folder a user created before rs-du ever ran stays owned by them; the trusted list above keeps that harmless.
+fn on_drive(p: &Path, drive: char) -> bool {
+    p.to_string_lossy().chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&drive))
+}
+
 fn lock(root: &Path) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| { let _ = std::process::Command::new("icacls").arg(root).args(["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "/Q"]).output(); });
+    static LOCKED: std::sync::Mutex<[bool; 26]> = std::sync::Mutex::new([false; 26]);
+    let idx = root.to_string_lossy().chars().next().and_then(|c| {
+        let u = c.to_ascii_uppercase();
+        u.is_ascii_uppercase().then_some((u as u8 - b'A') as usize)
+    });
+    if let Some(i) = idx {
+        let mut guard = LOCKED.lock().unwrap();
+        if guard[i] {
+            return;
+        }
+        guard[i] = true;
+    }
+    let _ = std::process::Command::new("icacls").arg(root).args(["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "/Q"]).output();
 }
 
 fn quarantine(p: &Path, stamp: u64, n: usize) -> bool {
-    let drive = p.to_string_lossy().chars().next().unwrap_or('C');
+    let drive = p.to_string_lossy().chars().next().unwrap_or('C').to_ascii_uppercase();
     let root = qroot(drive);
     let dir = root.join(stamp.to_string());
     let to = dir.join(format!("{n}_{}", p.file_name().unwrap_or_default().to_string_lossy()));
-    let made = fs::create_dir_all(&dir).is_ok();
-    if made { lock(&root); }
-    let ok = made && fs::rename(p, &to).is_ok();
-    if ok && let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).open(mpath(drive)) {
-        let _ = writeln!(f, "{stamp}\t{}\t{}", p.display(), to.display());
+    if fs::create_dir_all(&dir).is_err() {
+        return false;
     }
-    ok
+    lock(&root);
+    let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).open(mpath(drive)) else {
+        return false;
+    };
+    if fs::rename(p, &to).is_err() {
+        return false;
+    }
+    if writeln!(f, "{stamp}\t{}\t{}", p.display(), to.display()).is_err() {
+        let _ = fs::rename(&to, p);
+        return false;
+    }
+    true
 }
 
 type Row = (u64, PathBuf, PathBuf); // (when, original path, quarantined path)
@@ -240,12 +263,12 @@ pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, app
     let (proj, pb) = projects(recs, tot, drive);
     items.push(Item { risk: Risk::Rebuild, how: How::Remove, label: t!("Папки сборки проектов (target, node_modules)", "Project build folders (target, node_modules)", ja: "プロジェクトのビルド フォルダー (target、node_modules)", pt: "Pastas de compilação de projetos (target, node_modules)", zh: "项目构建文件夹（target、node_modules）").into(), note: t!("Пересоберутся при следующей сборке или npm install.", "They are rebuilt on the next build or npm install.", ja: "次回のビルドまたは npm install で再作成されます。", pt: "São recriadas na próxima compilação ou npm install.", zh: "会在下次构建或 npm install 时重新生成。"), paths: proj, bytes: pb });
     items.push(Item { risk: Risk::Ask, how: How::Wipe, label: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站").into(), note: t!("Файлы, которые вы уже удалили.", "Files you have already deleted.", ja: "すでに削除したファイルです。", pt: "Arquivos que você já excluiu.", zh: "你已经删除的文件。"), paths: vec![PathBuf::from(format!("{drive}:\\$Recycle.Bin"))], bytes: 0 }); // per-user subfolders need admin
-    let dl = old_downloads();
+    let dl = old_downloads().map(|mut d| { d.paths.retain(|p| on_drive(p, drive)); d }).filter(|d| !d.paths.is_empty());
     let skip = dl.as_ref().map(|d| d.paths.clone()).unwrap_or_default();
     items.extend(dl);
     items.extend(big_old(recs, tot, drive, &skip));
     items.retain_mut(|i| {
-        i.paths.retain(|p| p.exists());
+        i.paths.retain(|p| on_drive(p, drive) && p.exists());
         if i.bytes == 0 { i.bytes = i.paths.iter().map(|p| size_of(p)).sum(); }
         i.bytes >= 1 << 20 // crumbs (an "empty" recycle bin is 987 bytes) are noise
     });
@@ -335,5 +358,11 @@ mod tests {
     fn manifest_rows_outside_the_quarantine_are_dropped() {
         let t = [r"C:\Windows\System32", r"C:\.rs-du-quarantine\..\Windows", r"D:\.rs-du-quarantine\1\a"].map(|q| format!("0\tC:\\x\t{q}")).join("\n");
         assert!(parse(&t, 'C').is_empty());
+    }
+
+    #[test]
+    fn drive_filter_matches_case_insensitively() {
+        assert!(on_drive(Path::new(r"d:\temp\foo"), 'D'));
+        assert!(!on_drive(Path::new(r"C:\Windows\Temp"), 'D'));
     }
 }

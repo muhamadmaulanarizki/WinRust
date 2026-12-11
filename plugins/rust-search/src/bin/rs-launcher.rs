@@ -612,7 +612,7 @@ unsafe fn load_mods(h: HWND) {
         return;
     }
     let mut mods = winrust_common::mods::load();
-    load_scripts();
+    let scripts_changed = load_scripts();
     // a script's hotkeys and commands join the list as "rhai:<script>:<h|c><n>" commands
     let scripts = st(|s| s.scripts.iter().map(|x| x.2.clone()).collect::<Vec<_>>());
     for (si, sc) in scripts.iter().enumerate() {
@@ -639,25 +639,30 @@ unsafe fn load_mods(h: HWND) {
         }
     }
     st(|s| (s.mods, s.mod_keys) = (mods, keys));
-    mods_rt::reset(h);
+    static INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !INITIALIZED.swap(true, std::sync::atomic::Ordering::Relaxed) || scripts_changed {
+        mods_rt::reset(h);
+    }
 }
 
 /// The script mods, loaded again only when a file is new or changed (loading runs the script's top level). A script that
-/// fails to load says why once, and stays out until it is edited.
-unsafe fn load_scripts() {
-    let Some(d) = winrust_common::mods::dir() else { return };
+/// fails to load says why once, and stays out until it is edited. Returns `true` if the set/timestamps changed.
+unsafe fn load_scripts() -> bool {
+    let Some(d) = winrust_common::mods::dir() else { return false };
     let mut files: Vec<(std::path::PathBuf, std::time::SystemTime)> = fs::read_dir(&d).into_iter().flatten().flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("rhai")))
         .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?)))
         .collect();
     files.sort();
     let old = st(|s| std::mem::take(&mut s.scripts));
+    let mut changed = old.len() != files.len();
     let mut out = vec![];
     for (p, t) in files {
         if let Some(keep) = old.iter().find(|o| o.0 == p && o.1 == t) {
             out.push(keep.clone());
             continue;
         }
+        changed = true;
         let ctx = script::Ctx { name: p.file_stem().unwrap_or_default().to_string_lossy().into_owned(), dir: d.clone() };
         let loaded = fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|src| script::load(&src, std::sync::Arc::new(script_host::WinHost), ctx));
         match loaded {
@@ -669,6 +674,7 @@ unsafe fn load_scripts() {
         }
     }
     st(|s| s.scripts = out);
+    changed
 }
 
 fn move_sel(delta: isize) {
@@ -1881,7 +1887,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         c_faint(),
         RECT { left: p(PAD + 16), top: foot_y + p(4), right: w - p(PAD + 14), bottom: foot_y + p(FOOT_H) },
         &if v.run {
-            winrust_common::t!("{21B5} выполнить     Ctrl+Shift+{21B5} от администратора     Tab дополнить     Esc закрыть", "\u{21B5} run     Ctrl+Shift+\u{21B5} as administrator     Tab complete     Esc close", ja: "{21B5} 実行     Ctrl+Shift+{21B5} 管理者として実行     Tab 補完     Esc 閉じる", pt: "{21B5} executar     Ctrl+Shift+{21B5} como administrador     Tab completar     Esc fechar", zh: "↵ 运行     Ctrl+Shift+↵ 以管理员身份运行     Tab 补全     Esc 关闭").to_string()
+            winrust_common::t!("\u{21B5} выполнить     Ctrl+Shift+\u{21B5} от администратора     Tab дополнить     Esc закрыть", "\u{21B5} run     Ctrl+Shift+\u{21B5} as administrator     Tab complete     Esc close", ja: "\u{21B5} 実行     Ctrl+Shift+\u{21B5} 管理者として実行     Tab 補完     Esc 閉じる", pt: "\u{21B5} executar     Ctrl+Shift+\u{21B5} como administrador     Tab completar     Esc fechar", zh: "↵ 运行     Ctrl+Shift+↵ 以管理员身份运行     Tab 补全     Esc 关闭").to_string()
         } else if v.renaming {
             winrust_common::t!("Новое имя     ↵ переименовать     Esc отмена", "Type the new name     \u{21B5} rename     Esc cancel", ja: "新しい名前     ↵ 名前の変更     Esc キャンセル", pt: "Novo nome     ↵ renomear     Esc cancelar", zh: "新名称     ↵ 重命名     Esc 取消").to_string()
         } else {

@@ -189,6 +189,14 @@ pub fn apply(m: Mode, save: bool) -> bool {
     change(&d, save)
 }
 
+pub fn has_pending_topology() -> bool {
+    PREV_TOPO.get().is_some()
+}
+
+pub fn confirm_topology() {
+    PREV_TOPO.set(None);
+}
+
 /// Back to the saved mode (and the screen mode from before an unconfirmed change).
 pub fn revert() {
     unsafe { ChangeDisplaySettingsExW(null(), null(), null_mut(), 0, null()) };

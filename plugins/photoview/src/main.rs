@@ -66,9 +66,12 @@ fn open(hwnd: HWND, path: &Path) {
 fn load(hwnd: HWND) {
     let Some(path) = APP.with_borrow_mut(|a| {
         (a.zoom, a.off) = (None, (0.0, 0.0));
-        a.note = "...".into();
-        a.files.get(a.idx).cloned()
+        let p = a.files.get(a.idx).cloned();
+        a.note = if p.is_some() { "...".into() } else { String::new() };
+        p
     }) else {
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+        title(hwnd);
         return;
     };
     let g = GEN.fetch_add(1, Relaxed) + 1;
@@ -194,7 +197,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let mut buf = [0u16; 1024];
                 let n = DragQueryFileW(d, 0, buf.as_mut_ptr(), buf.len() as u32) as usize;
                 DragFinish(d);
-                open(hwnd, Path::new(&String::from_utf16_lossy(&buf[..n])));
+                if n > 0 {
+                    open(hwnd, Path::new(&String::from_utf16_lossy(&buf[..n])));
+                }
                 0
             }
             WM_IMG => {
@@ -246,6 +251,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_LBUTTONUP => {
                 ReleaseCapture();
+                APP.with_borrow_mut(|a| a.drag = None);
+                0
+            }
+            0x0215 => { // WM_CAPTURECHANGED
                 APP.with_borrow_mut(|a| a.drag = None);
                 0
             }

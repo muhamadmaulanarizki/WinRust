@@ -43,6 +43,16 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
     STATE.lock().ok().map(|mut s| f(&mut s))
 }
 
+fn with_com<T>(f: impl FnOnce() -> T) -> T {
+    use windows::Win32::{Foundation::{S_FALSE, S_OK}, System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize}};
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let r = f();
+    if hr == S_OK || hr == S_FALSE {
+        unsafe { CoUninitialize() };
+    }
+    r
+}
+
 fn radios() -> Vec<Radio> {
     let _ = Radio::RequestAccessAsync().and_then(|a| a.join());
     Radio::GetRadiosAsync().and_then(|a| a.join()).map(|v| v.into_iter().collect()).unwrap_or_default()
@@ -54,14 +64,16 @@ pub fn refresh(done: impl FnOnce() + Send + 'static) {
         return;
     }
     std::thread::spawn(move || {
-        let rs = radios();
-        let bt: Vec<_> = rs.iter().filter(|r| r.Kind().is_ok_and(|k| k == RadioKind::Bluetooth)).collect();
-        let bt_on = (!bt.is_empty()).then(|| bt.iter().any(|r| r.State().is_ok_and(|s| s == RadioState::On)));
-        let air = (!rs.is_empty()).then(|| rs.iter().all(|r| r.State().is_ok_and(|s| s != RadioState::On)));
-        let paired = if bt_on == Some(true) { list(true) } else { vec![] };
-        with(|s| (s.bt, s.air, s.paired) = (bt_on, air, paired));
-        BUSY.store(false, Relaxed);
-        done();
+        with_com(|| {
+            let rs = radios();
+            let bt: Vec<_> = rs.iter().filter(|r| r.Kind().is_ok_and(|k| k == RadioKind::Bluetooth)).collect();
+            let bt_on = (!bt.is_empty()).then(|| bt.iter().any(|r| r.State().is_ok_and(|s| s == RadioState::On)));
+            let air = (!rs.is_empty()).then(|| rs.iter().all(|r| r.State().is_ok_and(|s| s != RadioState::On)));
+            let paired = if bt_on == Some(true) { list(true) } else { vec![] };
+            with(|s| (s.bt, s.air, s.paired) = (bt_on, air, paired));
+            BUSY.store(false, Relaxed);
+            done();
+        });
     });
 }
 
@@ -83,11 +95,13 @@ fn list(paired: bool) -> Vec<Dev> {
 /// Switches every radio of that kind (`None`: all radios, which is airplane mode) and re-reads the state.
 pub fn set(kind: Option<RadioKind>, on: bool, done: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
-        for r in radios().into_iter().filter(|r| kind.is_none_or(|k| r.Kind().is_ok_and(|rk| rk == k))) {
-            let _ = r.SetStateAsync(if on { RadioState::On } else { RadioState::Off }).and_then(|a| a.join());
-        }
-        BUSY.store(false, Relaxed);
-        refresh(done);
+        with_com(|| {
+            for r in radios().into_iter().filter(|r| kind.is_none_or(|k| r.Kind().is_ok_and(|rk| rk == k))) {
+                let _ = r.SetStateAsync(if on { RadioState::On } else { RadioState::Off }).and_then(|a| a.join());
+            }
+            BUSY.store(false, Relaxed);
+            refresh(done);
+        });
     });
 }
 
@@ -98,14 +112,16 @@ pub fn set_bluetooth(on: bool, done: impl FnOnce() + Send + 'static) {
 pub fn set_airplane(on: bool, done: impl FnOnce() + Send + 'static) {
     // airplane mode: everything off; back from it: Wi-Fi and Bluetooth on (the radios that have a switch of their own)
     std::thread::spawn(move || {
-        for r in radios() {
-            let kind = r.Kind().ok();
-            if on || matches!(kind, Some(RadioKind::WiFi | RadioKind::Bluetooth)) {
-                let _ = r.SetStateAsync(if on { RadioState::Off } else { RadioState::On }).and_then(|a| a.join());
+        with_com(|| {
+            for r in radios() {
+                let kind = r.Kind().ok();
+                if on || matches!(kind, Some(RadioKind::WiFi | RadioKind::Bluetooth)) {
+                    let _ = r.SetStateAsync(if on { RadioState::Off } else { RadioState::On }).and_then(|a| a.join());
+                }
             }
-        }
-        BUSY.store(false, Relaxed);
-        refresh(done);
+            BUSY.store(false, Relaxed);
+            refresh(done);
+        });
     });
 }
 
@@ -115,9 +131,11 @@ pub fn scan(done: impl FnOnce() + Send + 'static) {
         return;
     }
     std::thread::spawn(move || {
-        let found = list(false);
-        with(|s| (s.nearby, s.scanning) = (found, false));
-        done();
+        with_com(|| {
+            let found = list(false);
+            with(|s| (s.nearby, s.scanning) = (found, false));
+            done();
+        });
     });
 }
 
@@ -135,44 +153,48 @@ fn pairing_text(code: i32) -> String {
 /// compared with the device); a device that wants a PIN typed in is reported.
 pub fn pair(id: String, done: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
-        let msg = (|| -> windows::core::Result<String> {
-            let info = DeviceInformation::CreateFromIdAsync(&HSTRING::from(&id))?.join()?;
-            let custom = info.Pairing()?.Custom()?;
-            custom.PairingRequested(&TypedEventHandler::new(|_, args: windows::core::Ref<windows::Devices::Enumeration::DevicePairingRequestedEventArgs>| {
-                if let Some(a) = args.as_ref() {
-                    if a.PairingKind().is_ok_and(|k| k == DevicePairingKinds::ConfirmPinMatch || k == DevicePairingKinds::DisplayPin) {
-                        let pin = a.Pin().map(|p| p.to_string()).unwrap_or_default();
-                        with(|s| s.note = tf!("PIN: {}  (сравните с устройством)", "PIN: {}  (compare with the device)", ja: "PIN: {}  (デバイスと照合してください)", pt: "PIN: {}  (compare com o dispositivo)", zh: "PIN：{}（与设备比对）", pin));
+        with_com(|| {
+            let msg = (|| -> windows::core::Result<String> {
+                let info = DeviceInformation::CreateFromIdAsync(&HSTRING::from(&id))?.join()?;
+                let custom = info.Pairing()?.Custom()?;
+                custom.PairingRequested(&TypedEventHandler::new(|_, args: windows::core::Ref<windows::Devices::Enumeration::DevicePairingRequestedEventArgs>| {
+                    if let Some(a) = args.as_ref() {
+                        if a.PairingKind().is_ok_and(|k| k == DevicePairingKinds::ConfirmPinMatch || k == DevicePairingKinds::DisplayPin) {
+                            let pin = a.Pin().map(|p| p.to_string()).unwrap_or_default();
+                            with(|s| s.note = tf!("PIN: {}  (сравните с устройством)", "PIN: {}  (compare with the device)", ja: "PIN: {}  (デバイスと照合してください)", pt: "PIN: {}  (compare com o dispositivo)", zh: "PIN：{}（与设备比对）", pin));
+                        }
+                        a.Accept()?;
                     }
-                    a.Accept()?;
-                }
-                Ok(())
-            }))?;
-            let kinds = DevicePairingKinds::ConfirmOnly | DevicePairingKinds::DisplayPin | DevicePairingKinds::ConfirmPinMatch;
-            let r = custom.PairAsync(kinds)?.join()?;
-            Ok(pairing_text(r.Status()?.0))
-        })()
-        .unwrap_or_else(|e| tf!("Не удалось сопрячь: {}", "Could not pair: {}", ja: "ペアリングできませんでした: {}", pt: "Não foi possível parear: {}", zh: "无法配对：{}", e.message()));
-        with(|s| s.note = msg);
-        BUSY.store(false, Relaxed);
-        refresh(|| {});
-        done();
+                    Ok(())
+                }))?;
+                let kinds = DevicePairingKinds::ConfirmOnly | DevicePairingKinds::DisplayPin | DevicePairingKinds::ConfirmPinMatch;
+                let r = custom.PairAsync(kinds)?.join()?;
+                Ok(pairing_text(r.Status()?.0))
+            })()
+            .unwrap_or_else(|e| tf!("Не удалось сопрячь: {}", "Could not pair: {}", ja: "ペアリングできませんでした: {}", pt: "Não foi possível parear: {}", zh: "无法配对：{}", e.message()));
+            with(|s| s.note = msg);
+            BUSY.store(false, Relaxed);
+            refresh(|| {});
+            done();
+        });
     });
 }
 
 /// Removes a paired device.
 pub fn unpair(id: String, done: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
-        let msg = (|| -> windows::core::Result<String> {
-            let info = DeviceInformation::CreateFromIdAsync(&HSTRING::from(&id))?.join()?;
-            let r = info.Pairing()?.UnpairAsync()?.join()?;
-            Ok(if r.Status()? == DeviceUnpairingResultStatus::Unpaired { t!("Устройство удалено", "Device removed", ja: "デバイスを削除しました", pt: "Dispositivo removido", zh: "设备已移除").into() } else { tf!("Не удалось удалить (код {})", "Could not remove (code {})", ja: "削除できませんでした (コード {})", pt: "Não foi possível remover (código {})", zh: "无法移除（代码 {}）", r.Status()?.0) })
-        })()
-        .unwrap_or_else(|e| tf!("Не удалось удалить: {}", "Could not remove: {}", ja: "削除できませんでした: {}", pt: "Não foi possível remover: {}", zh: "无法移除：{}", e.message()));
-        with(|s| s.note = msg);
-        BUSY.store(false, Relaxed);
-        refresh(|| {});
-        done();
+        with_com(|| {
+            let msg = (|| -> windows::core::Result<String> {
+                let info = DeviceInformation::CreateFromIdAsync(&HSTRING::from(&id))?.join()?;
+                let r = info.Pairing()?.UnpairAsync()?.join()?;
+                Ok(if r.Status()? == DeviceUnpairingResultStatus::Unpaired { t!("Устройство удалено", "Device removed", ja: "デバイスを削除しました", pt: "Dispositivo removido", zh: "设备已移除").into() } else { tf!("Не удалось удалить (код {})", "Could not remove (code {})", ja: "削除できませんでした (コード {})", pt: "Não foi possível remover (código {})", zh: "无法移除（代码 {}）", r.Status()?.0) })
+            })()
+            .unwrap_or_else(|e| tf!("Не удалось удалить: {}", "Could not remove: {}", ja: "削除できませんでした: {}", pt: "Não foi possível remover: {}", zh: "无法移除：{}", e.message()));
+            with(|s| s.note = msg);
+            BUSY.store(false, Relaxed);
+            refresh(|| {});
+            done();
+        });
     });
 }
 

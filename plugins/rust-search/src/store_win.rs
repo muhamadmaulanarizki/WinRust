@@ -177,7 +177,7 @@ fn hit_at(x: i32, y: i32) -> Option<Hit> {
     let s = ss(|s| s.scale);
     let (x, y) = ((x as f32 / s) as i32, (y as f32 / s) as i32);
     let in_grid = y >= GRID_TOP && y < SH - FOOT_H;
-    hits().into_iter().rev().find(|((l, t, r, b), h)| x >= *l && x < *r && y >= *t && y < *b && (in_grid || !matches!(h, Hit::Card(_) | Hit::Button(_)))).map(|(_, h)| h)
+    hits().into_iter().rev().find(|((l, t, r, b), h)| x >= *l && x < *r && y >= *t && y < *b && (in_grid || !matches!(h, Hit::Card(_) | Hit::Button(_) | Hit::Logs(_) | Hit::Settings(_)))).map(|(_, h)| h)
 }
 
 pub unsafe fn open(main: HWND) {

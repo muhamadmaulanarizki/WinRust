@@ -169,8 +169,9 @@ fn copy_file(src: &Path, dst: &Path, size: u64, p: &Progress) -> std::io::Result
     use windows_sys::Win32::Storage::FileSystem::{COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, CopyFileExW};
     unsafe extern "system" fn cb(_total: i64, done: i64, _st: i64, _sd: i64, _id: u32, _r: u32, _s: *mut core::ffi::c_void, _d: *mut core::ffi::c_void, data: *const core::ffi::c_void) -> u32 {
         let (prog, last) = unsafe { &mut *(data as *mut (&Progress, u64)) };
-        prog.bytes.fetch_add(done as u64 - *last, Relaxed);
-        *last = done as u64;
+        let done = done.max(0) as u64;
+        prog.bytes.fetch_add(done.saturating_sub(*last), Relaxed);
+        *last = (*last).max(done);
         0 // PROGRESS_CONTINUE
     }
     let w = |p: &Path| -> Vec<u16> { std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).chain([0]).collect() };

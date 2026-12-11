@@ -238,18 +238,28 @@ pub fn disk_info_for(number: u32) -> DiskInfo {
         }
         unsafe { CloseHandle(h) };
     }
-    let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
-    unsafe {
-        use winapi::shared::ntdef::ULARGE_INTEGER;
-        let (mut a, mut b, mut c): (ULARGE_INTEGER, ULARGE_INTEGER, ULARGE_INTEGER) = (std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed());
-        if GetDiskFreeSpaceExW(wide(r"C:\").as_ptr(), &mut a, &mut b, &mut c) != 0 {
-            free = *a.QuadPart();
-            total = *b.QuadPart();
-            total_free = *c.QuadPart();
+    let mut letters = String::new();
+    let mask = unsafe { winapi::um::fileapi::GetLogicalDrives() };
+    for b in 0..26u8 {
+        if mask & (1 << b) == 0 {
+            continue;
+        }
+        let ch = (b'A' + b) as char;
+        if let Some(v) = open_device(&format!(r"\\.\{ch}:")) {
+            let mut out = [0u8; 64];
+            let on_disk = ioctl(v, 0x0056_0000 /*IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS*/, &[], &mut out)
+                && u32::from_le_bytes([out[8], out[9], out[10], out[11]]) == number;
+            unsafe { CloseHandle(v) };
+            if on_disk {
+                if !letters.is_empty() {
+                    letters.push(' ');
+                }
+                letters.push(ch);
+                letters.push(':');
+            }
         }
     }
-    let _ = (free, total_free);
-    d.formatted = total;
+    d.formatted = volumes_total(&letters);
     d
 }
 

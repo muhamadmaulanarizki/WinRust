@@ -254,6 +254,10 @@ unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if down(VK_SHIFT) {
                     state[VK_SHIFT as usize] = 0x80;
                 }
+                if down(VK_CONTROL) && down(VK_MENU) {
+                    state[VK_CONTROL as usize] = 0x80;
+                    state[VK_MENU as usize] = 0x80;
+                }
                 if GetKeyState(VK_CAPITAL as i32) & 1 != 0 {
                     state[VK_CAPITAL as usize] = 1;
                 }
@@ -261,7 +265,10 @@ unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let mut buf = [0u16; 8];
                 // flag 4: do not change the keyboard state (dead keys keep working in the app)
                 let r = ToUnicodeEx(vk as u32, k.scanCode, state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 4, layout);
-                match String::from_utf16(&buf[..r.max(0) as usize]) {
+                if r < 0 {
+                    return CallNextHookEx(null_mut(), n, w, l); // dead key: leave typed buffer intact
+                }
+                match String::from_utf16(&buf[..r as usize]) {
                     Ok(s) if r > 0 && !s.chars().any(char::is_control) => {
                         typed.push_str(&s);
                         let cut = typed.char_indices().rev().nth(63).map_or(0, |(i, _)| i);

@@ -11,7 +11,7 @@ const NAV_H: i32 = 40;
 const TOP: i32 = 76; // the first row under the section title
 const ROW: i32 = 44;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Side(usize),
     Row(usize),
@@ -164,7 +164,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             for (k, &s) in ALL.iter().enumerate() {
                 v.push(radio(style_name(s), s == style(), move || {
                     st::set_style(s);
-                    relook(false);
+                    relook(true);
                 }).swatch(PALS[k].accent).hint(if s.beta() { "BETA" } else { "" }));
             }
             v.push(head(t!("Цвета поверх темы", "Colors on top of the theme", ja: "テーマの上に適用する色", pt: "Cores sobre o tema", zh: "在主题之上的颜色")));
@@ -206,7 +206,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 v.push(radio(th.name.clone(), same, move || {
                     if let Some(t) = st::themes().get(k) {
                         t.apply();
-                        relook(false);
+                        relook(true);
                     }
                 }).swatch(accent).hint(style_name(th.style)));
             }
@@ -358,14 +358,16 @@ unsafe fn rows(s: usize) -> Vec<Row> {
 unsafe fn pick_color(i: usize, now: u32) {
     use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
     static CUST: std::sync::Mutex<[u32; 16]> = std::sync::Mutex::new([0xFFFFFF; 16]);
-    let mut cust = CUST.lock().unwrap();
+    let mut cust = *CUST.lock().unwrap();
     let mut cc: CHOOSECOLORW = zeroed();
     cc.lStructSize = size_of::<CHOOSECOLORW>() as u32;
     cc.hwndOwner = WIN.get();
     cc.rgbResult = now;
     cc.lpCustColors = cust.as_mut_ptr();
     cc.Flags = CC_RGBINIT | CC_FULLOPEN;
-    if ChooseColorW(&mut cc) != 0 {
+    let ok = ChooseColorW(&mut cc) != 0;
+    *CUST.lock().unwrap() = cust;
+    if ok {
         i18n::style::set_custom_color(i, Some(cc.rgbResult));
         relook(false);
     }
@@ -407,7 +409,9 @@ pub(crate) unsafe fn bar_settings() {
         if IsIconic(w) != 0 {
             ShowWindow(w, SW_RESTORE);
         }
-        SetForegroundWindow(w);
+        let pop = windows_sys::Win32::UI::WindowsAndMessaging::GetLastActivePopup(w);
+        let target = if !pop.is_null() && IsWindowVisible(pop) != 0 { pop } else { w };
+        winrust_common::fg::force(target);
         return;
     }
     fly::close(); // a flyout still open (the clock's, a menu) fades out
@@ -428,7 +432,7 @@ pub(crate) unsafe fn bar_settings() {
     WIN.set(h);
     frame(h);
     ShowWindow(h, SW_SHOW);
-    SetForegroundWindow(h);
+    winrust_common::fg::force(h);
 }
 
 /// Title bar and border in the style's colours (Windows 11; older Windows keeps its own), as in rust-settings.
@@ -522,8 +526,22 @@ unsafe fn key(h: HWND, vk: u16) {
     InvalidateRect(h, null(), 0);
 }
 
+fn hit_in(hits: &[(RECT, Hit)], x: i32, y: i32) -> Option<Hit> {
+    hits.iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|&(_, h)| h)
+}
+
+fn clip_hits(hits: &mut Vec<(RECT, Hit)>, top: i32) {
+    hits.retain_mut(|(r, h)| {
+        if matches!(h, Hit::Side(_)) {
+            return true;
+        }
+        r.top = r.top.max(top);
+        r.bottom > r.top
+    });
+}
+
 unsafe fn hit(x: i32, y: i32) -> Option<Hit> {
-    HITS.with_borrow(|v| v.iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|&(_, h)| h))
+    HITS.with_borrow(|v| hit_in(v, x, y))
 }
 
 unsafe fn paint(h: HWND) {
@@ -546,7 +564,7 @@ unsafe fn paint(h: HWND) {
     let keys = KEYS.get();
     let ring = |r: RECT, rad: i32| {
         fill(dc, r, p.accent, rad);
-        fill(dc, RECT { left: r.left + sc(2), top: r.top + sc(2), right: r.right - sc(2), bottom: r.bottom - sc(2) }, card, rad - sc(4));
+        fill(dc, RECT { left: r.left + sc(2), top: r.top + sc(2), right: r.right - sc(2), bottom: r.bottom - sc(2) }, card, (rad - sc(4)).max(0));
     };
     let mut hits = Vec::new();
     fill(dc, cr, p.bg, 0);
@@ -631,6 +649,8 @@ unsafe fn paint(h: HWND) {
             lx += sc(30);
         }
         let mut label_c = p.text;
+        // Push row hit before any child chips so reverse hit-testing finds chips on top of the row.
+        hits.push((rc, Hit::Row(i)));
         match &r.kind {
             Kind::Radio(on) => {
                 let d = sc(9);
@@ -685,11 +705,10 @@ unsafe fn paint(h: HWND) {
         }
         SelectObject(dc, f_body);
         text(dc, &r.label, RECT { left: lx, right: rx - hint_w, ..rc }, label_c, DT_LEFT);
-        hits.push((rc, Hit::Row(i)));
     }
     RestoreDC(dc, saved);
     let top = sc(TOP - 8); // rows scrolled under the title take no clicks
-    hits.retain(|(r, h)| matches!(h, Hit::Side(_)) || r.bottom > top);
+    clip_hits(&mut hits, top);
     HITS.set(hits);
     BitBlt(wdc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
@@ -798,5 +817,16 @@ mod tests {
         for s in 0..sections().len() {
             assert!(unsafe { rows(s) }.iter().any(Row::live), "section {s} has nothing to change");
         }
+    }
+
+    #[test]
+    fn choice_chips_win_over_row_and_header_clips_clicks() {
+        let row_r = RECT { left: 240, top: 60, right: 800, bottom: 104 };
+        let chip_r = RECT { left: 700, top: 68, right: 780, bottom: 96 };
+        let mut hits = vec![(row_r, Hit::Row(1)), (chip_r, Hit::Chip(1, 2))];
+        clip_hits(&mut hits, 68);
+        assert_eq!(hit_in(&hits, 740, 80), Some(Hit::Chip(1, 2)));
+        assert_eq!(hit_in(&hits, 740, 62), None); // above clipped header top
+        assert_eq!(hit_in(&hits, 300, 80), Some(Hit::Row(1)));
     }
 }

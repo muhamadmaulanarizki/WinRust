@@ -148,6 +148,7 @@ struct App {
     prompt: Option<Prompt>, // the bottom bar asks for a Wi-Fi password or a hidden network's name
     edit: isize,            // its text field (HWND), 0 when no prompt
     brush: isize,           // the field's background brush
+    brush_color: u32,       // color currently cached in `brush`
     msg: Option<String>,    // a Wi-Fi status shown in the bottom bar
     connecting: Option<(String, String, bool)>, // (SSID, profile, profile made just now): waiting for the result
     ticks: u32,             // network refreshes since start: every 8th also scans
@@ -742,6 +743,21 @@ fn menu_rows() -> Vec<Row> {
 }
 
 /// The rows of the pages that change by themselves; the others are built once.
+static APPS_LOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PENDING_APPS: std::sync::Mutex<Option<Vec<ext::App>>> = std::sync::Mutex::new(None);
+
+fn load_apps_async() {
+    if APPS_LOADING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let list = ext::programs();
+        *PENDING_APPS.lock().unwrap() = Some(list);
+        APPS_LOADING.store(false, std::sync::atomic::Ordering::Relaxed);
+        ping();
+    });
+}
+
 fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
     match page {
         0 => Some(display_rows()),
@@ -749,7 +765,18 @@ fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
         2 => Some(power_rows()),
         NET_PAGE => Some(network_rows()),
         BT_PAGE => Some(bt_rows()),
-        APPS_PAGE => Some(apps_rows(apps.get_or_insert_with(ext::programs))),
+        APPS_PAGE => {
+            if let Some(loaded) = PENDING_APPS.lock().unwrap().take() {
+                *apps = Some(loaded);
+            }
+            match apps.as_deref() {
+                Some(list) => Some(apps_rows(list)),
+                None => {
+                    load_apps_async();
+                    Some(vec![Row::Header(t!("Загрузка списка программ…", "Loading programs…", ja: "プログラムを読み込み中…", pt: "Carregando programas…", zh: "正在加载程序…").into())])
+                }
+            }
+        }
         WU_PAGE => Some(wu_rows()),
         MENU_PAGE => Some(menu_rows()),
         _ => None,
@@ -1322,11 +1349,22 @@ fn row_at_scrolled(a: &App, y: i32) -> Option<usize> {
     row_at(y + p(a.scroll), p(ROWS_TOP), p(ROW_H), rows.len())
 }
 
-fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
+fn in_floating_bar(a: &App, x: i32, y: i32, cw: i32, ch: i32) -> bool {
+    if !(a.pending > 0 || a.prompt.is_some() || a.msg.is_some()) {
+        return false;
+    }
+    let b = bar(cw, ch, a.dpi).0;
+    x >= b.left && x < b.right && y >= b.top && y < b.bottom
+}
+
+fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
     APP.with_borrow(|a| {
         let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
         if x < p(SIDE) {
             return row_at(y, p(NAV_TOP), p(NAV_H), a.pages.len()).map(Act::Page);
+        }
+        if in_floating_bar(a, x, y, cw, ch) {
+            return None;
         }
         let rows = &a.pages.get(a.page)?.rows;
         match rows.get(row_at_scrolled(a, y)?)? {
@@ -1357,6 +1395,7 @@ unsafe fn finish_confirm(hwnd: HWND, keep: bool) {
         KillTimer(hwnd, 1);
         APP.with_borrow_mut(|a| a.pending = 0);
         match (keep, display::current()) {
+            (true, _) if display::has_pending_topology() => display::confirm_topology(),
             (true, Some(m)) => {
                 display::apply(m, true);
             }
@@ -1826,12 +1865,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let t = theme();
                 SetTextColor(wp as HDC, t.fg);
                 SetBkColor(wp as HDC, t.bg);
-                let b = CreateSolidBrush(t.bg);
-                let old = APP.with_borrow_mut(|a| std::mem::replace(&mut a.brush, b as isize));
-                if old != 0 {
-                    DeleteObject(old as _);
-                }
-                b as LRESULT
+                APP.with_borrow_mut(|a| {
+                    if a.brush == 0 || a.brush_color != t.bg {
+                        let b = CreateSolidBrush(t.bg);
+                        let old = std::mem::replace(&mut a.brush, b as isize);
+                        a.brush_color = t.bg;
+                        if old != 0 {
+                            DeleteObject(old as _);
+                        }
+                    }
+                    a.brush as LRESULT
+                })
             }
             WM_EDIT_KEY => {
                 if wp == VK_RETURN as usize {
@@ -1975,9 +2019,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     return 0; // rows under an open list do not light up
                 }
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut cr);
                 let changed = APP.with_borrow_mut(|a| {
                     let side = a.dpi * SIDE / 96;
-                    let now = a.pages.get(a.page).and_then(|pg| (x >= side).then(|| row_at_scrolled(a, y)).flatten().filter(|&i| !matches!(pg.rows[i], Row::Info(..) | Row::Header(_) | Row::Arrange(_))));
+                    let now = if in_floating_bar(a, x, y, cr.right, cr.bottom) {
+                        None
+                    } else {
+                        a.pages.get(a.page).and_then(|pg| (x >= side).then(|| row_at_scrolled(a, y)).flatten().filter(|&i| !matches!(pg.rows[i], Row::Info(..) | Row::Header(_) | Row::Arrange(_))))
+                    };
                     std::mem::replace(&mut a.hover, now) != now
                 });
                 if changed {
@@ -1989,6 +2039,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if APP.with_borrow_mut(|a| a.hover.take().is_some()) {
                     InvalidateRect(hwnd, null(), 0);
                 }
+                0
+            }
+            WM_CAPTURECHANGED => {
+                APP.with_borrow_mut(|a| {
+                    a.drag = None;
+                    a.arr = None;
+                });
+                InvalidateRect(hwnd, null(), 0);
                 0
             }
             WM_LBUTTONUP => {
@@ -2035,7 +2093,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         a.msg = None;
                     }
                 });
-                match click((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32, rc.right) {
+                match click((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32, rc.right, rc.bottom) {
                     Some(Act::Do(Op::Radio)) => {
                         wifi::set_radio(!RADIO.get().is_some_and(|r| r.0));
                         SetTimer(hwnd, 2, 1500, None);
@@ -2144,6 +2202,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_DESTROY => {
+                APP.with_borrow_mut(|a| {
+                    let old_b = std::mem::take(&mut a.brush);
+                    if old_b != 0 {
+                        DeleteObject(old_b as _);
+                    }
+                    for f in &mut a.fonts {
+                        if *f != 0 {
+                            DeleteObject(*f as _);
+                            *f = 0;
+                        }
+                    }
+                });
                 PostQuitMessage(0);
                 0
             }
@@ -2249,5 +2319,15 @@ mod tests {
         assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, 7));
         assert_eq!((page_for("bluetooth"), page_for("apps"), page_for("update"), page_for("network")), (BT_PAGE, APPS_PAGE, WU_PAGE, NET_PAGE));
         assert_eq!((page_for("ms-settings:powersleep"), page_for("ms-settings:storagesense")), (2, 2));
+    }
+
+    #[test]
+    fn floating_bar_blocks_row_hits_inside_bar() {
+        let mut a = App { dpi: 96, msg: Some("status".into()), ..App::default() };
+        let b = bar(900, 700, a.dpi).0;
+        assert!(in_floating_bar(&a, (b.left + b.right) / 2, (b.top + b.bottom) / 2, 900, 700));
+        assert!(!in_floating_bar(&a, (b.left + b.right) / 2, b.top - 10, 900, 700));
+        a.msg = None;
+        assert!(!in_floating_bar(&a, (b.left + b.right) / 2, (b.top + b.bottom) / 2, 900, 700));
     }
 }

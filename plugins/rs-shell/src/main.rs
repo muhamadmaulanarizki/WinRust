@@ -46,6 +46,11 @@ fn parse_disabled(vals: &Values) -> std::collections::HashSet<String> {
 
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
 
+fn ascii_find_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let nb = needle.as_bytes();
+    haystack.as_bytes().windows(nb.len()).position(|w| w.eq_ignore_ascii_case(nb))
+}
+
 /// The exe a Run command line points at, %VARS% expanded; None when it is not an .exe we can tell apart (scripts, URIs).
 fn exe_path(cmd: &str) -> Option<String> {
     let mut c = cmd.trim().to_string();
@@ -56,9 +61,12 @@ fn exe_path(cmd: &str) -> Option<String> {
     }
     let path = match c.strip_prefix('"') {
         Some(rest) => rest.split('"').next()?.to_string(),
-        None => c[..c.to_lowercase().find(".exe")? + 4].to_string(),
+        None => {
+            let end = ascii_find_ci(&c, ".exe")? + 4;
+            c[..end].to_string()
+        }
     };
-    path.to_lowercase().ends_with(".exe").then_some(path)
+    path.to_ascii_lowercase().ends_with(".exe").then_some(path)
 }
 
 /// Everything the shell should start at logon (commands for `cmd /c start ""`).
@@ -214,20 +222,30 @@ fn run_shell() {
     if desktop.exists() && !desktop_up() { log(&format!("desktop spawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ()))); }
     // the supervisor runs on its own thread; this one owns the hotkeys (RegisterHotKey needs the thread's message loop)
     thread::spawn(supervise);
-    hotkey_loop();
+    hotkey_loop(false);
 }
 
+const MSG_REGISTER_HOTKEYS: u32 = 0x0401; // WM_USER + 1
+static SHELL_MAIN_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Win+D (show desktop) and Win+E (file manager) for sessions where Explorer is not the shell. Never returns.
-fn hotkey_loop() {
+fn hotkey_loop(defer_until_signal: bool) {
     unsafe {
-        RegisterHotKey(ptr::null_mut(), 1, MOD_WIN | MOD_NOREPEAT, 'D' as u32);
-        RegisterHotKey(ptr::null_mut(), 2, MOD_WIN | MOD_NOREPEAT, 'E' as u32);
+        if !defer_until_signal {
+            RegisterHotKey(ptr::null_mut(), 1, MOD_WIN | MOD_NOREPEAT, 'D' as u32);
+            RegisterHotKey(ptr::null_mut(), 2, MOD_WIN | MOD_NOREPEAT, 'E' as u32);
+        }
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, ptr::null_mut(), 0, 0) > 0 {
-            match (m.message == WM_HOTKEY).then_some(m.wParam) {
-                Some(1) => winrust_common::desktop::toggle(),
-                Some(2) => { let fm = dir().join("rust-explorer.exe"); let _ = quiet(if fm.exists() { fm } else { "explorer.exe".into() }).spawn(); }
-                _ => {}
+            if m.message == MSG_REGISTER_HOTKEYS {
+                RegisterHotKey(ptr::null_mut(), 1, MOD_WIN | MOD_NOREPEAT, 'D' as u32);
+                RegisterHotKey(ptr::null_mut(), 2, MOD_WIN | MOD_NOREPEAT, 'E' as u32);
+            } else if m.message == WM_HOTKEY {
+                match m.wParam {
+                    1 => winrust_common::desktop::toggle(),
+                    2 => { let fm = dir().join("rust-explorer.exe"); let _ = quiet(if fm.exists() { fm } else { "explorer.exe".into() }).spawn(); }
+                    _ => {}
+                }
             }
         }
     }
@@ -297,10 +315,9 @@ fn expected_autostart(list: &[String]) -> (Vec<String>, usize) {
         .filter_map(|c| {
             // Squirrel apps (Discord, Slack...) autostart as `Update.exe --processStart "App.exe"`: Update.exe quits at once,
             // the app is what keeps running
-            let lc = c.to_lowercase();
-            if let Some(i) = lc.find("--processstart") {
+            if let Some(i) = ascii_find_ci(c, "--processstart") {
                 let app = c[i + "--processstart".len()..].trim_start().trim_start_matches('"');
-                return app.split(['"', ' ']).next().filter(|a| a.to_lowercase().ends_with(".exe")).map(str::to_lowercase);
+                return app.split(['"', ' ']).next().filter(|a| a.to_ascii_lowercase().ends_with(".exe")).map(str::to_lowercase);
             }
             exe_path(c).and_then(|p| std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().to_lowercase()))
         })
@@ -363,9 +380,10 @@ fn overlay() {
     let up = || unsafe { !FindWindowW(wide("Progman").as_ptr(), wide("rs-desktop").as_ptr()).is_null() };
     if desktop.exists() && !up() { log(&format!("desktop spawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ()))); }
     if replace {
-        // Explorer is being replaced: this thread watches, the main one owns Win+D / Win+E
+        // Explorer is being replaced: this thread watches, the main one owns Win+D / Win+E once Explorer stops
+        SHELL_MAIN_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
         thread::spawn(move || overlay_watch(replace, desktop, up));
-        hotkey_loop();
+        hotkey_loop(true);
     } else {
         overlay_watch(replace, desktop, up);
     }
@@ -397,6 +415,10 @@ fn overlay_watch(replace: bool, desktop: PathBuf, up: impl Fn() -> bool) {
         }
         // once Explorer's shell window is really gone (TerminateProcess is asynchronous), also when an earlier rs-shell ended it
         if replace && !runtime && unsafe { GetShellWindow().is_null() } {
+            let tid = SHELL_MAIN_TID.load(std::sync::atomic::Ordering::Relaxed);
+            if tid != 0 {
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(tid, MSG_REGISTER_HOTKEYS, 0, 0) };
+            }
             start_app_runtime();
             runtime = true;
         }
@@ -416,7 +438,7 @@ fn overlay_watch(replace: bool, desktop: PathBuf, up: impl Fn() -> bool) {
             let _ = quiet(find_exe("topbar.exe")).arg("--restore").creation_flags(NO_WINDOW).status();
             if replace { start_shell_explorer(); }
             log("overlay: topbar keeps dying, system shell restored");
-            return;
+            std::process::exit(0);
         }
         misses = 0;
     }
@@ -532,6 +554,8 @@ mod tests {
     fn finds_the_exe_in_run_commands() {
         assert_eq!(exe_path(r#""C:\a b\x.exe" --hidden"#).as_deref(), Some(r"C:\a b\x.exe"));
         assert_eq!(exe_path(r"C:\d\y.exe /background").as_deref(), Some(r"C:\d\y.exe"));
+        assert_eq!(exe_path(r"C:\Users\İK\app.EXE -m").as_deref(), Some(r"C:\Users\İK\app.EXE"));
+        assert_eq!(super::expected_autostart(&[r"C:\Users\İK\Update.exe --processStart Discord.exe".into()]).0, ["discord.exe"]);
         assert_eq!(exe_path("script.bat"), None);
         assert!(exe_path(r"%windir%\system32\z.exe").unwrap().to_lowercase().ends_with(r"system32\z.exe"));
     }

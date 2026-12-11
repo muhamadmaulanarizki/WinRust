@@ -139,6 +139,17 @@ thread_local! {
     static GHOST: Cell<(HWND, u64, (i32, i32))> = const { Cell::new((null_mut(), 0, (0, 0))) }; // the closing flyout: window, start, position
 }
 
+pub(crate) unsafe fn clear_icons() {
+    ICONS.with_borrow_mut(|m| {
+        for ic in m.values() {
+            if !ic.is_null() {
+                DestroyIcon(*ic);
+            }
+        }
+        m.clear();
+    });
+}
+
 /// January..December in the UI language; Japanese and Chinese name the month by its number (see `month_title`).
 fn month_name(m: i32) -> &'static str {
     [
@@ -259,31 +270,45 @@ fn grouped(paths: &[String], first: Vec<usize>, open: &str) -> Vec<usize> {
 /// (display name, app id) of everything in the shell's Apps folder (what the Windows Start menu lists).
 pub fn apps_folder() -> Vec<(String, String)> {
     use windows::Win32::{
-        System::Com::CoTaskMemFree,
+        System::Com::{CoTaskMemFree, CoUninitialize},
         UI::Shell::{BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING},
     };
+    static CACHE: Mutex<Option<(std::time::Instant, Vec<(String, String)>)>> = Mutex::new(None);
+    if let Some((_at, v)) = CACHE.lock().unwrap().as_ref().filter(|(at, _)| at.elapsed().as_secs() < 30) {
+        return v.clone();
+    }
     let mut out = vec![];
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // this runs on its own thread
-        let Ok(folder) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) else { return out };
-        let Ok(en) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return out };
-        loop {
-            let mut items = [None];
-            let mut got = 0u32;
-            if en.Next(&mut items, Some(&mut got)).is_err() || got == 0 {
-                break;
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let init_ok = hr == windows::Win32::Foundation::S_OK || hr == windows::Win32::Foundation::S_FALSE;
+        let res = (|| -> Option<()> {
+            let folder = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None).ok()?;
+            let en = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems).ok()?;
+            loop {
+                let mut items = [None];
+                let mut got = 0u32;
+                if en.Next(&mut items, Some(&mut got)).is_err() || got == 0 {
+                    break;
+                }
+                let Some(it) = items[0].take() else { break };
+                let name = |k: SIGDN| {
+                    it.GetDisplayName(k).ok().map(|p| {
+                        let s = p.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(p.0 as *const _));
+                        s
+                    })
+                };
+                if let (Some(n), Some(id)) = (name(SIGDN_NORMALDISPLAY), name(SIGDN_PARENTRELATIVEPARSING)) {
+                    out.push((n, id));
+                }
             }
-            let Some(it) = items[0].take() else { break };
-            let name = |k: SIGDN| {
-                it.GetDisplayName(k).ok().map(|p| {
-                    let s = p.to_string().unwrap_or_default();
-                    CoTaskMemFree(Some(p.0 as *const _));
-                    s
-                })
-            };
-            if let (Some(n), Some(id)) = (name(SIGDN_NORMALDISPLAY), name(SIGDN_PARENTRELATIVEPARSING)) {
-                out.push((n, id));
-            }
+            Some(())
+        })();
+        if init_ok {
+            CoUninitialize();
+        }
+        if res.is_some() && !out.is_empty() {
+            *CACHE.lock().unwrap() = Some((std::time::Instant::now(), out.clone()));
         }
     }
     out
@@ -434,8 +459,12 @@ fn find_loose_exes(hw: HWND) {
 }
 
 fn filtered() -> Vec<usize> {
-    let q = QUERY.with_borrow(|q| q.to_lowercase());
     let mut apps = APPS.lock().unwrap();
+    filtered_in(&mut apps)
+}
+
+fn filtered_in(apps: &mut Vec<(String, Vec<u16>)>) -> Vec<usize> {
+    let q = QUERY.with_borrow(|q| q.to_lowercase());
     if q.is_empty() {
         let pinned = PINNED.lock().unwrap();
         // nothing pinned yet: every app, like Windows' "All apps" (an empty Start read as "no apps found", #72)
@@ -598,10 +627,18 @@ unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<
     }
 }
 
-unsafe fn read_nets() {
+const WM_NETS_READY: u32 = WM_APP + 21;
+static PENDING_NETS: Mutex<Option<(Vec<Net>, Option<Conn>)>> = Mutex::new(None);
+static PENDING_NET_NOTE: Mutex<Option<String>> = Mutex::new(None);
+static NET_SCAN_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe fn fetch_nets(scan: bool) -> (Vec<Net>, Option<Conn>) {
     let mut nets: Vec<Net> = vec![];
     let mut conn: Option<Conn> = None;
     for_each_wlan(|h, g| {
+        if scan {
+            _ = WlanScan(h, g, null(), null(), null());
+        }
         let (o, c) = read_one(h, g);
         for n in o {
             // one entry per network: the adapter that is connected to it, else the one with the better signal
@@ -617,6 +654,10 @@ unsafe fn read_nets() {
     });
     nets.sort_by_key(|n| (!n.connected, -n.q));
     nets.truncate(7);
+    (nets, conn)
+}
+
+unsafe fn apply_nets(nets: Vec<Net>, conn: Option<Conn>) {
     NETS.set(nets);
     CONN.set(conn);
     // the joining animation ends when the network shows up as connected, or gives up after 25 s
@@ -632,6 +673,21 @@ unsafe fn read_nets() {
     }
 }
 
+fn spawn_nets_refresh(hw: HWND, scan: bool) {
+    if NET_SCAN_BUSY.swap(true, Relaxed) {
+        return;
+    }
+    let hwnd = hw as isize;
+    std::thread::spawn(move || unsafe {
+        let res = fetch_nets(scan);
+        *PENDING_NETS.lock().unwrap() = Some(res);
+        NET_SCAN_BUSY.store(false, Relaxed);
+        if hwnd != 0 && IsWindow(hwnd as HWND) != 0 {
+            PostMessageW(hwnd as HWND, WM_NETS_READY, 0, 0);
+        }
+    });
+}
+
 unsafe fn start_connecting(ssid: &str) {
     CONNECTING.set(Some((ssid.to_string(), now_ms())));
     NOTE.set(String::new());
@@ -640,18 +696,44 @@ unsafe fn start_connecting(ssid: &str) {
 /// Deletes the saved profile of `ssid` (Windows drops the connection if it is the current one).
 unsafe fn forget(ssid: &str) {
     let Some(p) = NETS.with_borrow(|n| n.iter().find(|n| n.ssid == ssid).and_then(|n| n.profile.clone())) else { return };
-    let w = wide(&p);
-    let mut ok = false;
-    for_each_wlan(|h, g| ok |= WlanDeleteProfile(h, g, w.as_ptr(), null()) == 0);
-    NOTE.set(if ok { tf!("Сеть «{ssid}» забыта", "Forgot “{ssid}”", ja: "「{ssid}」を削除しました", pt: "“{ssid}” esquecida", zh: "已忘记“{ssid}”") } else { tf!("Не удалось забыть «{ssid}»", "Could not forget “{ssid}”", ja: "「{ssid}」を削除できませんでした", pt: "Não foi possível esquecer “{ssid}”", zh: "无法忘记“{ssid}”") });
-    read_nets();
+    let ssid = ssid.to_string();
+    let hw = FH.get() as isize;
+    std::thread::spawn(move || unsafe {
+        let w = wide(&p);
+        let mut ok = false;
+        for_each_wlan(|h, g| ok |= WlanDeleteProfile(h, g, w.as_ptr(), null()) == 0);
+        *PENDING_NET_NOTE.lock().unwrap() = Some(if ok {
+            tf!("Сеть «{ssid}» забыта", "Forgot “{ssid}”", ja: "「{ssid}」を削除しました", pt: "“{ssid}” esquecida", zh: "已忘记“{ssid}”")
+        } else {
+            tf!("Не удалось забыть «{ssid}»", "Could not forget “{ssid}”", ja: "「{ssid}」を削除できませんでした", pt: "Não foi possível esquecer “{ssid}”", zh: "无法忘记“{ssid}”")
+        });
+        let res = fetch_nets(false);
+        *PENDING_NETS.lock().unwrap() = Some(res);
+        if hw != 0 && IsWindow(hw as HWND) != 0 {
+            PostMessageW(hw as HWND, WM_NETS_READY, 0, 0);
+        }
+    });
 }
 
-unsafe fn wifi_connect(profile: &str, g: &windows_sys::core::GUID) {
+unsafe fn wifi_connect_sync(profile: &str, g: &windows_sys::core::GUID) {
     let p = wide(profile);
     with_iface(g, |h, g| {
         let params = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: p.as_ptr(), pDot11Ssid: null_mut(), pDesiredBssidList: null_mut(), dot11BssType: dot11_BSS_type_any, dwFlags: 0 };
         WlanConnect(h, g, &params, null());
+    });
+}
+
+unsafe fn wifi_connect(profile: &str, g: &windows_sys::core::GUID) {
+    let profile = profile.to_string();
+    let iface = *g;
+    let hw = FH.get() as isize;
+    std::thread::spawn(move || unsafe {
+        wifi_connect_sync(&profile, &iface);
+        let res = fetch_nets(false);
+        *PENDING_NETS.lock().unwrap() = Some(res);
+        if hw != 0 && IsWindow(hw as HWND) != 0 {
+            PostMessageW(hw as HWND, WM_NETS_READY, 0, 0);
+        }
     });
 }
 
@@ -674,15 +756,25 @@ unsafe fn wifi_join(n: &Net, pass: &str) {
     };
     let name = esc(&n.ssid);
     let xml = format!("<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{name}</name><SSIDConfig><SSID><name>{name}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security>{sec}</security></MSM></WLANProfile>");
-    let x = wide(&xml);
-    let mut reason = 0u32;
-    let ok = with_iface(&n.g, |h, g| WlanSetProfile(h, g, 0, x.as_ptr(), null(), 1, null_mut(), &mut reason) == 0).unwrap_or(false);
-    if ok {
-        wifi_connect(&n.ssid, &n.g);
-        start_connecting(&n.ssid);
-    } else {
-        NOTE.set(t!("Не удалось сохранить сеть (неверный формат пароля?)", "Could not save the network (wrong password format?)", ja: "ネットワークを保存できませんでした (パスワードの形式が違いませんか?)", pt: "Não foi possível salvar a rede (formato de senha errado?)", zh: "无法保存网络（密码格式有误？）").into());
-    }
+    let ssid = n.ssid.clone();
+    let iface = n.g;
+    let hw = FH.get() as isize;
+    start_connecting(&ssid);
+    std::thread::spawn(move || unsafe {
+        let x = wide(&xml);
+        let mut reason = 0u32;
+        let ok = with_iface(&iface, |h, g| WlanSetProfile(h, g, 0, x.as_ptr(), null(), 1, null_mut(), &mut reason) == 0).unwrap_or(false);
+        if ok {
+            wifi_connect_sync(&ssid, &iface);
+        } else {
+            *PENDING_NET_NOTE.lock().unwrap() = Some(t!("Не удалось сохранить сеть (неверный формат пароля?)", "Could not save the network (wrong password format?)", ja: "ネットワークを保存できませんでした (パスワードの形式が違いませんか?)", pt: "Não foi possível salvar a rede (formato de senha errado?)", zh: "无法保存网络（密码格式有误？）").into());
+        }
+        let res = fetch_nets(false);
+        *PENDING_NETS.lock().unwrap() = Some(res);
+        if hw != 0 && IsWindow(hw as HWND) != 0 {
+            PostMessageW(hw as HWND, WM_NETS_READY, 0, 0);
+        }
+    });
 }
 
 // ---------- geometry ----------
@@ -935,11 +1027,14 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             v
         }
         Kind::Wifi => {
-            let rows = wifi_rows().0;
-            let mut v: Vec<_> = rows.iter().enumerate().map(|(i, &(t, b))| (r(12, t, w - 12, b), Act::Net(i))).collect();
-            if let Some(i) = NETS.with_borrow(|n| n.iter().position(|n| n.connected)) {
-                let (t, b) = rows[i];
-                v.push((r(w - 12 - 108, t + 14, w - 24, b - 14), Act::NetOff));
+            let mut v = Vec::new();
+            if PASS.with_borrow(|p| p.is_none()) {
+                let rows = wifi_rows().0;
+                v.extend(rows.iter().enumerate().map(|(i, &(t, b))| (r(12, t, w - 12, b), Act::Net(i))));
+                if let Some(i) = NETS.with_borrow(|n| n.iter().position(|n| n.connected)) {
+                    let (t, b) = rows[i];
+                    v.push((r(w - 12 - 108, t + 14, w - 24, b - 14), Act::NetOff));
+                }
             }
             v.push((r(w - 58, 18, w - 16, 42), Act::WifiSwitch));
             v.push((r(12, h - 44, w - 84, h - 8), Act::Settings("ms-settings:network-wifi")));
@@ -1107,10 +1202,15 @@ pub fn context_menu(x: i32) {
 pub fn close() {
     let h = FH.replace(null_mut());
     FLY.set(None);
+    TILE_GRAB.set(None);
+    DRAG.set(0);
     if h.is_null() {
         return;
     }
     unsafe {
+        if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == h {
+            ReleaseCapture();
+        }
         repaint_bar(); // the search pill drops the typed text
         kill_ghost();
         GHOST.set((h, now_ms(), FIN.get()));
@@ -1223,13 +1323,8 @@ pub fn toggle(k: Kind) {
         GetLocalTime(&mut t);
         CAL.set((t.wYear as i32, t.wMonth as i32));
         match k {
-            Kind::Wifi => {
-                for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null()));
-                read_nets();
-            }
             Kind::Quick => {
                 read_brightness();
-                read_nets();
                 crate::quick::refresh();
             }
             Kind::Cal => crate::notif::refresh(),
@@ -1268,6 +1363,9 @@ pub fn toggle(k: Kind) {
         force_fg(hw);
         SetTimer(hw, 1, 1000, None);
         SetTimer(hw, 3, 15, None);
+        if matches!(k, Kind::Wifi | Kind::Quick) {
+            spawn_nets_refresh(hw, k == Kind::Wifi);
+        }
     }
 }
 
@@ -1392,7 +1490,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                     MItem::new(t!("Залипание клавиш", "Sticky keys", ja: "固定キー機能", pt: "Teclas de Aderência", zh: "粘滞键")).on(sticky).sep(),
                     MItem::new(t!("Фильтрация ввода", "Filter keys", ja: "フィルター キー機能", pt: "Teclas de Filtro", zh: "筛选键")).on(filter),
                 ];
-                menu(pt.x, None, items, move |i| match i {
+                menu(if vert() { pt.y } else { pt.x }, None, items, move |i| match i {
                     0 => keys(&[VK_LWIN, VK_CONTROL, VK_RETURN]),
                     1 => keys(if mag { &[VK_LWIN, VK_ESCAPE] } else { &[VK_LWIN, VK_OEM_PLUS] }),
                     2 => crate::quick::set_keys(false, !sticky),
@@ -1476,8 +1574,16 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             }
         }
         Act::NetOff => {
-            for_each_wlan(|h, g| _ = WlanDisconnect(h, g, null()));
+            let hw = FH.get() as isize;
             NOTE.set(t!("Отключено", "Disconnected", ja: "切断", pt: "Desconectado", zh: "已断开").into());
+            std::thread::spawn(move || unsafe {
+                for_each_wlan(|h, g| _ = WlanDisconnect(h, g, null()));
+                let res = fetch_nets(false);
+                *PENDING_NETS.lock().unwrap() = Some(res);
+                if hw != 0 && IsWindow(hw as HWND) != 0 {
+                    PostMessageW(hw as HWND, WM_NETS_READY, 0, 0);
+                }
+            });
         }
         Act::Ctx(j) => {
             let Some((ssid, ..)) = CTX.take() else { return };
@@ -2046,7 +2152,11 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 SelectObject(dc, f_txt);
                 text(dc, "›", RECT { left: sr.right - sc(36), right: sr.right - sc(12), ..sr }, pal().dim, DT_CENTER);
             }
-            let f = filtered();
+            let (f, apps) = {
+                let mut apps = APPS.lock().unwrap();
+                let f = filtered_in(&mut apps);
+                (f, apps)
+            };
             if f.is_empty() {
                 if q.is_empty() {
                     text(dc, t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有"), r(24, list_y(), w - 24, list_y() + 30), pal().text, DT_LEFT);
@@ -2056,8 +2166,12 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     text(dc, t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用"), r(24, list_y(), w - 24, list_y() + 40), pal().dim, DT_LEFT);
                 }
             }
-            let rs = rects(k);
-            let apps = APPS.lock().unwrap();
+            let s = SCROLL.get();
+            let mut rs: Vec<(RECT, Act)> = (0..ROWS).filter(|i| s + i < f.len()).map(|i| (r(12, list_y() + 40 * i as i32, w - 12, list_y() + 40 * (i as i32 + 1)), Act::App(s + i))).collect();
+            if crate::opt(crate::Opt::NoStore) == 0 {
+                rs.push((r(20, 66, w - 20, 118), Act::Store));
+            }
+            rs.extend((0..4u8).map(|i| (r(w - 16 - 4 * 44 + 44 * i as i32, h - 52, w - 16 - 4 * 44 + 44 * (i as i32 + 1) - 4, h - 12), Act::Power(i))));
             for (rc, a) in &rs {
                 match *a {
                     Act::App(i) => {
@@ -2144,6 +2258,13 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         return 0;
     }
     if hw != FH.get() {
+        if msg == WM_PAINT {
+            ValidateRect(hw, null());
+            return 0;
+        }
+        if msg == WM_ERASEBKGND {
+            return 1;
+        }
         return DefWindowProcW(hw, msg, wp, lp); // ghost or a window still being created
     }
     let Some(k) = FLY.get() else { return DefWindowProcW(hw, msg, wp, lp) };
@@ -2151,6 +2272,11 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     match msg {
         WM_PAINT => paint(hw, k),
         WM_ERASEBKGND => return 1,
+        WM_CAPTURECHANGED => {
+            TILE_GRAB.set(None);
+            DRAG.set(0);
+            InvalidateRect(hw, null(), 0);
+        }
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
             // A file drag that began elsewhere (desktop icon, folder window) deactivates this panel with the button still
             // down: keep Start open so the drop can land on it, and close once the button is up (timer 6).
@@ -2177,15 +2303,26 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if k == Kind::Cal {
                 crate::notif::refresh();
             }
-            if k == Kind::Wifi && PASS.with_borrow(|p| p.is_none()) {
-                read_nets();
-                let (w, h) = (sc(size(k).0), sc(size(k).1));
-                // the panel hangs above the bar: keep its bottom edge where it is and grow / shrink upward
-                let (x, _) = FIN.get();
-                let y = pop_y(h);
-                FIN.set((x, y));
-                SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+            if matches!(k, Kind::Wifi | Kind::Quick) && PASS.with_borrow(|p| p.is_none()) {
+                spawn_nets_refresh(hw, false);
+            }
+            InvalidateRect(hw, null(), 0);
+        }
+        WM_NETS_READY => {
+            if let Some(note) = PENDING_NET_NOTE.lock().unwrap().take() {
+                NOTE.set(note);
+            }
+            if let Some((nets, conn)) = PENDING_NETS.lock().unwrap().take() {
+                apply_nets(nets, conn);
+                if k == Kind::Wifi && PASS.with_borrow(|p| p.is_none()) {
+                    let (w, h) = (sc(size(k).0), sc(size(k).1));
+                    // the panel hangs above the bar: keep its bottom edge where it is and grow / shrink upward
+                    let (x, _) = FIN.get();
+                    let y = pop_y(h);
+                    FIN.set((x, y));
+                    SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                    SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+                }
             }
             InvalidateRect(hw, null(), 0);
         }

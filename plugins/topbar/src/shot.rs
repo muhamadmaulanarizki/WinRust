@@ -11,7 +11,8 @@ pub(crate) unsafe fn screenshot() -> Option<String> {
         windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(prev);
         return None;
     }
-    let (scr, mem) = (GetDC(null_mut()), CreateCompatibleDC(GetDC(null_mut())));
+    let scr = GetDC(null_mut());
+    let mem = CreateCompatibleDC(scr);
     let bmp = CreateCompatibleBitmap(scr, w, h);
     let old = SelectObject(mem, bmp);
     BitBlt(mem, 0, 0, w, h, scr, x, y, SRCCOPY | 0x4000_0000); // CAPTUREBLT: layered windows (the wallpaper, overlays) too
@@ -42,7 +43,7 @@ pub(crate) unsafe fn save_bitmap(bmp: HBITMAP) -> Option<String> {
         GdipDisposeImage(gb as *mut GpImage);
     }
     let mut clip = false;
-    if OpenClipboard(null_mut()) != 0 {
+    if OpenClipboard(BAR.load(Relaxed) as HWND) != 0 {
         EmptyClipboard();
         clip = !SetClipboardData(2, bmp as _).is_null(); // CF_BITMAP: the clipboard owns the bitmap from here on
         CloseClipboard();

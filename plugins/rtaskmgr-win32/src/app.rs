@@ -174,6 +174,23 @@ fn page_buttons(p: Page) -> Vec<(Btn, &'static str, char)> {
     }
 }
 
+fn header_col_at(col_x: &[i32], ncols: usize, x: i32) -> Option<usize> {
+    if col_x.len() <= ncols {
+        return None;
+    }
+    (0..ncols).find(|&i| x >= col_x[i] && x < col_x[i + 1])
+}
+
+fn theme_seg_at(card_r: i32, scale: f64, x: i32) -> Option<u8> {
+    let ctl_l = card_r - (200.0 * scale) as i32;
+    let ctl_r = card_r - (16.0 * scale) as i32;
+    if x < ctl_l || x >= ctl_r {
+        return None;
+    }
+    let seg_w = ((ctl_r - ctl_l) / 3).max(1);
+    Some(((x - ctl_l) / seg_w).clamp(0, 2) as u8)
+}
+
 impl App {
     // ================= раскладка =================
     pub fn compute_layout(&self, g: &G, ui: &Ui, d: &Data, w: i32, h: i32) -> Lay {
@@ -196,9 +213,12 @@ impl App {
         }
         buttons.reverse();
         let btn_left = buttons.first().map_or(band.r, |b| b.0.l);
-        let sw = px(440.0).min((btn_left - title.l - px(220.0)).max(px(160.0)));
-        let sx = (band.l + btn_left) / 2 - sw / 2 + px(60.0);
-        let search = R::new(sx.max(title.l + px(190.0)), px(10.0), (sx.max(title.l + px(190.0))) + sw, px(10.0 + 32.0));
+        let search_min_l = title.l + px(190.0);
+        let search_max_r = (btn_left - px(8.0)).max(search_min_l);
+        let avail = (search_max_r - search_min_l).max(0);
+        let sw = px(440.0).min(avail);
+        let sx = ((band.l + btn_left) / 2 - sw / 2 + px(60.0)).clamp(search_min_l, (search_max_r - sw).max(search_min_l));
+        let search = R::new(sx, px(10.0), (sx + sw).min(search_max_r), px(10.0 + 32.0));
         let body = R::new(nav_w, band.b, w, h);
         let mut lay = Lay {
             client: R::new(0, 0, w, h),
@@ -321,11 +341,11 @@ impl App {
 
     /// Ставит поле поиска в шапку (оно настоящее, а рамка вокруг нарисована).
     pub fn place_search(&self) {
-        let ui = self.ui.borrow();
-        let Some(lay) = &ui.lay else { return };
-        let show = ui.page_has_search();
-        let s = self.scale;
-        let r = lay.search;
+        let (show, r, s) = {
+            let ui = self.ui.borrow();
+            let Some(lay) = &ui.lay else { return };
+            (ui.page_has_search() && lay.search.w() >= (90.0 * self.scale) as i32, lay.search, self.scale)
+        };
         if self.search_rect.get() != r || self.search.visible() != show {
             self.search_rect.set(r);
             let lg = |v: i32| (v as f64 / s).round() as i32;
@@ -359,7 +379,7 @@ impl App {
             _ if ui.has_table() => {
                 if lay.header.contains(x, y) {
                     let cols = columns(ui.page);
-                    return (0..cols.len()).find(|&i| x >= lay.col_x[i] && x < lay.col_x[i + 1]).map_or(Hit::None, Hit::Header);
+                    return header_col_at(&lay.col_x, cols.len(), x).map_or(Hit::None, Hit::Header);
                 }
                 if lay.rows_area.contains(x, y) {
                     let content = ui.rows.len() as f64 * (ROW_H * self.scale).round();
@@ -370,9 +390,11 @@ impl App {
                     let i = i.floor() as usize;
                     if i < ui.rows.len() {
                         let r = &ui.rows[i];
-                        let chev_x = lay.col_x[0] + (12.0 * self.scale) as i32 + r.depth as i32 * (22.0 * self.scale) as i32;
-                        if matches!(ui.page, Page::Processes | Page::Users) && r.expandable && x >= chev_x - (4.0 * self.scale) as i32 && x < chev_x + (22.0 * self.scale) as i32 {
-                            return Hit::Chevron(i);
+                        if let Some(&c0) = lay.col_x.first() {
+                            let chev_x = c0 + (12.0 * self.scale) as i32 + r.depth as i32 * (22.0 * self.scale) as i32;
+                            if matches!(ui.page, Page::Processes | Page::Users) && r.expandable && x >= chev_x - (4.0 * self.scale) as i32 && x < chev_x + (22.0 * self.scale) as i32 {
+                                return Hit::Chevron(i);
+                            }
                         }
                         return Hit::Row(i);
                     }
@@ -407,14 +429,15 @@ impl App {
                 let area = lay.rows_area.h() as f64;
                 if content > area {
                     let thumb = ((area / content) * area).max(24.0 * self.scale);
-                    ui.scroll = (s0 + (y - sy) as f64 * (content - area) / (area - thumb)).clamp(0.0, content - area);
+                    ui.scroll = (s0 + (y - sy) as f64 * (content - area) / (area - thumb).max(1.0)).clamp(0.0, content - area);
                     redraw = true;
                 }
             }
         // подсказка над ячейкой «Подозрительное»: появляется после короткой паузы
         let mut want_tip: Option<(String, (i32, i32))> = None;
         if let (Hit::Row(i), Some(lay)) = (hit, &ui.lay)
-            && ui.page == Page::Processes {
+            && ui.page == Page::Processes
+            && lay.col_x.len() >= 2 {
                 let last = lay.col_x.len() - 2;
                 if x >= lay.col_x[last] && x < lay.col_x[last + 1]
                     && let Some(r) = ui.rows.get(i)
@@ -587,6 +610,22 @@ impl App {
             unsafe { SetFocus(self.search.handle.hwnd().unwrap_or(hwnd)) };
             return;
         }
+        if page == Page::Insights {
+            let step = (40.0 * self.scale).round();
+            let mut ui = self.ui.borrow_mut();
+            match vk as i32 {
+                VK_DOWN => ui.scroll += step,
+                VK_UP => ui.scroll = (ui.scroll - step).max(0.0),
+                VK_NEXT => ui.scroll += step * 6.0,
+                VK_PRIOR => ui.scroll = (ui.scroll - step * 6.0).max(0.0),
+                VK_HOME => ui.scroll = 0.0,
+                VK_END => ui.scroll += step * 100.0,
+                _ => return,
+            }
+            drop(ui);
+            self.invalidate();
+            return;
+        }
         if !self.ui.borrow().has_table() || n == 0 {
             return;
         }
@@ -653,6 +692,8 @@ impl App {
             ui.search.clear();
             ui.rows.clear();
             ui.tip = None;
+            ui.lay = None;
+            ui.hit = Hit::None;
         }
         self.search.set_text("");
         {
@@ -790,9 +831,9 @@ impl App {
         let Some((id, r)) = id else { return };
         match id {
             SettingId::Theme => {
-                let ctl_l = r.r - (200.0 * self.scale) as i32;
-                let seg = ((x - ctl_l) / (((200.0 * self.scale) as i32 - (16.0 * self.scale) as i32) / 3).max(1)).clamp(0, 2);
-                self.do_act(Act::SetTheme(seg as u8));
+                if let Some(seg) = theme_seg_at(r.r, self.scale, x) {
+                    self.do_act(Act::SetTheme(seg));
+                }
             }
             SettingId::Tray => self.do_act(Act::ToggleTray),
             SettingId::Autostart => self.do_act(Act::ToggleAutostart),
@@ -984,7 +1025,7 @@ impl App {
                     if let Ok(i) = row.key.parse::<usize>() {
                         let mut d = self.data.borrow_mut();
                         if i < d.rules.len() {
-                            d.rules.remove(i);
+                            d.delete_rule(i);
                         }
                     }
                     self.save_settings();
@@ -1280,6 +1321,10 @@ impl App {
         if let Some(s) = self.data.borrow_mut().etw.take() {
             crate::net::stop(s);
         }
+        let b = self.edit_brush.replace(0);
+        if b != 0 {
+            unsafe { winapi::um::wingdi::DeleteObject(b as _) };
+        }
         self.tray.set_visibility(false);
         nwg::stop_thread_dispatch();
     }
@@ -1330,19 +1375,21 @@ fn build_menu(items: &[MI], acts: &mut Vec<Act>) -> HMENU {
 /// Тёмные/светлые системные меню (недокументированные функции uxtheme: 135 — SetPreferredAppMode, 136 — FlushMenuThemes).
 pub fn set_menu_theme(dark: bool) {
     use winapi::um::libloaderapi::{GetProcAddress, LoadLibraryW};
-    unsafe {
+    static PROCS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    let &(set_ptr, flush_ptr) = PROCS.get_or_init(|| unsafe {
         let lib = LoadLibraryW(wide("uxtheme.dll").as_ptr());
         if lib.is_null() {
-            return;
+            return (0, 0);
         }
-        let set = GetProcAddress(lib, 135 as *const i8);
-        let flush = GetProcAddress(lib, 136 as *const i8);
-        if !set.is_null() {
-            let f: extern "system" fn(i32) -> i32 = std::mem::transmute(set);
+        (GetProcAddress(lib, 135 as *const i8) as usize, GetProcAddress(lib, 136 as *const i8) as usize)
+    });
+    unsafe {
+        if set_ptr != 0 {
+            let f: extern "system" fn(i32) -> i32 = std::mem::transmute(set_ptr);
             f(if dark { 2 } else { 3 }); // ForceDark / ForceLight
         }
-        if !flush.is_null() {
-            let f: extern "system" fn() = std::mem::transmute(flush);
+        if flush_ptr != 0 {
+            let f: extern "system" fn() = std::mem::transmute(flush_ptr);
             f();
         }
     }
@@ -1359,6 +1406,18 @@ mod tests {
         got.sort();
         assert_eq!(got, vec![1, 2, 3, 4]);
         assert_eq!(descendants(&parents, &[9]), vec![9]);
+    }
+
+    #[test]
+    fn header_and_theme_hit_helpers_are_bounds_safe() {
+        // Switching from a narrower table (3 cols) to Processes (8 cols) must not panic on stale col_x.
+        assert_eq!(header_col_at(&[0, 100, 200, 300], 8, 150), None);
+        assert_eq!(header_col_at(&[0, 100, 200, 300], 3, 150), Some(1));
+        // Clicking the card title on the left must not select Light theme (0).
+        assert_eq!(theme_seg_at(800, 1.0, 250), None);
+        assert_eq!(theme_seg_at(800, 1.0, 610), Some(0));
+        assert_eq!(theme_seg_at(800, 1.0, 770), Some(2));
+        assert_eq!(theme_seg_at(800, 1.0, 790), None);
     }
 }
 

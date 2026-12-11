@@ -41,7 +41,20 @@ fn find_scheme() -> Option<String> {
     powercfg(&["/l"]).lines().find(|l| l.contains(NAME)).and_then(guid_in)
 }
 
+fn is_uuid(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter().enumerate().all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
 fn guid_in(s: &str) -> Option<String> {
+    if let Some(uuid) = s.split(|c: char| !(c.is_ascii_hexdigit() || c == '-')).find(|tok| is_uuid(tok)) {
+        return Some(uuid.to_string());
+    }
     let i = s.find("GUID:")? + 5;
     s[i..].split_whitespace().next().map(str::to_owned)
 }
@@ -87,6 +100,14 @@ mod tests {
     #[test]
     fn parses_guid() {
         assert_eq!(super::guid_in("Power Scheme GUID: abc-123  (SuperSaver)").as_deref(), Some("abc-123"));
+        assert_eq!(
+            super::guid_in("GUID схемы питания: 381b4222-f694-41f0-9685-ff5bb260df2e  (SuperSaver)").as_deref(),
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+        );
+        assert_eq!(
+            super::guid_in("电源方案 381b4222-f694-41f0-9685-ff5bb260df2e (SuperSaver)").as_deref(),
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+        );
         assert_eq!(super::guid_in("nothing"), None);
     }
 }

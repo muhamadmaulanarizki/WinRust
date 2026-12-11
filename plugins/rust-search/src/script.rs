@@ -103,15 +103,37 @@ impl Host for NullHost {
 /// What `open()` may open: web pages, Windows settings pages, shell folders, existing folders and documents. Never a
 /// program or a script (an .exe, a shortcut, a .bat ...): a script mod must not be able to run code outside the sandbox.
 pub fn may_open(t: &str) -> bool {
-    let l = t.trim().to_ascii_lowercase();
+    let trimmed = t.trim();
+    let l = trimmed.to_ascii_lowercase();
     if l.starts_with("https://") || l.starts_with("http://") || l.starts_with("ms-settings:") || l.starts_with("shell:") {
         return true;
     }
     const RUNS: &[&str] = &[
         "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "scr", "pif", "lnk", "url", "reg", "hta", "cpl", "msc", "jar", "appref-ms", "application", "settingcontent-ms", "library-ms", "search-ms",
     ];
-    let p = std::path::Path::new(t.trim());
-    p.is_absolute() && (p.is_dir() || (p.is_file() && p.extension().is_some_and(|e| !RUNS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))))
+    let no_trail = trimmed.trim_end_matches(['.', ' ']);
+    if no_trail.get(2..).is_some_and(|rest| rest.contains(':')) {
+        return false; // reject NTFS Alternate Data Streams after drive prefix
+    }
+    let ext_ok = |path: &std::path::Path| {
+        path.extension().is_some_and(|e| {
+            let ext = e.to_string_lossy().trim_end_matches(['.', ' ']).to_ascii_lowercase();
+            !ext.is_empty() && !RUNS.contains(&ext.as_str())
+        })
+    };
+    let p = std::path::Path::new(no_trail);
+    let orig = std::path::Path::new(trimmed);
+    if !orig.is_absolute() && !p.is_absolute() {
+        return false;
+    }
+    if orig.is_dir() || p.is_dir() {
+        return true;
+    }
+    let check_path = std::fs::canonicalize(trimmed).ok().or_else(|| std::fs::canonicalize(no_trail).ok());
+    if let Some(canon) = check_path {
+        return canon.is_dir() || (canon.is_file() && ext_ok(&canon));
+    }
+    (orig.is_file() || p.is_file()) && ext_ok(p)
 }
 
 // ---------------------------------------------------------------- permissions
@@ -470,6 +492,8 @@ pub struct Ctx {
     pub dir: PathBuf,
 }
 
+static IO_LOCK: Mutex<()> = Mutex::new(());
+
 impl Ctx {
     fn file(&self, kind: &str, ext: &str) -> PathBuf {
         self.dir.join(kind).join(format!("{}.{ext}", self.name))
@@ -482,11 +506,16 @@ impl Ctx {
     }
     /// Appends a line to the mod's log (kept under 256 KB: an old half is dropped).
     pub fn log(&self, line: &str) {
+        let _guard = IO_LOCK.lock().unwrap();
         let f = self.log_file();
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let mut old = std::fs::read_to_string(&f).unwrap_or_default();
         if old.len() > 256 * 1024 {
-            old = old[old.len() / 2..].to_string();
+            let mut mid = old.len() / 2;
+            while mid < old.len() && !old.is_char_boundary(mid) {
+                mid += 1;
+            }
+            old = old[mid..].to_string();
             if let Some(n) = old.find('\n') {
                 old = old[n + 1..].to_string();
             }
@@ -557,6 +586,7 @@ fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg
     {
         let c = ctx.clone();
         e.register_fn("setting", move |key: &str, default: Dynamic| -> String {
+            let _guard = IO_LOCK.lock().unwrap();
             let f = c.settings_file();
             let mut kv = kv_read(&f);
             match kv.iter().find(|(k, _)| k == key) {
@@ -571,6 +601,7 @@ fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg
         });
         let c = ctx.clone();
         e.register_fn("save", move |key: &str, value: Dynamic| {
+            let _guard = IO_LOCK.lock().unwrap();
             let f = c.file("data", "txt");
             let mut kv = kv_read(&f);
             kv.retain(|(k, _)| k != key);
@@ -579,6 +610,7 @@ fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg
         });
         let c = ctx.clone();
         e.register_fn("load", move |key: &str, default: Dynamic| -> Dynamic {
+            let _guard = IO_LOCK.lock().unwrap();
             kv_read(&c.file("data", "txt")).into_iter().find(|(k, _)| k == key).map_or(default, |(_, v)| v.into())
         });
     }
@@ -1091,5 +1123,18 @@ command \"j\" { let m = parse_json(fetch(\"https://api.example.com/x\")); `${m.u
             check(&src).unwrap_or_else(|err| panic!("{}: {err}", e.path().display()));
             assert!(header(&src, "name").is_some(), "{}: no // name: line", e.path().display());
         }
+    }
+
+    #[test]
+    fn may_open_rejects_trailing_dots_and_ads_and_log_truncates_utf8_safely() {
+        assert!(!may_open(r"C:\Windows\System32\cmd.exe."));
+        assert!(!may_open(r"C:\Windows\System32\cmd.exe "));
+        assert!(!may_open(r"C:\temp\note.txt:hidden.exe"));
+        let ctx = Ctx { name: format!("utf8-test-{}", std::process::id()), dir: dir() };
+        let big = "Привет ".repeat(40_000);
+        let _ = std::fs::create_dir_all(ctx.log_file().parent().unwrap());
+        std::fs::write(ctx.log_file(), &big).unwrap();
+        ctx.log("after");
+        assert!(std::fs::read_to_string(ctx.log_file()).unwrap().ends_with("after\n"));
     }
 }

@@ -373,20 +373,27 @@ fn load_saved(drive: char, j: &USN_JOURNAL_DATA_V0) -> Option<(Index, i64)> {
 /// Writes the snapshot (temp file + rename, so a crash never leaves a torn file) if anything changed.
 fn save(drive: char, sh: &Mutex<Shared>) {
     let Some(path) = index_path(drive) else { return };
-    let mut g = sh.lock().unwrap();
-    if !g.dirty {
-        return;
+    let mut buf = Vec::new();
+    {
+        let mut g = sh.lock().unwrap();
+        if !g.dirty {
+            return;
+        }
+        if g.idx.write_to(&mut buf, g.jid, g.usn).is_err() {
+            return;
+        }
+        g.dirty = false;
     }
     let tmp = path.with_extension("tmp");
     let r = fs::create_dir_all(path.parent().unwrap()).and_then(|_| {
         let mut w = BufWriter::new(File::create(&tmp)?);
-        g.idx.write_to(&mut w, g.jid, g.usn)?;
+        w.write_all(&buf)?;
         w.flush()?;
         fs::rename(&tmp, &path)
     });
-    match r {
-        Ok(()) => g.dirty = false,
-        Err(e) => eprintln!("cannot save index to {}: {e}", path.display()),
+    if let Err(e) = r {
+        sh.lock().unwrap().dirty = true;
+        eprintln!("cannot save index to {}: {e}", path.display());
     }
 }
 
@@ -505,11 +512,24 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     let j = journal(h)?; // read the cursor BEFORE scanning so no change is missed
     let t = Instant::now();
     // A saved snapshot is only a head start: the journal replays everything that changed since it was written.
-    let (idx, usn, how) = match load_saved(drive, &j) {
-        Some((idx, usn)) => (idx, usn, "loaded"),
-        None => (scan(h)?, j.NextUsn, "scanned"),
+    let scan_volume = |d| -> Result<Index, String> {
+        let h = open_volume(d)?;
+        let res = scan(h);
+        unsafe { CloseHandle(h) };
+        res
     };
-    unsafe { CloseHandle(h) };
+    let (idx, usn, how) = match load_saved(drive, &j) {
+        Some((idx, usn)) => {
+            unsafe { CloseHandle(h) };
+            (idx, usn, "loaded")
+        }
+        None => {
+            let res = scan(h);
+            unsafe { CloseHandle(h) };
+            (res?, j.NextUsn, "scanned")
+        }
+    };
+    let _ = scan_volume;
     eprintln!("{how} {} entries in {:?}, serving {}", idx.len(), t.elapsed(), pipe_name(drive));
     let idx = Arc::new(Mutex::new(Shared { idx, jid: j.UsnJournalID, usn, dirty: how == "scanned" }));
 
@@ -553,7 +573,10 @@ fn bench(drive: char, args: &[String]) -> Result<(), String> {
     if terms.is_empty() {
         return Err("usage: rs --bench <term>".into());
     }
-    let idx = scan(open_volume(drive)?)?;
+    let h = open_volume(drive)?;
+    let idx = scan(h);
+    unsafe { CloseHandle(h) };
+    let idx = idx?;
     for _ in 0..5 {
         let t = Instant::now();
         let (_, total) = query(&idx, drive, &terms);
@@ -708,10 +731,16 @@ fn main() {
     // No service anywhere: scan the volume(s) ourselves (needs an admin shell).
     for d in explicit.map_or_else(fixed_ntfs_drives, |d| vec![d]) {
         let t = Instant::now();
-        let idx = open_volume(d).and_then(scan).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1);
-        });
+        let idx = open_volume(d)
+            .and_then(|h| {
+                let res = scan(h);
+                unsafe { CloseHandle(h) };
+                res
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            });
         eprintln!("no server running; indexed {} entries on {d}: in {:?}", idx.len(), t.elapsed());
         print!("{}", render(&idx, d, &terms));
     }

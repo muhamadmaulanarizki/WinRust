@@ -47,26 +47,17 @@ pub(crate) unsafe fn toggle_mute() {
     }
 }
 
-thread_local! {
-    static WLAN: Cell<usize> = const { Cell::new(0) }; // WLAN client handle, opened once (opening it talks to wlansvc every time)
-}
+static BG_WIFI: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static BG_INET: AtomicBool = AtomicBool::new(true);
+static WIFI_BUSY: AtomicBool = AtomicBool::new(false);
 
-pub(crate) unsafe fn read_wifi() {
-    let mut h: HANDLE = WLAN.get() as HANDLE;
+unsafe fn poll_wifi_worker() {
+    let mut h: HANDLE = null_mut();
     let mut q = -1;
-    if h.is_null() {
-        let mut ver = 0u32;
-        if WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
-            h = null_mut();
-        }
-        WLAN.set(h as usize);
-    }
-    if !h.is_null() {
+    let mut ver = 0u32;
+    if WlanOpenHandle(2, null(), &mut ver, &mut h) == 0 && !h.is_null() {
         let mut list: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
-        if WlanEnumInterfaces(h, null(), &mut list) != 0 {
-            WlanCloseHandle(h, null()); // stale handle (service restarted): reopen next time
-            WLAN.set(0);
-        } else {
+        if WlanEnumInterfaces(h, null(), &mut list) == 0 && !list.is_null() {
             let l = &*list;
             for i in 0..l.dwNumberOfItems as usize {
                 let ifc = &*l.InterfaceInfo.as_ptr().add(i);
@@ -84,8 +75,9 @@ pub(crate) unsafe fn read_wifi() {
             }
             WlanFreeMemory(list as *const _);
         }
+        WlanCloseHandle(h, null());
     }
-    WIFI.set(q);
+    BG_WIFI.store(q, Relaxed);
     // Windows' own verdict (the same one its tray icon shows): a connection without internet is not "online"
     use windows_sys::Win32::{Foundation::FARPROC, Networking::WinSock::{NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintConstrainedInternetAccess, NetworkConnectivityLevelHintInternetAccess}};
     type Hint = unsafe extern "system" fn(*mut NL_NETWORK_CONNECTIVITY_HINT) -> u32;
@@ -94,10 +86,22 @@ pub(crate) unsafe fn read_wifi() {
     let get = *HINT.get_or_init(|| GetProcAddress(LoadLibraryW(wide("iphlpapi.dll").as_ptr()), c"GetNetworkConnectivityHint".as_ptr().cast()));
     let mut hint: NL_NETWORK_CONNECTIVITY_HINT = zeroed();
     // a failed call (old Windows) counts as online: never show "no internet" on a guess
-    INET.set(get.is_none_or(|f| std::mem::transmute::<_, Hint>(f)(&mut hint) != 0) || {
+    let online = get.is_none_or(|f| std::mem::transmute::<_, Hint>(f)(&mut hint) != 0) || {
         let lvl = hint.ConnectivityLevel;
         lvl == NetworkConnectivityLevelHintInternetAccess || lvl == NetworkConnectivityLevelHintConstrainedInternetAccess
-    });
+    };
+    BG_INET.store(online, Relaxed);
+}
+
+pub(crate) unsafe fn read_wifi() {
+    WIFI.set(BG_WIFI.load(Relaxed));
+    INET.set(BG_INET.load(Relaxed));
+    if !WIFI_BUSY.swap(true, Relaxed) {
+        std::thread::spawn(|| unsafe {
+            poll_wifi_worker();
+            WIFI_BUSY.store(false, Relaxed);
+        });
+    }
 }
 
 /// What the network icon shows.

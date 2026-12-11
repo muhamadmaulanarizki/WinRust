@@ -449,7 +449,9 @@ unsafe fn apply(h: HWND) {
 
 /// The search box: borderless, in the window's font and colours, with a hint while empty.
 unsafe fn style_edit(edit: HWND) {
+    let old_font = SendMessageW(edit, WM_GETFONT, 0, 0) as isize;
     SendMessageW(edit, WM_SETFONT, ui::font(14, 400, ui::ui_face()) as usize, 1);
+    if old_font != 0 { DeleteObject(old_font as _); }
     let hint = w(t!("Поиск в корзине", "Search the Recycle Bin", ja: "ごみ箱を検索", pt: "Pesquisar na Lixeira", zh: "搜索回收站"));
     SendMessageW(edit, 0x1501, 1, hint.as_ptr() as isize); // EM_SETCUEBANNER, shown while focused too
     let old = EDIT_BRUSH.replace(0);
@@ -638,7 +640,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             0
         }
-        WM_DESTROY => { PostQuitMessage(0); 0 }
+        WM_DESTROY => {
+            for f in FONTS.replace([0; 4]).into_iter().filter(|&f| f != 0) { DeleteObject(f as _); }
+            let eb = EDIT_BRUSH.replace(0);
+            if eb != 0 { DeleteObject(eb as _); }
+            let ef = SendMessageW(EDIT.get(), WM_GETFONT, 0, 0) as isize;
+            if ef != 0 { DeleteObject(ef as _); }
+            let ic = BIG_ICON.replace(0);
+            if ic != 0 { DestroyIcon(ic as _); }
+            PostQuitMessage(0);
+            0
+        }
         _ => DefWindowProcW(h, m, wp, lp),
     }
 }

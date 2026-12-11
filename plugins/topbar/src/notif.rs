@@ -43,12 +43,17 @@ fn read() -> windows::core::Result<Option<Vec<Note>>> {
     Ok(Some(v))
 }
 
-/// Runs `f` on the listener (if given), then reads the list again. One thread at a time.
+/// Runs `f` on the listener (if given), then reads the list again. Serialized across background calls.
 fn run(f: Option<Box<dyn FnOnce(&UserNotificationListener) + Send>>) {
-    if BUSY.swap(true, Relaxed) && f.is_none() {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    static QUEUED: AtomicBool = AtomicBool::new(false);
+    if f.is_none() && (BUSY.load(Relaxed) || QUEUED.swap(true, Relaxed)) {
         return;
     }
+    BUSY.store(true, Relaxed);
     std::thread::spawn(move || {
+        let _guard = SERIAL.lock().unwrap();
+        QUEUED.store(false, Relaxed);
         unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
         if let (Some(f), Ok(l)) = (f, UserNotificationListener::Current()) {
             f(&l);

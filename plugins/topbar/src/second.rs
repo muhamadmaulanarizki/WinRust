@@ -74,7 +74,10 @@ pub(crate) unsafe fn sync() {
         let hi = GetModuleHandleW(null());
         let class = wide("topbar_second");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() });
-        let made = want.iter().map(|&m| (CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, m[0], m[1], 1, 1, null_mut(), null_mut(), hi, null()), m)).collect();
+        let made: Vec<_> = want.iter().filter_map(|&m| {
+            let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, m[0], m[1], 1, 1, null_mut(), null_mut(), hi, null());
+            (!hw.is_null()).then_some((hw, m))
+        }).collect();
         BARS.set(made);
     }
     for (w, m) in bars() {
@@ -99,7 +102,7 @@ pub(crate) unsafe fn update(main: HWND) {
     for (w, m) in list {
         let shown = IsWindowVisible(w) != 0;
         let b = bar_rect(m, height(), at_top());
-        let edge = if at_top() { pt.y <= m[1] } else { pt.y >= m[3] - 1 };
+        let edge = if at_top() { pt.y == m[1] } else { pt.y == m[3] - 1 };
         let over = pt.x >= b[0] && pt.x < b[2] && (edge || (shown && pt.y >= b[1] && pt.y < b[3]));
         let show = covered != Some(m) && (!i18n::style::autohide() || over || fly::any_open());
         if show != shown {
@@ -136,10 +139,12 @@ pub(crate) unsafe fn restore_work_areas() {
 /// (left of the first button, button width) for `n` buttons on a bar `w` wide with `side` kept free at both ends.
 fn row(w: i32, n: i32, gap: i32, max: i32, side: i32, left: bool) -> (i32, i32) {
     let n = n.max(1);
-    let room = w - 2 * side;
+    let room = (w - 2 * side).max(max / 3);
     let bw = ((room + gap) / n - gap).clamp(max / 3, max);
     let used = n * (bw + gap) - gap;
-    (if left { gap } else { ((w - used) / 2).max(gap) }, bw)
+    let max_x0 = (w - side - used).max(gap);
+    let x0 = if left { gap } else { ((w - used) / 2).clamp(gap, max_x0) };
+    (x0, bw)
 }
 
 fn clock_w() -> i32 {
@@ -224,8 +229,8 @@ unsafe fn shown(w: HWND) -> Vec<usize> {
     })
 }
 
-unsafe fn geometry(width: i32, n: i32) -> (i32, i32, i32) {
-    let tray = TAPPS.with_borrow(|t| t.len().min(8)) as i32 * sc(TRAY_W); // shortcut: room for 8 kept icons before they meet the buttons
+unsafe fn geometry(width: i32, n: i32, n_icons: usize) -> (i32, i32, i32) {
+    let tray = (n_icons + 1) as i32 * sc(TRAY_W);
     let (x0, bw) = row(width, n, sc(4), sc(44), clock_w() + tray, i18n::style::align_left());
     (x0, bw, n)
 }
@@ -238,14 +243,15 @@ unsafe fn hit(w: HWND, x: i32) -> i32 {
         return CLOCK;
     }
     let n_icons = icons(w).len();
-    if x >= tray_x(r.right, n_icons, 0) {
-        let k = ((x - tray_x(r.right, n_icons, 0)) / sc(TRAY_W).max(1)) as usize;
+    let tx0 = tray_x(r.right, n_icons, 0);
+    if x >= tx0 {
+        let k = ((x - tx0) / sc(TRAY_W).max(1)) as usize;
         return if k == 0 { CHEV } else { TAPP + k as i32 - 1 };
     }
     let list = shown(w);
-    let (x0, bw, n) = geometry(r.right, list.len() as i32);
+    let (x0, bw, n) = geometry(r.right, list.len() as i32, n_icons);
     let (d, step) = (x - x0, bw + sc(4));
-    if d < 0 || d % step >= bw || d / step >= n { NONE } else { list[(d / step) as usize] as i32 }
+    if d < 0 || d % step >= bw || d / step >= n || x + bw > tx0 { NONE } else { list[(d / step) as usize] as i32 }
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -266,12 +272,17 @@ unsafe fn paint(hwnd: HWND) {
     let mid = (top + bot) / 2;
     let hot = if HOT.get().0 == hwnd { HOT.get().1 } else { NONE };
     let fg = GetForegroundWindow();
+    let kept = icons(hwnd);
+    let tx0 = tray_x(cr.right, kept.len(), 0);
     let list = shown(hwnd);
-    let (x0, bw, _) = geometry(cr.right, list.len() as i32);
+    let (x0, bw, _) = geometry(cr.right, list.len() as i32, kept.len());
     BTNS.with_borrow(|btns| {
         for (slot, &i) in list.iter().enumerate() {
             let Some(b) = btns.get(i) else { continue };
             let x = x0 + slot as i32 * (bw + sc(4));
+            if x + bw > tx0 {
+                break;
+            }
             let r = RECT { left: x, top, right: x + bw, bottom: bot };
             let away = crate::opt(crate::Opt::OwnMonitor) != 0 && b.mon == 0;
             let act = !away && b.wins.contains(&fg);
@@ -307,7 +318,6 @@ unsafe fn paint(hwnd: HWND) {
         }
     });
 
-    let kept = icons(hwnd);
     let cell = |k: usize| {
         let left = tray_x(cr.right, kept.len(), k);
         RECT { left, top, right: left + sc(TRAY_W), bottom: bot }

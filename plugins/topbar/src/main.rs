@@ -655,6 +655,11 @@ unsafe fn clipped(c: &RECT) -> bool {
         || c.bottom < GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)
 }
 
+const SW_ALT_TIMER: usize = 2;
+pub(crate) static SW_WAIT_ALT: AtomicBool = AtomicBool::new(false);
+static HOOK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const HOOK_DRAG_WATCH: u32 = WM_USER + 1;
+
 unsafe fn alt_tab(back: bool) {
     let sw = SWWND.get();
     if IsWindowVisible(sw) == 0 {
@@ -700,7 +705,11 @@ unsafe fn alt_tab(back: bool) {
             force_fg(sw);
         }
     } else {
-        SW.with_borrow_mut(|(v, i)| *i = if back { (*i + v.len() - 1) % v.len() } else { (*i + 1) % v.len() });
+        SW.with_borrow_mut(|(v, i)| {
+            if !v.is_empty() {
+                *i = if back { (*i + v.len() - 1) % v.len() } else { (*i + 1) % v.len() };
+            }
+        });
     }
     InvalidateRect(sw, null(), 0);
 }
@@ -718,6 +727,9 @@ unsafe fn sw_layout(sw: HWND) {
     SW_CARDS.with_borrow_mut(|(_, ids)| thumbs::unregister(sw, ids));
     SetWindowRgn(sw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(18), rr(18)), 1);
     SetWindowPos(sw, HWND_TOPMOST, mon.left + (scr - w) / 2, mon.top + (sch - h) / 2, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if SW_WAIT_ALT.load(Relaxed) {
+        SetTimer(sw, SW_ALT_TIMER, 80, None);
+    }
     let ids = thumbs::register(sw, &wins, &rects);
     SW_CARDS.set((rects, ids));
 }
@@ -746,8 +758,11 @@ unsafe fn alt_close() {
 
 /// Alt released: switch to the selected window (restored if minimized). Esc: just close.
 unsafe fn alt_done(cancel: bool) {
-    ShowWindow(SWWND.get(), SW_HIDE);
-    KillTimer(SWWND.get(), SW_CLIP_TIMER);
+    let sw = SWWND.get();
+    ShowWindow(sw, SW_HIDE);
+    KillTimer(sw, SW_CLIP_TIMER);
+    KillTimer(sw, SW_ALT_TIMER);
+    SW_WAIT_ALT.store(false, Relaxed);
     SW_CARDS.with_borrow_mut(|(r, ids)| {
         thumbs::unregister(SWWND.get(), ids);
         r.clear();
@@ -809,6 +824,16 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEWHEEL => alt_tab((wp >> 16) as i16 > 0),
         WM_TIMER if wp == SW_CLIP_TIMER => { ClipCursor(null()); }
+        WM_TIMER if wp == SW_ALT_TIMER => {
+            if SWITCHING.load(Relaxed) && SW_WAIT_ALT.load(Relaxed) && GetAsyncKeyState(VK_MENU as i32) >= 0 {
+                SWITCHING.store(false, Relaxed);
+                alt_done(false);
+            }
+        }
+        WM_ACTIVATE if wp & 0xffff == 0 && SWITCHING.load(Relaxed) && SW_CLIP.with(|c| c.get().is_some()) => {
+            SWITCHING.store(false, Relaxed);
+            alt_done(false);
+        }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
@@ -1232,6 +1257,9 @@ unsafe fn reload_icons() {
         }
         icons.clear();
     });
+    META.with_borrow_mut(|m| m.clear());
+    fly::clear_icons();
+    thumbs::clear_cache();
     refresh_buttons();
 }
 
@@ -2011,6 +2039,14 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     if x >= l.apps.0 {
         return TAPP + (x - l.apps.0) / sc(24);
     }
+    let slots = lead_keys().iter().filter(|&&k| k == SEARCH).count() as i32;
+    if slots > 1 {
+        if let Some(sx) = l.lead_pos(SEARCH) {
+            if x >= sx && x < sx + slots * (l.bw + l.gap) - l.gap {
+                return SEARCH;
+            }
+        }
+    }
     let n = primary_n() as i32 + l.lead - i32::from(sl);
     let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
     if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), opt(Opt::StartFirst) != 0, sl) }
@@ -2241,8 +2277,10 @@ unsafe fn fs_update(hwnd: HWND) {
     let sh = GetSystemMetrics(SM_CYSCREEN);
     let sw = GetSystemMetrics(SM_CXSCREEN);
     let over = if vert() {
-        if i18n::style::side() == i18n::style::Side::Left { pt.x <= 0 || (pt.x < bar_h() && BAR_P.get() > 0.0) } else { pt.x >= sw - 1 || (pt.x >= sw - bar_h() && BAR_P.get() > 0.0) }
-    } else if at_top() { pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) };
+        pt.y >= 0 && pt.y < sh && if i18n::style::side() == i18n::style::Side::Left { pt.x == 0 || (pt.x >= 0 && pt.x < bar_h() && BAR_P.get() > 0.0) } else { pt.x == sw - 1 || (pt.x >= sw - bar_h() && pt.x < sw && BAR_P.get() > 0.0) }
+    } else {
+        pt.x >= 0 && pt.x < sw && if at_top() { pt.y == 0 || (pt.y >= 0 && pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y == sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && pt.y < sh && BAR_P.get() > 0.0) }
+    };
     if fs || !(i18n::style::autohide() || dock_covered()) || fly::any_open() || over || tray_in_use() {
         DESK_T.set(now);
     }
@@ -2295,7 +2333,7 @@ unsafe fn dock_covered() -> bool {
 
 /// A bar that should be on screen but is hidden or off its edge (a late display change at boot) is put back (#287).
 unsafe fn keep_in_place(hwnd: HWND) {
-    if FULLSCREEN.load(Relaxed) || i18n::style::autohide() {
+    if FULLSCREEN.load(Relaxed) || i18n::style::autohide() || DESK_HIDE.load(Relaxed) {
         return;
     }
     if BAR_P.get() < 1.0 {
@@ -2666,11 +2704,12 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     if dc.is_null() {
         dc = CreateCompatibleDC(wdc);
     }
+    let new_bmp = CreateCompatibleBitmap(wdc, cr.right, h);
+    SelectObject(dc, new_bmp); // select before deleting old bmp so GDI actually frees it
     if !bmp.is_null() {
         DeleteObject(bmp);
     }
-    bmp = CreateCompatibleBitmap(wdc, cr.right, h);
-    SelectObject(dc, bmp); // the DC's first bitmap is the stock 1x1 one: nothing to give back
+    bmp = new_bmp;
     BG.set((dc, bmp, key));
     // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in
     let lit = mix(pal().bg, pal().text, 0.045);
@@ -3145,11 +3184,15 @@ fn next_spot((x, y): (i32, i32), mons: &[[i32; 4]]) -> Option<(i32, i32)> {
     Some((part(x, a[0], a[2], b[0], b[2]), part(y, a[1], a[3], b[1], b[3])))
 }
 
-thread_local! { static DRAG_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) }; }
-
-/// Only while a window is being dragged (#314): a middle click carries the pointer, and the window with it, to the next monitor.
 unsafe extern "system" fn drag_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if n >= 0 && (w == WM_MBUTTONDOWN as usize || w == WM_MBUTTONUP as usize) {
+        if GetAsyncKeyState(VK_LBUTTON as i32) >= 0 {
+            let tid = HOOK_TID.load(Relaxed);
+            if tid != 0 {
+                PostThreadMessageW(tid, HOOK_DRAG_WATCH, 0, 0);
+            }
+            return CallNextHookEx(null_mut(), n, w, l);
+        }
         let p = (*(l as *const MSLLHOOKSTRUCT)).pt;
         if let Some((x, y)) = next_spot((p.x, p.y), &monitors()) {
             if w == WM_MBUTTONDOWN as usize {
@@ -3162,12 +3205,9 @@ unsafe extern "system" fn drag_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 unsafe fn drag_watch(on: bool) {
-    let old = DRAG_HOOK.replace(null_mut());
-    if !old.is_null() {
-        UnhookWindowsHookEx(old);
-    }
-    if on && GetSystemMetrics(SM_CMONITORS) > 1 {
-        DRAG_HOOK.set(SetWindowsHookExW(WH_MOUSE_LL, Some(drag_hook), GetModuleHandleW(null()), 0));
+    let tid = HOOK_TID.load(Relaxed);
+    if tid != 0 {
+        PostThreadMessageW(tid, HOOK_DRAG_WATCH, usize::from(on && GetSystemMetrics(SM_CMONITORS) > 1), 0);
     }
 }
 
@@ -3234,8 +3274,7 @@ fn proc_args(pid: u32) -> String {
     if pid == 0 {
         return String::new();
     }
-    // the PEB first (microseconds); WMI only for a process that cannot be opened for reading
-    let cl = winrust_common::proc::cmdline(pid).or_else(|| wmi::string(r"root\cimv2", &format!("SELECT CommandLine FROM Win32_Process WHERE ProcessId={pid}"), "CommandLine"));
+    let cl = winrust_common::proc::cmdline(pid);
     let cl = cl.map(|c| c.trim().to_string()).unwrap_or_default();
     let rest = match cl.strip_prefix('"') {
         Some(r) => r.split_once('"').map_or("", |x| x.1),
@@ -3340,21 +3379,10 @@ unsafe fn open_cleaner() {
     }
 }
 
-unsafe extern "system" fn find_launcher(h: HWND, lp: LPARAM) -> i32 {
-    let mut cls = [0u16; 32];
-    let n = GetClassNameW(h, cls.as_mut_ptr(), 32).max(0) as usize;
-    if String::from_utf16_lossy(&cls[..n]) == "rs_launcher" {
-        *(lp as *mut HWND) = h;
-        return 0;
-    }
-    1
-}
-
 /// Asks the running rs-launcher to show itself by sending the message its Alt+Space hotkey produces.
 /// Faking the key presses did not reliably reach it from this (elevated) process. false = it is not running.
 unsafe fn open_launcher() -> bool {
-    let mut h: HWND = null_mut();
-    EnumWindows(Some(find_launcher), &mut h as *mut _ as LPARAM);
+    let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
     if h.is_null() {
         return false;
     }
@@ -3617,6 +3645,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                 alt_done(true);
             } else {
                 SWITCHING.store(true, Relaxed);
+                SW_WAIT_ALT.store(false, Relaxed);
                 alt_tab(false);
             }
         }
@@ -3943,12 +3972,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let drag = BUTTON_DRAG.take();
             if let Some(drag) = drag {
                 ReleaseCapture();
-                let target = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+                let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+                let target = hit(hwnd, x, y);
                 if drag.moved {
-                    if let Some(to) = drag_target(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32) { reorder_buttons(drag.button, to); }
+                    if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(drag.button, to); }
                     save_button_order();
                 } else if button_key(target).as_ref() == Some(&drag.button) {
                     click(target, true, false);
+                } else {
+                    let mut cr: RECT = zeroed();
+                    GetClientRect(hwnd, &mut cr);
+                    if x >= 0 && x < cr.right && y >= 0 && y < cr.bottom {
+                        if let Some(idx) = (1..BTNS.with_borrow(|b| b.len())).find(|&i| button_key(i as i32).as_ref() == Some(&drag.button)) {
+                            click(idx as i32, true, false);
+                        }
+                    }
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -4110,14 +4148,24 @@ fn main() {
         thread::spawn(|| {
             // every key waits for this thread: a game using all cores must not delay it (#308)
             windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), 15); // THREAD_PRIORITY_TIME_CRITICAL
+            HOOK_TID.store(windows_sys::Win32::System::Threading::GetCurrentThreadId(), Relaxed);
             let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
+            let mut mhook: HHOOK = null_mut();
             // Windows silently drops a low-level hook that once answers too slowly (busy boot), leaving Win+R, Start and
             // Alt+Tab dead with no explorer to fall back on: set it again now and then. Callbacks run only inside
             // GetMessageW on this thread, so swapping here never delivers a key twice.
             SetTimer(null_mut(), 0, 30_000, None);
             let mut m: MSG = zeroed();
             while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-                if m.message == WM_TIMER {
+                if m.message == HOOK_DRAG_WATCH {
+                    if !mhook.is_null() {
+                        UnhookWindowsHookEx(mhook);
+                        mhook = null_mut();
+                    }
+                    if m.wParam != 0 {
+                        mhook = SetWindowsHookExW(WH_MOUSE_LL, Some(drag_hook), GetModuleHandleW(null()), 0);
+                    }
+                } else if m.message == WM_TIMER {
                     let new = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
                     if !new.is_null() {
                         if !hook.is_null() {
@@ -4126,6 +4174,12 @@ fn main() {
                         hook = new;
                     }
                 }
+            }
+            if !mhook.is_null() {
+                UnhookWindowsHookEx(mhook);
+            }
+            if !hook.is_null() {
+                UnhookWindowsHookEx(hook);
             }
         });
         let mut m: MSG = zeroed();

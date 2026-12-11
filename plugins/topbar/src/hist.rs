@@ -64,6 +64,10 @@ unsafe fn set_text(bar: HWND, s: &str) -> bool {
         return false;
     }
     let p = GlobalLock(g) as *mut u16;
+    if p.is_null() {
+        GlobalFree(g);
+        return false;
+    }
     std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
     GlobalUnlock(g);
     if OpenClipboard(bar) == 0 {
@@ -100,7 +104,7 @@ pub unsafe fn show(bar: HWND, cx: i32) {
         let Some(s) = v.get(i) else {
             return HIST.with_borrow_mut(|h| h.clear());
         };
-        if set_text(bar as HWND, s) && !target.is_null() {
+        if set_text(bar as HWND, s) && !target.is_null() && IsWindow(target) != 0 {
             crate::force_fg(target);
             crate::keys(&[VK_CONTROL, b'V' as u16]);
         }

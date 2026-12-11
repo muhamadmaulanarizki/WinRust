@@ -203,6 +203,15 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             0
         }
+        WM_CAPTURECHANGED => {
+            ST.with_borrow_mut(|s| {
+                if let Some(s) = s {
+                    s.from = None;
+                }
+            });
+            InvalidateRect(hw, null(), 0);
+            0
+        }
         WM_LBUTTONUP => {
             ReleaseCapture();
             finish(hw);

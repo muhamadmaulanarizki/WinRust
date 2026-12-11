@@ -434,6 +434,8 @@ impl Data {
                 push(&mut d.s_wr, (ds.wr / 1_048_576.0) as f32);
             }
             self.disks.sort_by_key(|d| d.number);
+            let alive_disks: std::collections::HashSet<u32> = self.sample.disks.iter().map(|d| d.number).collect();
+            self.disks.retain(|d| alive_disks.contains(&d.number));
             for n in &self.sample.nics {
                 let i = match self.nics.iter().position(|x| x.name == n.name) {
                     Some(i) => i,
@@ -509,6 +511,15 @@ impl Data {
     }
 
     /// Подсказки «что сейчас тормозит» по текущим данным.
+    pub fn delete_rule(&mut self, i: usize) {
+        if i < self.rules.len() {
+            self.rules.remove(i);
+            self.rule_cnt.retain(|&(ri, _), _| ri != i);
+            let shifted: Vec<_> = self.rule_cnt.drain().map(|((ri, pid), cnt)| ((if ri > i { ri - 1 } else { ri }, pid), cnt)).collect();
+            self.rule_cnt.extend(shifted);
+        }
+    }
+
     pub fn hints(&self) -> Vec<String> {
         let mut out = vec![];
         let mut groups: HashMap<String, Vec<&Proc>> = HashMap::new();

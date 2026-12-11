@@ -12,11 +12,15 @@ fn stuck_win(seen: u8, system: u8) -> u8 {
 /// The Windows "Run" box. `rundll32 shell32.dll,#61` cannot do it: ordinal 61 is RunFileDlg(hwnd, icon, dir, title,
 /// prompt, flags) and rundll32 passes other arguments. Its own thread: the box runs a modal loop until closed.
 pub(crate) fn run_dialog() {
+    static PROC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     std::thread::spawn(|| unsafe {
-        let sh = LoadLibraryW(wide("shell32.dll").as_ptr());
-        if let Some(f) = GetProcAddress(sh, 61 as *const u8) {
+        let addr = *PROC.get_or_init(|| {
+            let sh = LoadLibraryW(wide("shell32.dll").as_ptr());
+            GetProcAddress(sh, 61 as *const u8).map_or(0, |f| f as usize)
+        });
+        if addr != 0 {
             type RunFileDlg = unsafe extern "system" fn(HWND, HICON, *const u16, *const u16, *const u16, u32);
-            std::mem::transmute::<_, RunFileDlg>(f)(null_mut(), null_mut(), null(), null(), null(), 0);
+            std::mem::transmute::<_, RunFileDlg>(addr)(null_mut(), null_mut(), null(), null(), null(), 0);
         }
     });
 }
@@ -24,8 +28,7 @@ pub(crate) fn run_dialog() {
 /// Win+R and the Start menu's "Run": rs-launcher's own Run mode when it runs (history, folder completion, the WinRust
 /// look), else the Windows box.
 pub(crate) unsafe fn run_box() {
-    let mut h: HWND = null_mut();
-    EnumWindows(Some(find_launcher), &mut h as *mut _ as LPARAM);
+    let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
     if h.is_null() {
         return run_dialog();
     }
@@ -174,6 +177,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             if k.vkCode == VK_TAB as u32 && k.flags & LLKHF_ALTDOWN != 0 && GetAsyncKeyState(VK_CONTROL as i32) >= 0 {
                 if down {
                     SWITCHING.store(true, Relaxed);
+                    SW_WAIT_ALT.store(true, Relaxed);
                     PostMessageW(bar, ALT_TAB, (GetAsyncKeyState(VK_SHIFT as i32) < 0) as usize, 0);
                 }
                 return 1;
