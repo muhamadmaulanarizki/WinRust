@@ -99,11 +99,38 @@ pub fn free_name(p: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
     (2..).map(|n| p.with_file_name(format!("{stem} ({n}){ext}"))).find(|c| !taken(c)).unwrap()
 }
 
-/// Puts an item back where it was deleted from (the $R file is on the same drive: a rename).
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    let m = fs::symlink_metadata(from)?;
+    if m.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "cannot copy symlink across drives"));
+    }
+    if m.is_dir() {
+        fs::create_dir_all(to)?;
+        for e in fs::read_dir(from)? {
+            let e = e?;
+            copy_tree(&e.path(), &to.join(e.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(from, to)?;
+        Ok(())
+    }
+}
+
+/// Moves a file or folder, falling back to recursive copy + delete across volumes/drives.
+fn move_path(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    copy_tree(from, to)?;
+    remove_all(from)
+}
+
+/// Puts an item back where it was deleted from.
 pub fn restore(it: &Item) -> io::Result<PathBuf> {
     let to = free_name(&it.orig, |p| fs::symlink_metadata(p).is_ok());
     if let Some(d) = to.parent() { fs::create_dir_all(d)?; }
-    fs::rename(&it.data, &to)?;
+    move_path(&it.data, &to)?;
     let _ = fs::remove_file(&it.info);
     Ok(to)
 }
@@ -116,11 +143,10 @@ pub fn bin_item(data: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
     Some((info, Path::new(&orig).file_name()?.to_os_string()))
 }
 
-/// Restores a dropped item into `dir` under its old name (#282).
-// shortcut: a rename, so the same drive only; copy then delete if people need other drives
+/// Restores a dropped item into `dir` under its old name (#282), supporting cross-drive moves.
 pub fn restore_into(data: &Path, dir: &Path) -> io::Result<()> {
     let Some((info, name)) = bin_item(data) else { return Err(io::ErrorKind::InvalidInput.into()) };
-    fs::rename(data, free_name(&dir.join(name), |p| fs::symlink_metadata(p).is_ok()))?;
+    move_path(data, &free_name(&dir.join(name), |p| fs::symlink_metadata(p).is_ok()))?;
     let _ = fs::remove_file(info);
     Ok(())
 }
@@ -717,5 +743,19 @@ mod tests {
         assert_eq!(names(&v), ["a.txt", "x.txt", "Y.txt"]); // names ignore case
         super::sort(&mut v, 3, false);
         assert_eq!(names(&v), ["x.txt", "a.txt", "Y.txt"]);
+    }
+
+    #[test]
+    fn copy_tree_and_move_path_handles_folders() {
+        use std::fs;
+        let d = std::env::temp_dir().join(format!("rx-move-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("src/sub")).unwrap();
+        fs::write(d.join("src/sub/file.txt"), "ok").unwrap();
+        super::copy_tree(&d.join("src"), &d.join("copy")).unwrap();
+        assert_eq!(fs::read_to_string(d.join("copy/sub/file.txt")).unwrap(), "ok");
+        super::move_path(&d.join("src"), &d.join("moved")).unwrap();
+        assert!(d.join("moved/sub/file.txt").is_file() && !d.join("src").exists());
+        fs::remove_dir_all(&d).unwrap();
     }
 }

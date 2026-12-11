@@ -8,6 +8,7 @@
 //   dns        ad and tracker domains blocked in the hosts file
 //   background Store apps kept out of the background, no peer-to-peer update sharing, startup apps without Explorer's delay
 //   vbs        virtualization-based security and memory integrity off (opt-in: faster games, weaker protection; after a reboot)
+//   lite       non-essential Windows 11 services (SysMain, DusmSvc, PcaSvc, StiSvc, Telephony, Xbox...) + low-overhead memory/background tweaks
 // debloat --status <group>     prints on/off; exit code 0 = applied (its undo file exists)
 //
 // Only reversible things. Not touched on purpose: Windows Update, Print Spooler, Xbox/Game services, SysMain, installed apps,
@@ -130,6 +131,38 @@ fn vbs_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
     ]
 }
 
+/// Non-essential services for the opt-in "lite" (Linux-like minimal backend) mode: keeps audio, networking, printing, Defender, and Windows Update intact.
+fn lite_services() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("SysMain", t!("Superfetch / SysMain (кэш на SSD обычно лишний)", "Superfetch / SysMain (prefetch cache on SSD)", id: "Superfetch / SysMain (cache prefetch di SSD)")),
+        ("DusmSvc", t!("Учёт трафика (фоновый мониторинг сети)", "Data Usage background tracking", id: "Pelacakan penggunaan data di latar belakang")),
+        ("PcaSvc", t!("Помощник совместимости программ", "Program Compatibility Assistant", id: "Asisten kompatibilitas program")),
+        ("StiSvc", t!("Служба загрузки изображений (сканеры)", "Windows Image Acquisition (scanners)", id: "Windows Image Acquisition (pemindai)")),
+        ("WpcMonSvc", t!("Родительский контроль", "Parental Controls", id: "Kontrol Orang Tua")),
+        ("wisvc", t!("Программа предварительной оценки Windows", "Windows Insider Service", id: "Layanan Windows Insider")),
+        ("WalletService", t!("Кошелёк", "Wallet Service", id: "Layanan Dompet")),
+        ("SCardSvr", t!("Смарт-карты", "Smart Card", id: "Smart Card")),
+        ("SEMgrSvc", t!("Платежи и NFC", "Payments and NFC/SE Manager", id: "Pembayaran dan NFC")),
+        ("PhoneSvc", t!("Служба телефона", "Phone Service", id: "Layanan Telepon")),
+        ("TapiSrv", t!("Телефония", "Telephony", id: "Teleponi")),
+        ("RemoteRegistry", t!("Удалённый реестр", "Remote Registry", id: "Registri Jarak Jauh")),
+        ("GraphicsPerfSvc", t!("Монитор производительности графики", "Graphics performance monitor", id: "Monitor performa grafis")),
+        ("XblAuthManager", t!("Диспетчер проверки подлинности Xbox Live", "Xbox Live Auth Manager", id: "Manajer Autentikasi Xbox Live")),
+        ("XblGameSave", t!("Сохранения Xbox Live", "Xbox Live Game Save", id: "Simpanan Game Xbox Live")),
+        ("XboxGipSvc", t!("Управление аксессуарами Xbox", "Xbox Accessory Management", id: "Manajemen Aksesori Xbox")),
+        ("XboxNetApiSvc", t!("Сетевая служба Xbox Live", "Xbox Live Networking Service", id: "Layanan Jaringan Xbox Live")),
+    ]
+}
+
+fn lite_regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
+    vec![
+        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1, t!("запрет фоновой работы всех UWP-приложений", "disable all UWP background apps", id: "matikan semua aplikasi UWP di latar belakang")),
+        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled", 0, t!("отключить веб-поиск Bing в меню", "disable Bing web search", id: "matikan pencarian web Bing")),
+        (r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", 10, t!("меньше резерва CPU под фон (20% -> 10%)", "lower background CPU reservation (20% -> 10%)", id: "turunkan reservasi CPU latar belakang (20% -> 10%)")),
+        (r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "DisablePagingExecutive", 1, t!("держать драйверы и ядро в RAM", "keep kernel and drivers in RAM", id: "simpan kernel dan driver di RAM")),
+    ]
+}
+
 const DEF_PROCS: &[&str] = &["cargo.exe", "rustc.exe"];
 
 const HOSTS_BEGIN: &str = "# >>> WinRust DNS block >>>";
@@ -175,6 +208,7 @@ enum Group {
     Dns,
     Background,
     Vbs,
+    Lite,
 }
 
 impl Group {
@@ -186,6 +220,7 @@ impl Group {
             "dns" => Group::Dns,
             "background" => Group::Background,
             "vbs" => Group::Vbs,
+            "lite" => Group::Lite,
             _ => return None,
         })
     }
@@ -198,6 +233,7 @@ impl Group {
             Group::Dns => "undo-dns.txt",
             Group::Background => "undo-background.txt",
             Group::Vbs => "undo-vbs.txt",
+            Group::Lite => "undo-lite.txt",
         }
     }
 }
@@ -359,6 +395,7 @@ fn plan(g: Group) {
         Group::Ntfs => (vec![], ntfs_regs()),
         Group::Background => (vec![], bg_regs()),
         Group::Vbs => (vec![], vbs_regs()),
+        Group::Lite => (lite_services(), lite_regs()),
         _ => (vec![], vec![]),
     };
     for (svc, why) in svcs {
@@ -556,6 +593,7 @@ fn apply(g: Group) -> Result<(), String> {
         Group::Dns => apply_dns(&mut log)?,
         Group::Background => apply_regs(&bg_regs(), &mut log)?,
         Group::Vbs => apply_regs(&vbs_regs(), &mut log)?,
+        Group::Lite => apply_services(&lite_services(), &mut log)? + apply_regs(&lite_regs(), &mut log)?,
     };
     drop(log);
     // nothing was changed (all skipped): no undo file, so the group does not show as applied
@@ -734,7 +772,7 @@ fn main() {
         Some(g) => match Group::parse(g) {
             Some(g) => g,
             None => {
-                eprintln!("{}", tf!("неизвестная группа '{g}' (updaters, defender, ntfs, dns, background, vbs)", "unknown group '{g}' (updaters, defender, ntfs, dns, background, vbs)", ja: "不明なグループ '{g}' (updaters、defender、ntfs、dns、background、vbs)", pt: "grupo desconhecido '{g}' (updaters, defender, ntfs, dns, background, vbs)", zh: "未知的组 '{g}'（updaters、defender、ntfs、dns、background、vbs）"));
+                eprintln!("{}", tf!("неизвестная группа '{g}' (updaters, defender, ntfs, dns, background, vbs, lite)", "unknown group '{g}' (updaters, defender, ntfs, dns, background, vbs, lite)", ja: "不明なグループ '{g}' (updaters、defender、ntfs、dns、background、vbs、lite)", pt: "grupo desconhecido '{g}' (updaters, defender, ntfs, dns, background, vbs, lite)", zh: "未知的组 '{g}'（updaters、defender、ntfs、dns、background、vbs、lite）", id: "grup tidak dikenal '{g}' (updaters, defender, ntfs, dns, background, vbs, lite)"));
                 std::process::exit(2);
             }
         },
@@ -862,7 +900,7 @@ mod tests {
         assert_eq!(reg_val(nt, "ProductName"), Val::Other, "REG_SZ is not ours to overwrite");
         assert_eq!(reg_val(nt, "no-such-value-winrust"), Val::Missing);
         // the native start mode agrees with what sc.exe (the old way) reports, for every service debloat touches
-        for (svc, _) in services().into_iter().chain(upd_services()) {
+        for (svc, _) in services().into_iter().chain(upd_services()).chain(lite_services()) {
             let (ok, out) = run("sc.exe", &["qc", svc]);
             let line = out.lines().find(|l| ok && l.contains("START_TYPE")).unwrap_or("");
             let sc = if line.contains("DISABLED") { Some("disabled") } else if line.contains("DEMAND_START") { Some("demand") } else if line.contains("AUTO_START") { Some(if line.contains("DELAYED") { "delayed-auto" } else { "auto" }) } else { None };
@@ -873,7 +911,7 @@ mod tests {
     #[test]
     fn every_registry_item_is_hkcu_or_hklm_and_unique() {
         let mut seen = std::collections::HashSet::new();
-        for (k, v, _, _) in regs().into_iter().chain(ntfs_regs()).chain(bg_regs()).chain(vbs_regs()) {
+        for (k, v, _, _) in regs().into_iter().chain(ntfs_regs()).chain(bg_regs()).chain(vbs_regs()).chain(lite_regs()) {
             assert!(k.starts_with("HKLM\\") || k.starts_with("HKCU\\"), "{k}");
             assert!(seen.insert((k, v)), "duplicate {k} {v}");
         }
@@ -916,9 +954,9 @@ mod tests {
 
     #[test]
     fn groups_parse_and_have_own_files() {
-        let gs = ["updaters", "defender", "ntfs", "dns", "background", "vbs"].map(|g| Group::parse(g).unwrap());
+        let gs = ["updaters", "defender", "ntfs", "dns", "background", "vbs", "lite"].map(|g| Group::parse(g).unwrap());
         let files: std::collections::HashSet<_> = gs.iter().map(|g| g.file()).chain([Group::Base.file()]).collect();
-        assert_eq!(files.len(), 7);
+        assert_eq!(files.len(), 8);
         assert_eq!(Group::parse("x"), None);
     }
 }

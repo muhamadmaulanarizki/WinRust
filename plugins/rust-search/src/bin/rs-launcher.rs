@@ -1330,7 +1330,7 @@ fn size_text(b: u64) -> String {
 }
 
 /// "3 файла", "3 files", "3 ファイル", "3 arquivos", "3 个文件": Russian needs three forms, the others one.
-fn count_text(n: usize, ru: (&str, &str, &str), en: &str, ja: &str, pt: &str, zh: &str) -> String {
+fn count_text(n: usize, ru: (&str, &str, &str), en: &str, ja: &str, pt: &str, zh: &str, id: &str) -> String {
     match winrust_common::lang!() {
         winrust_common::Lang::Ru => format!("{n} {}", match (n % 10, n % 100) {
             (1, x) if x != 11 => ru.0,
@@ -1340,24 +1340,25 @@ fn count_text(n: usize, ru: (&str, &str, &str), en: &str, ja: &str, pt: &str, zh
         winrust_common::Lang::Ja => format!("{n} {ja}"),
         winrust_common::Lang::Pt => format!("{n} {pt}"),
         winrust_common::Lang::Zh => format!("{n} {zh}"),
+        winrust_common::Lang::Id => format!("{n} {id}"),
         winrust_common::Lang::En | winrust_common::Lang::Cs => format!("{n} {en}{}", if n == 1 { "" } else { "s" }),
     }
 }
 
 fn files_text(n: usize) -> String {
-    count_text(n, ("файл", "файла", "файлов"), "file", "ファイル", "arquivo", "个文件")
+    count_text(n, ("файл", "файла", "файлов"), "file", "ファイル", "arquivo", "个文件", "berkas")
 }
 
 fn items_text(n: usize) -> String {
-    count_text(n, ("элемент", "элемента", "элементов"), "item", "項目", "item", "个项目")
+    count_text(n, ("элемент", "элемента", "элементов"), "item", "項目", "item", "个项目", "item")
 }
 
 fn entries_text(n: usize) -> String {
-    count_text(n, ("запись", "записи", "записей"), "registry entry", "エントリ", "entrada", "个注册表项")
+    count_text(n, ("запись", "записи", "записей"), "registry entry", "エントリ", "entrada", "个注册表项", "entri registri")
 }
 
 fn results_text(n: usize) -> String {
-    count_text(n, ("результат", "результата", "результатов"), "result", "件", "resultado", "个结果")
+    count_text(n, ("результат", "результата", "результатов"), "result", "件", "resultado", "个结果", "hasil")
 }
 
 /// %LOCALAPPDATA%\rs-search\registry-backups\2026-11-15 10-42-07  name.reg

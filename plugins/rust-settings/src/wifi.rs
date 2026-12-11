@@ -1,9 +1,8 @@
 //! Wi-Fi through the documented WLAN API (wlanapi.dll): visible networks of the first adapter, connect (a new network gets a
 //! profile built here from the password typed in the window; Windows keeps it, encrypted, like its own page does), disconnect,
 //! forget, radio on/off (Windows.Devices.Radios, which needs no admin). Events (scan done, connection result) come as messages.
-//! Every Wi-Fi adapter is used (a network is listed once, with the adapter that sees it best). 802.1X networks (WPA/WPA2-Enterprise,
-//! PEAP with MSCHAPv2: user name and password) get a profile with the credentials stored for the user.
-// shortcut: PEAP-MSCHAPv2 only; EAP-TLS (certificates) is not offered. The server certificate is checked against the trusted roots.
+//! Every Wi-Fi adapter is used (a network is listed once, with the adapter that sees it best). 802.1X networks (WPA/WPA2-Enterprise)
+//! support both PEAP-MSCHAPv2 (user name and password) and EAP-TLS (client certificate).
 use std::ptr::{null, null_mut};
 use windows_sys::{
     Win32::{Foundation::*, NetworkManagement::WiFi::*, UI::WindowsAndMessaging::PostMessageW},
@@ -354,6 +353,33 @@ pub fn add_eap_and_connect(ssid: &str, raw: &[u8], auth: &str, user: &str, pass:
     Ok(ssid.to_string())
 }
 
+/// An 802.1X EAP-TLS (client certificate) WLAN profile.
+fn eap_tls_profile_xml(name: &str, raw: &[u8], auth: &str, hidden: bool) -> String {
+    let hex: String = raw.iter().map(|b| format!("{b:02X}")).collect();
+    let name = xml_escape(name);
+    let enc = if auth == "WPA" { "TKIP" } else { "AES" };
+    let hidden = if hidden { "<nonBroadcast>true</nonBroadcast>" } else { "" };
+    format!(
+        r#"<?xml version="1.0"?><WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1"><name>{name}</name><SSIDConfig><SSID><hex>{hex}</hex><name>{name}</name></SSID>{hidden}</SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption><authentication>{auth}</authentication><encryption>{enc}</encryption><useOneX>true</useOneX></authEncryption><OneX xmlns="http://www.microsoft.com/networking/OneX/v1"><authMode>user</authMode><EAPConfig><EapHostConfig xmlns="http://www.microsoft.com/provisioning/EapHostConfig" xmlns:eapCommon="http://www.microsoft.com/provisioning/EapCommon" xmlns:baseEap="http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1"><EapMethod><eapCommon:Type>13</eapCommon:Type><eapCommon:AuthorId>0</eapCommon:AuthorId></EapMethod><Config xmlns:baseEap="http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1" xmlns:eapTls="http://www.microsoft.com/provisioning/EapTlsConnectionPropertiesV1"><baseEap:Eap><baseEap:Type>13</baseEap:Type><eapTls:EapType><eapTls:CredentialsSource><eapTls:CertificateStore><eapTls:SimpleCertSelection>true</eapTls:SimpleCertSelection></eapTls:CertificateStore></eapTls:CredentialsSource><eapTls:ServerValidation><eapTls:DisableUserPromptForServerValidation>true</eapTls:DisableUserPromptForServerValidation><eapTls:ServerNames></eapTls:ServerNames></eapTls:ServerValidation><eapTls:DifferentUsername>false</eapTls:DifferentUsername></eapTls:EapType></baseEap:Eap></Config></EapHostConfig></EAPConfig></OneX></security></MSM></WLANProfile>"#
+    )
+}
+
+/// Saves an EAP-TLS certificate profile and starts connecting.
+pub fn add_eap_tls_and_connect(ssid: &str, raw: &[u8], auth: &str, hidden: bool, iface: Option<&GUID>) -> Result<String, String> {
+    let Some((c, guid)) = pick(iface) else { return Err(t!("Нет адаптера Wi-Fi", "No Wi-Fi adapter", ja: "Wi-Fi アダプターがありません", pt: "Sem adaptador Wi-Fi", zh: "没有 Wi-Fi 适配器", id: "Tidak ada adaptor Wi-Fi").into()) };
+    let xml = wide(&eap_tls_profile_xml(ssid, raw, auth, hidden));
+    let mut reason = 0u32;
+    let rc = unsafe { WlanSetProfile(c.0, &guid, 0, xml.as_ptr(), null(), 1, null(), &mut reason) };
+    if rc != 0 {
+        return Err(if rc == ERROR_ACCESS_DENIED { t!("Windows запретила сохранять сети (политика)", "Windows refused to save networks (policy)", ja: "Windows がネットワークの保存を拒否しました (ポリシー)", pt: "O Windows recusou salvar redes (política)", zh: "Windows 拒绝保存网络（策略限制）").into() } else { tf!("Профиль не принят: {}", "Profile rejected: {}", ja: "プロファイルが受け付けられませんでした: {}", pt: "Perfil rejeitado: {}", zh: "配置文件被拒绝：{}", reason_text(reason)) });
+    }
+    if !connect(ssid, &guid) {
+        forget(ssid);
+        return Err(t!("Не удалось начать подключение", "Could not start connecting", ja: "接続を開始できませんでした", pt: "Não foi possível iniciar a conexão", zh: "无法开始连接").into());
+    }
+    Ok(ssid.to_string())
+}
+
 unsafe extern "system" fn on_event(d: *mut L2_NOTIFICATION_DATA, ctx: *mut core::ffi::c_void) {
     let d = unsafe { &*d };
     if d.NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM {
@@ -404,6 +430,8 @@ mod tests {
         assert!(eap_user_xml("bob", "x").contains("<MsChapV2:LogonDomain></MsChapV2:LogonDomain>"));
         let p = eap_profile_xml("corp", b"corp", "WPA2", false);
         assert!(p.contains("<useOneX>true</useOneX>") && p.contains("<authentication>WPA2</authentication>") && p.contains("<hex>636F7270</hex>"));
+        let tls = eap_tls_profile_xml("corp-tls", b"corp-tls", "WPA2", false);
+        assert!(tls.contains("<eapCommon:Type>13</eapCommon:Type>") && tls.contains("<eapTls:SimpleCertSelection>true</eapTls:SimpleCertSelection>"));
         assert_eq!(eap_of(true, DOT11_AUTH_ALGO_RSNA), Some("WPA2"));
         assert_eq!(eap_of(true, DOT11_AUTH_ALGO_RSNA_PSK), None);
     }

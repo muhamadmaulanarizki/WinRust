@@ -27,7 +27,7 @@ $lines = @('winrust-manifest 1', "version $Version", "$(& $sha $exe) WinRust.exe
 $manifest = Join-Path $dir 'manifest.txt'
 [IO.File]::WriteAllText($manifest, ($lines -join "`n") + "`n", (New-Object Text.UTF8Encoding $false))
 & "$root\target\release\winrust-sign.exe" sign $manifest (Join-Path $dir 'manifest.sig')
-if ($LASTEXITCODE) { throw 'signing failed: is the key in %USERPROFILE%\.winrust\update-signing.key?' }
+if ($LASTEXITCODE) { throw 'signing failed: run `cargo run --release -p winrust-sign -- keygen update-key.pub` once to create %USERPROFILE%\.winrust\update-signing.key' }
 $assets = @(Get-ChildItem $dir | ForEach-Object FullName)
 & "$PSScriptRoot\publish.ps1" -Message "Release $Version"
 git tag $Version
@@ -36,8 +36,8 @@ if ($Notes) {
     # through a file: Windows PowerShell mangles double quotes inside a multi-line argument to a native exe
     $nf = Join-Path $env:TEMP "winrust-notes-$Version.md"
     [IO.File]::WriteAllText($nf, $Notes, (New-Object Text.UTF8Encoding $false))
-    gh release create $Version @assets --repo Lemxy/WinRust --title "WinRust $Version" --notes-file $nf
+    gh release create $Version @assets --repo muhamadmaulanarizki/WinRust --title "WinRust $Version" --notes-file $nf
     Remove-Item $nf
 }
-else { gh release create $Version @assets --repo Lemxy/WinRust --title "WinRust $Version" --generate-notes }
+else { gh release create $Version @assets --repo muhamadmaulanarizki/WinRust --title "WinRust $Version" --generate-notes }
 if ($LASTEXITCODE) { throw "gh release create failed (the tag $Version is already pushed: rerun only this step)" }

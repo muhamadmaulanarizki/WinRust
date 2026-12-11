@@ -92,7 +92,11 @@ enum Op {
     Nop, // a live value that does nothing when clicked
     OutDev, // playback device
     InDev,  // recording device
-    Night,  // night-light strength
+    Night,       // night-light manual strength
+    NightSched,  // night-light schedule on/off
+    NightStart,  // night-light start hour
+    NightEnd,    // night-light end hour
+    NightWarmth, // night-light scheduled strength
     Proxy,  // asks for the proxy address
     Pac,    // asks for the proxy script address
     Bt,     // Bluetooth radio
@@ -104,7 +108,7 @@ enum Op {
 }
 
 /// The languages the drop-down offers, in the order it shows them.
-const LANGS: [winrust_common::Lang; 6] = [winrust_common::Lang::En, winrust_common::Lang::Ru, winrust_common::Lang::Ja, winrust_common::Lang::Pt, winrust_common::Lang::Zh, winrust_common::Lang::Cs];
+const LANGS: [winrust_common::Lang; 7] = [winrust_common::Lang::En, winrust_common::Lang::Ru, winrust_common::Lang::Ja, winrust_common::Lang::Pt, winrust_common::Lang::Zh, winrust_common::Lang::Cs, winrust_common::Lang::Id];
 
 fn lang_text() -> String {
     lang!().name().to_string()
@@ -286,7 +290,7 @@ fn orient_names() -> [&'static str; 4] {
 
 /// Rows whose value is picked from a list (the others act on a click). Screen modes need a second screen.
 fn listed(op: Op) -> bool {
-    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang)
+    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::NightStart | Op::NightEnd | Op::NightWarmth | Op::UiLang)
         || (matches!(op, Op::Topology) && display::connected() > 1)
 }
 
@@ -319,6 +323,9 @@ fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
             (d.iter().map(|d| d.name.clone()).collect(), d.iter().position(|d| d.default))
         }
         Op::Night => (night_labels(), ext::NIGHT_STEPS.iter().position(|&k| k == ext::night_kelvin())),
+        Op::NightStart => (ext::NIGHT_START_HOURS.iter().map(|h| format!("{h:02}:00")).collect(), ext::NIGHT_START_HOURS.iter().position(|&h| h == ext::night_hours().0)),
+        Op::NightEnd => (ext::NIGHT_END_HOURS.iter().map(|h| format!("{h:02}:00")).collect(), ext::NIGHT_END_HOURS.iter().position(|&h| h == ext::night_hours().1)),
+        Op::NightWarmth => (ext::NIGHT_WARMTH.iter().map(|k| format!("{k} K")).collect(), ext::NIGHT_WARMTH.iter().position(|&k| k == ext::night_sched_kelvin())),
         Op::Plan => power::plans(),
         Op::Screen => power::timeouts(power::Timeout::Screen),
         Op::Sleep => power::timeouts(power::Timeout::Sleep),
@@ -391,6 +398,9 @@ unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
             }
         }
         (Op::Night, _) => ext::set_night(ext::NIGHT_STEPS.get(i).copied().unwrap_or(0)),
+        (Op::NightStart, _) => if let Some(&h) = ext::NIGHT_START_HOURS.get(i) { ext::set_night_hours(h, ext::night_hours().1); },
+        (Op::NightEnd, _) => if let Some(&h) = ext::NIGHT_END_HOURS.get(i) { ext::set_night_hours(ext::night_hours().0, h); },
+        (Op::NightWarmth, _) => if let Some(&k) = ext::NIGHT_WARMTH.get(i) { ext::set_night_sched_kelvin(k); },
         (Op::Plan, _) => power::set_plan(i),
         (Op::Screen, _) => power::set_timeout(power::Timeout::Screen, i),
         (Op::Sleep, _) => power::set_timeout(power::Timeout::Sleep, i),
@@ -606,9 +616,17 @@ fn display_rows() -> Vec<Row> {
         Row::Cycle(t!("Масштаб", "Scale", ja: "拡大縮小", pt: "Escala", zh: "缩放").into(), scale_text, Op::Scale),
         Row::Cycle(t!("Ориентация", "Orientation", ja: "向き", pt: "Orientação", zh: "方向").into(), orient_text, Op::Orient),
         Row::Switch(t!("HDR", "HDR", ja: "HDR", pt: "HDR", zh: "HDR").into(), hdr_on, Op::Hdr),
-        head(t!("Цвет", "Colour", ja: "色", pt: "Cor", zh: "颜色")),
-        Row::Cycle(t!("Ночной свет", "Night light", ja: "夜間モード", pt: "Luz noturna", zh: "夜间模式").into(), ext::night_text, Op::Night),
+        head(t!("Цвет", "Colour", ja: "色", pt: "Cor", zh: "颜色", id: "Warna")),
+        Row::Cycle(t!("Ночной свет", "Night light", ja: "夜間モード", pt: "Luz noturna", zh: "夜间模式", id: "Cahaya malam").into(), ext::night_text, Op::Night),
+        Row::Switch(t!("Расписание ночного света", "Night light schedule", ja: "夜間モードのスケジュール", pt: "Programação da luz noturna", zh: "夜间模式定时", id: "Jadwal cahaya malam").into(), || Some(ext::night_sched()), Op::NightSched),
     ]);
+    if ext::night_sched() {
+        rows.extend([
+            Row::Cycle(t!("Включать в", "Turn on at", id: "Aktif pada").into(), ext::night_start_text, Op::NightStart),
+            Row::Cycle(t!("Выключать в", "Turn off at", id: "Nonaktif pada").into(), ext::night_end_text, Op::NightEnd),
+            Row::Cycle(t!("Сила по расписанию", "Scheduled strength", id: "Intensitas terjadwal").into(), ext::night_sched_kelvin_text, Op::NightWarmth),
+        ]);
+    }
     rows
 }
 
@@ -1266,7 +1284,7 @@ unsafe fn paint(hwnd: HWND) {
                     Prompt::Ssid => t!("Имя скрытой сети", "Hidden network name", ja: "非表示のネットワーク名", pt: "Nome da rede oculta", zh: "隐藏网络名称").into(),
                     Prompt::Proxy(false) => t!("Прокси: адрес:порт (пусто: убрать)", "Proxy: host:port (empty: remove)", ja: "プロキシ: ホスト:ポート (空欄で削除)", pt: "Proxy: host:porta (vazio: remover)", zh: "代理：主机:端口（留空：移除）").into(),
                     Prompt::Proxy(true) => t!("Адрес скрипта PAC (пусто: убрать)", "PAC script address (empty: remove)", ja: "PAC スクリプトのアドレス (空欄で削除)", pt: "Endereço do script PAC (vazio: remover)", zh: "PAC 脚本地址（留空：移除）").into(),
-                    Prompt::EapUser(n) => tf!("Имя пользователя для «{}» (домен\\имя)", "User name for \"{}\" (domain\\name)", ja: "「{}」のユーザー名 (ドメイン\\名前)", pt: "Nome de usuário para \"{}\" (domínio\\nome)", zh: "“{}”的用户名（域\\用户名）", n.ssid),
+                    Prompt::EapUser(n) => tf!("Имя пользователя для «{}» (домен\\имя, или «tls» для сертификата)", "User name for \"{}\" (domain\\name, or \"tls\" for certificate)", ja: "「{}」のユーザー名 (ドメイン\\名前、証明書は tls)", pt: "Nome de usuário para \"{}\" (domínio\\nome, ou \"tls\" p/ certificado)", zh: "“{}”的用户名（域\\用户名，证书请输入 tls）", id: "Nama pengguna untuk \"{}\" (domain\\nama, atau \"tls\" untuk sertifikat)", n.ssid),
                     Prompt::EapPass(n, _) => tf!("Пароль «{}»", "Password for \"{}\"", ja: "「{}」のパスワード", pt: "Senha de \"{}\"", zh: "“{}”的密码", n.ssid),
                     Prompt::Key(n, true) => tf!("Пароль «{}» (пусто: открытая)", "Password for \"{}\" (empty: open)", ja: "「{}」のパスワード (空欄: オープン)", pt: "Senha de \"{}\" (vazio: aberta)", zh: "“{}”的密码（留空：开放网络）", n.ssid),
                     Prompt::Key(n, false) => tf!("Пароль «{}»", "Password for \"{}\"", ja: "「{}」のパスワード", pt: "Senha de \"{}\"", zh: "“{}”的密码", n.ssid),
@@ -1430,6 +1448,10 @@ unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
             if let Some(on) = hotspot::state().on {
                 hotspot::set(!on, ping);
             }
+        }
+        Op::NightSched => {
+            ext::set_night_sched(!ext::night_sched());
+            ping();
         }
         Op::HotName => unsafe { open_prompt(_hwnd, Prompt::HotName) },
         Op::HotPass => unsafe { open_prompt(_hwnd, Prompt::HotPass) },
@@ -1759,6 +1781,16 @@ unsafe fn submit_prompt(hwnd: HWND) {
                 close_prompt(hwnd);
                 hotspot::configure(None, Some(s.clone()), ping);
             }
+            Some(Prompt::EapUser(n)) if s.trim().eq_ignore_ascii_case("tls") => match wifi::add_eap_tls_and_connect(&n.ssid, &n.raw, n.eap.unwrap_or("WPA2"), false, Some(&n.iface)) {
+                Ok(profile) => {
+                    close_prompt(hwnd);
+                    start_wait(hwnd, n.ssid.clone(), profile, true);
+                }
+                Err(e) => {
+                    APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::EapUser(n)), Some(e)));
+                    SendMessageW(ed as HWND, EM_SETSEL, 0, -1);
+                }
+            },
             Some(Prompt::EapUser(n)) if s.trim().is_empty() => APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::EapUser(n)), Some(t!("Введите имя пользователя", "Enter the user name", ja: "ユーザー名を入力してください", pt: "Digite o nome de usuário", zh: "输入用户名").into()))),
             Some(Prompt::EapUser(n)) => open_prompt(hwnd, Prompt::EapPass(n, s.trim().to_string())),
             Some(Prompt::EapPass(n, user)) => match wifi::add_eap_and_connect(&n.ssid, &n.raw, n.eap.unwrap_or("WPA2"), &user, &s, false, Some(&n.iface)) {

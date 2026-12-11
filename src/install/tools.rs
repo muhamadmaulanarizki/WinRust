@@ -61,6 +61,11 @@ pub(crate) fn st_uninstall() -> Result<(), String> {
             let _ = run("reg", &["delete", blocked, "/v", id, "/f"]);
         }
     }
+    if let Ok(list) = out("reg", &["query", r"HKCU\Software\Classes", "/s", "/v", "LegacyDisable", "/f", "WinRust", "/d", "/e"]) {
+        for key in list.lines().map(str::trim).filter(|l| l.starts_with(r"HKEY_CURRENT_USER\Software\Classes\")) {
+            let _ = run("reg", &["delete", key, "/v", "LegacyDisable", "/f"]);
+        }
+    }
     Ok(())
 }
 

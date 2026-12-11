@@ -15,6 +15,7 @@ use winapi::um::{winnt::{KEY_READ, REG_SZ}, winreg::*};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Id {
+    PresetLite,
     Game,
     Work,
     MemNow,
@@ -26,18 +27,21 @@ pub enum Id {
     Dns,
     Background,
     Vbs,
+    Lite,
 }
 
-pub const ALL: [Id; 11] = [Id::Game, Id::Work, Id::MemNow, Id::MemAuto, Id::Shell, Id::Updaters, Id::Defender, Id::Ntfs, Id::Dns, Id::Background, Id::Vbs];
+pub const ALL: [Id; 13] = [Id::PresetLite, Id::Game, Id::Work, Id::MemNow, Id::MemAuto, Id::Shell, Id::Lite, Id::Updaters, Id::Defender, Id::Ntfs, Id::Dns, Id::Background, Id::Vbs];
 
 impl Id {
     pub fn key(self) -> &'static str {
         match self {
+            Id::PresetLite => "preset_lite",
             Id::Game => "game",
             Id::Work => "work",
             Id::MemNow => "memnow",
             Id::MemAuto => "memauto",
             Id::Shell => "shell",
+            Id::Lite => "lite",
             Id::Updaters => "updaters",
             Id::Defender => "defender",
             Id::Ntfs => "ntfs",
@@ -51,11 +55,13 @@ impl Id {
     }
     pub fn title(self) -> &'static str {
         match self {
+            Id::PresetLite => t!("Лёгкий режим (1 клик: всё безопасное сразу)", "Lightweight Mode (1-Click: Shell + Lite + Background + MemAuto)", ja: "軽量モード (ワンクリックで一括最適化)", pt: "Modo Leve (1 clique: tudo de uma vez)", zh: "轻量模式（一键开启全部安全优化）", id: "Mode Ringan (1-Klik: aktifkan semua optimasi aman)"),
             Id::Game => t!("Профиль «Игра»", "'Game' profile", ja: "「ゲーム」プロファイル", pt: "Perfil 'Jogo'", zh: "「游戏」配置"),
             Id::Work => t!("Профиль «Работа»", "'Work' profile", ja: "「作業」プロファイル", pt: "Perfil 'Trabalho'", zh: "「工作」配置"),
             Id::MemNow => t!("Очистить кэш памяти сейчас", "Clear memory cache now", ja: "メモリ キャッシュを今すぐクリア", pt: "Limpar o cache de memória agora", zh: "立即清理内存缓存"),
             Id::MemAuto => t!("Очищать кэш памяти при нехватке", "Clear memory cache when it runs short", ja: "メモリ不足時にメモリ キャッシュをクリア", pt: "Limpar o cache de memória quando ele ficar escasso", zh: "内存不足时清理内存缓存"),
             Id::Shell => t!("Не запускать лишние процессы оболочки", "Block unneeded shell processes", ja: "不要なシェル プロセスをブロック", pt: "Bloquear processos de shell desnecessários", zh: "阻止不需要的外壳进程"),
+            Id::Lite => t!("Режим «Лёгкий фон» (службы Win11)", "Backend Lite (minimal Windows 11 services)", ja: "バックエンド軽量化 (最小サービス)", pt: "Backend Lite (serviços mínimos)", zh: "精简后台服务（极简模式）", id: "Backend Lite (minimalisasi service Win11)"),
             Id::Updaters => t!("Один обновлятор через winget", "One updater through winget", ja: "winget による一括アップデーター", pt: "Um único atualizador via winget", zh: "通过 winget 统一更新"),
             Id::Defender => t!("Исключения Defender для сборок и игр", "Defender exclusions for builds and games", ja: "ビルドとゲーム用の Defender 除外", pt: "Exclusões do Defender para compilações e jogos", zh: "为编译和游戏添加 Defender 排除项"),
             Id::Ntfs => t!("Быстрее NTFS", "Faster NTFS", ja: "高速 NTFS", pt: "NTFS mais rápido", zh: "加速 NTFS"),
@@ -66,11 +72,13 @@ impl Id {
     }
     pub fn desc(self) -> &'static str {
         match self {
+            Id::PresetLite => t!("Одним нажатием включает «Лёгкий фон», «Меньше фоновой работы», блокировку процессов оболочки и автоочистку кэша памяти (без Defender и VBS). «Выключить» всё возвращает назад.", "Enables Backend Lite, Less background work, shell process blocking and auto memory purge in one click (leaves Defender and VBS untouched). 'Disable' reverts all of them.", id: "Sekali klik mengaktifkan Backend Lite, Less background work, pemblokiran proses shell Windows, dan auto-bersih RAM standby (tidak menyentuh Defender maupun VBS). Klik Disable untuk membalikkan semua."),
             Id::Game => t!("Останавливает Windows Update, BITS, оптимизацию доставки, печать, телеметрию; закрывает OneDrive, Teams, Dropbox, Google Drive, Phone Link, виджеты; пока профиль включён, фоновые программы, занявшие больше половины ядра, переходят в режим эффективности (нужна панель topbar). «Выключить» всё запускает обратно.", "Stops Windows Update, BITS, Delivery Optimization, printing, telemetry; closes OneDrive, Teams, Dropbox, Google Drive, Phone Link, widgets; while it is on, background programs that use over half a core get efficiency mode (needs the topbar). 'Disable' starts everything again.", ja: "Windows Update、BITS、配信の最適化、印刷、テレメトリを停止し、OneDrive、Teams、Dropbox、Google Drive、スマートフォン連携、ウィジェットを終了します。有効な間、コアの半分以上を使うバックグラウンドのプログラムは効率モードになります (topbar が必要)。「無効にする」とすべて再開します。", pt: "Para o Windows Update, o BITS, a Otimização de Entrega, a impressão e a telemetria; fecha OneDrive, Teams, Dropbox, Google Drive, Phone Link e widgets; enquanto ativo, programas em segundo plano que usam mais de meio núcleo entram no modo de eficiência (requer a topbar). 'Desativar' inicia tudo de novo.", zh: "停止 Windows Update、BITS、传递优化、打印、遥测；关闭 OneDrive、Teams、Dropbox、Google Drive、手机连接、小组件；开启期间，占用超过半个核心的后台程序会进入效率模式（需要 topbar）。「禁用」会重新启动所有项目。"),
             Id::Work => t!("Закрывает Steam, Epic, Battle.net, EA, Ubisoft, GOG, Overwolf, Xbox и Game Bar, останавливает их службы. «Выключить» запускает лаунчеры обратно.", "Closes Steam, Epic, Battle.net, EA, Ubisoft, GOG, Overwolf, Xbox and Game Bar, stops their services. 'Disable' starts the launchers again.", ja: "Steam、Epic、Battle.net、EA、Ubisoft、GOG、Overwolf、Xbox、Game Bar を終了し、それらのサービスを停止します。「無効にする」とランチャーを再び起動します。", pt: "Fecha Steam, Epic, Battle.net, EA, Ubisoft, GOG, Overwolf, Xbox e Game Bar e para os serviços deles. 'Desativar' inicia os lançadores de novo.", zh: "关闭 Steam、Epic、Battle.net、EA、Ubisoft、GOG、Overwolf、Xbox 和 Game Bar，并停止其服务。「禁用」会重新启动这些启动器。"),
             Id::MemNow => t!("Сбрасывает список standby (кэш файлов, который никто не держит), как ISLC. Помогает от рывков в играх, когда свободной памяти нет.", "Drops the standby list (cached file data nobody holds), like ISLC. Helps against stutter in games when no memory is free.", ja: "ISLC のように、スタンバイ リスト (誰も使っていないキャッシュ済みのファイル データ) を破棄します。空きメモリがないときのゲームのカクつきに効果があります。", pt: "Descarta a lista de espera (dados de arquivos em cache que ninguém usa), como o ISLC. Ajuda contra engasgos em jogos quando não há memória livre.", zh: "清空备用列表（无人持有的缓存文件数据），类似 ISLC。在没有可用内存时有助于缓解游戏卡顿。"),
             Id::MemAuto => t!("Панель topbar каждые 10 с проверяет память и сбрасывает кэш, если свободно меньше 5% (не меньше 512 МБ), а кэш больше 1 ГБ; не чаще раза в минуту.", "The topbar checks memory every 10 s and drops the cache when less than 5% (at least 512 MB) is free and the cache holds over 1 GB; at most once a minute.", ja: "topbar は 10 秒ごとにメモリを確認し、空きが 5% (最低 512 MB) 未満でキャッシュが 1 GB を超えているときにキャッシュを破棄します。最大で 1 分に 1 回です。", pt: "A topbar verifica a memória a cada 10 s e descarta o cache quando há menos de 5% livre (no mínimo 512 MB) e o cache passa de 1 GB; no máximo uma vez por minuto.", zh: "topbar 每 10 秒检查一次内存，当可用内存低于 5%（至少 512 MB）且缓存超过 1 GB 时清理缓存；每分钟最多一次。"),
             Id::Shell => t!("Меню «Пуск» Windows, виджеты и Связь с телефоном не запускаются (их заменяет topbar). Уведомления и ввод текста не трогаются.", "The Windows Start menu, widgets and Phone Link do not start (topbar replaces them). Notifications and text input are not touched.", ja: "Windows のスタート メニュー、ウィジェット、スマートフォン連携は起動しません (topbar が代わりを務めます)。通知とテキスト入力には影響しません。", pt: "O menu Iniciar do Windows, os widgets e o Phone Link não iniciam (a topbar os substitui). Notificações e entrada de texto não são afetadas.", zh: "Windows 开始菜单、小组件和手机连接不会启动（由 topbar 取代）。通知和文本输入不受影响。"),
+            Id::Lite => t!("Отключает лишние службы Windows 11 (SysMain, DusmSvc, PcaSvc, StiSvc, факс/смарт-карты/телефонию, фоновые службы Xbox), отключает фон UWP-приложений и оптимизирует память. Звук, сеть, Defender, печать и Windows Update не трогаются.", "Disables non-essential Windows 11 services (SysMain, DusmSvc, PcaSvc, StiSvc, smart cards, telephony, Xbox services), turns off UWP background apps and tunes kernel responsiveness. Keeps audio, networking, printing, Defender and Windows Update intact.", id: "Menonaktifkan service Windows 11 non-esensial (SysMain, DusmSvc, PcaSvc, StiSvc, teleponi, Xbox background), mematikan aplikasi UWP di latar belakang, serta mengoptimalkan respons memori tanpa menyentuh audio, jaringan, Defender, dan Windows Update."),
             Id::Updaters => t!("Отключает службы и задачи обновления Adobe, Mozilla, Dropbox, CCleaner, Opera, Apple, Zoom, OneDrive; раз в неделю winget обновляет все программы. Браузеры обновляются сами, как раньше.", "Disables updater services and tasks of Adobe, Mozilla, Dropbox, CCleaner, Opera, Apple, Zoom, OneDrive; winget updates every app once a week. Browsers keep updating themselves.", ja: "Adobe、Mozilla、Dropbox、CCleaner、Opera、Apple、Zoom、OneDrive のアップデーター サービスとタスクを無効にし、winget がすべてのアプリを週に 1 回更新します。ブラウザーは引き続き自動更新されます。", pt: "Desativa os serviços e tarefas de atualização de Adobe, Mozilla, Dropbox, CCleaner, Opera, Apple, Zoom e OneDrive; o winget atualiza todos os apps uma vez por semana. Os navegadores continuam se atualizando sozinhos.", zh: "禁用 Adobe、Mozilla、Dropbox、CCleaner、Opera、Apple、Zoom、OneDrive 的更新服务和任务；winget 每周更新一次所有应用。浏览器会自行更新。"),
             Id::Defender => t!("Defender перестаёт проверять кэши cargo, rustup, npm, pip, NuGet, Gradle и библиотеки Steam/Epic, а также cargo.exe и rustc.exe. Сборка и загрузка игр быстрее, но эти папки не сканируются.", "Defender stops scanning the caches of cargo, rustup, npm, pip, NuGet, Gradle and the Steam/Epic libraries, and cargo.exe and rustc.exe. Builds and game loading get faster, but those folders are not scanned.", ja: "Defender は cargo、rustup、npm、pip、NuGet、Gradle、Steam/Epic ライブラリのキャッシュと、cargo.exe および rustc.exe のスキャンを停止します。ビルドとゲームの読み込みが速くなりますが、これらのフォルダーはスキャンされません。", pt: "O Defender deixa de verificar os caches de cargo, rustup, npm, pip, NuGet, Gradle e as bibliotecas do Steam/Epic, além de cargo.exe e rustc.exe. Compilações e carregamento de jogos ficam mais rápidos, mas essas pastas não são verificadas.", zh: "Defender 将不再扫描 cargo、rustup、npm、pip、NuGet、Gradle 的缓存以及 Steam/Epic 库，还有 cargo.exe 和 rustc.exe。编译和游戏加载会更快，但这些文件夹不会被扫描。"),
             Id::Ntfs => t!("NTFS не пишет время последнего доступа при каждом чтении и не создаёт короткие имена 8.3. Действует после перезагрузки.", "NTFS stops writing the last-access time on every read and creating 8.3 short names. Takes effect after a reboot.", ja: "NTFS は読み取りのたびに最終アクセス日時を書き込むことと、8.3 形式の短い名前の作成をやめます。再起動後に有効になります。", pt: "O NTFS para de gravar o horário do último acesso a cada leitura e de criar nomes curtos 8.3. Vale após reiniciar.", zh: "NTFS 不再在每次读取时写入最后访问时间，也不再创建 8.3 短名称。重启后生效。"),
@@ -80,7 +88,7 @@ impl Id {
         }
     }
     fn debloat_group(self) -> Option<&'static str> {
-        matches!(self, Id::Updaters | Id::Defender | Id::Ntfs | Id::Dns | Id::Background | Id::Vbs).then(|| self.key())
+        matches!(self, Id::Lite | Id::Updaters | Id::Defender | Id::Ntfs | Id::Dns | Id::Background | Id::Vbs).then(|| self.key())
     }
 }
 
@@ -131,6 +139,10 @@ pub fn state(id: Id, is_admin: bool) -> State {
     }
     let on = |b: bool| if b { State::On } else { State::Off };
     match id {
+        Id::PresetLite => match debloat_exe() {
+            None => State::Unavailable(t!("нет debloat.exe (переустановите диспетчер задач)", "no debloat.exe (reinstall the task manager)", ja: "debloat.exe がありません (タスク マネージャーを再インストールしてください)", pt: "sem debloat.exe (reinstale o gerenciador de tarefas)", zh: "找不到 debloat.exe（请重新安装任务管理器）").into()),
+            Some(_) => on(debloat_applied("lite") && debloat_applied("background") && (!topbar_installed() || (shell_blocked() && winrust_common::mem::auto_on()))),
+        },
         Id::Game | Id::Work => on(active_profile() == Some(id)),
         Id::MemNow => match winrust_common::mem::lists() {
             Some(l) => State::Info(tf!("свободно {}, кэш {}", "free {}, cache {}", ja: "空き {}、キャッシュ {}", pt: "livre {}, cache {}", zh: "可用 {}，缓存 {}", crate::ui::fmt_mem(l.free), crate::ui::fmt_mem(l.standby))),
@@ -172,6 +184,29 @@ pub fn start(id: Id, on: bool, donors: Vec<u32>) -> Result<(), String> {
 
 fn run(id: Id, on: bool, donors: &[u32]) -> Result<String, String> {
     match id {
+        Id::PresetLite => {
+            let mut items = vec![Id::Lite, Id::Background];
+            if topbar_installed() {
+                items.push(Id::Shell);
+                items.push(Id::MemAuto);
+            }
+            if !on {
+                items.reverse();
+            }
+            let mut count = 0usize;
+            for item in items {
+                let already = matches!(state(item, true), State::On);
+                if already != on {
+                    run(item, on, donors)?;
+                    count += 1;
+                }
+            }
+            return Ok(if on {
+                tf!("активировано модулей: {count}", "enabled {count} optimization(s)", id: "{count} optimasi diaktifkan")
+            } else {
+                tf!("отключено модулей: {count}", "reverted {count} optimization(s)", id: "{count} optimasi dikembalikan")
+            });
+        }
         Id::Game | Id::Work if on => profile_on(id, donors),
         Id::Game | Id::Work => profile_off(donors),
         Id::MemNow => {
@@ -214,7 +249,7 @@ pub fn undo_all() -> Vec<String> {
     for id in ALL {
         let applied = match id {
             Id::Game => active_profile().is_some(),
-            Id::Work | Id::MemNow => false, // один файл профиля на оба; очистка — разовое действие
+            Id::Work | Id::MemNow | Id::PresetLite => false, // один файл профиля на оба; очистка — разовое действие
             Id::MemAuto => winrust_common::mem::auto_on(),
             Id::Shell => SHELL_EXES.iter().any(|e| debugger(e).is_some_and(|d| ours(&d))),
             _ => id.debloat_group().is_some_and(debloat_applied),
@@ -352,7 +387,15 @@ fn profile_off(donors: &[u32]) -> Result<String, String> {
 
 // ---------- процессы оболочки ----------
 
-const SHELL_EXES: [&str; 4] = ["StartMenuExperienceHost.exe", "Widgets.exe", "WidgetService.exe", "PhoneExperienceHost.exe"];
+const SHELL_EXES: [&str; 7] = [
+    "StartMenuExperienceHost.exe",
+    "Widgets.exe",
+    "WidgetService.exe",
+    "WidgetBoard.exe",
+    "BatteryWidgetHost.exe",
+    "PhoneExperienceHost.exe",
+    "CrossDeviceResume.exe",
+];
 const IFEO: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
 
 /// Вместо процесса Windows запускает systray.exe: он ничего не показывает и сразу завершается.

@@ -600,8 +600,12 @@ fn vol_tip() -> String {
     }
 }
 
-/// Shows `s` in a small rounded popup above the bar, centered on screen x `cx`.
+/// Shows `s` in a small rounded popup above/beside the bar, centered on screen x `cx`.
 unsafe fn show_tip(s: String, cx: i32) {
+    show_tip_at(s, cx, None);
+}
+
+unsafe fn show_tip_at(s: String, cx: i32, bar_rc: Option<RECT>) {
     let tw = TIPWND.get();
     if s.is_empty() || tw.is_null() {
         return;
@@ -616,6 +620,13 @@ unsafe fn show_tip(s: String, cx: i32) {
     let (w, h) = (r.right + sc(16), r.bottom + sc(10));
     TIP.set(s);
     SetWindowRgn(tw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(8), rr(8)), 1);
+    if let Some(b) = bar_rc {
+        let x = (cx - w / 2).min(b.right - w - sc(4)).max(b.left + sc(4));
+        let y = if at_top() { b.bottom + sc(6) } else { b.top - h - sc(6) };
+        SetWindowPos(tw, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(tw, null(), 1);
+        return;
+    }
     if vert() {
         let y = (cx - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(4)).max(sc(4));
         SetWindowPos(tw, HWND_TOPMOST, side_x(w), y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -2740,24 +2751,47 @@ fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
     key_of((scale.to_bits(), ui, icon, icon_size))
 }
 
-/// The bar's four fonts, made again only when the scale, icon size or style's faces change.
-unsafe fn bar_fonts() -> [HFONT; 4] {
+/// The bar's four fonts for a given DPI scale, made again only when scale/icon/style changes.
+unsafe fn bar_fonts_for(scale: f32) -> [HFONT; 4] {
     let icon_size = i18n::style::icon_size();
     let pct = match opt(Opt::FontPct) { 0 => 100, p => p as i32 }; // text only (#240)
-    let key = bar_fonts_key(SCALE.get(), ui_face(), winrust_common::style::icon_face(), icon_size) ^ pct as u64;
-    let (fonts, k) = FONTS.get();
-    if k == key {
+    let key = bar_fonts_key(scale, ui_face(), winrust_common::style::icon_face(), icon_size) ^ pct as u64;
+    let mut hit = None;
+    if (scale - SCALE.get()).abs() < f32::EPSILON {
+        let (fonts, k) = FONTS.get();
+        if k == key {
+            return fonts;
+        }
+        fonts.iter().filter(|f| !f.is_null()).for_each(|&f| { DeleteObject(f); });
+    } else {
+        thread_local! { static MON_FONTS: RefCell<HashMap<u64, [HFONT; 4]>> = RefCell::new(HashMap::new()); }
+        hit = MON_FONTS.with_borrow(|m| m.get(&key).copied());
+        if let Some(f) = hit {
+            return f;
+        }
+        let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
+        let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-((px as f32 * scale) as i32), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
+        let icon_px = (16.0 * icon_size as f32 / 100.0).round() as i32;
+        let fonts = [font(&face, 13 * pct / 100, 400), font(&face, 12 * pct / 100, 400), font(&gface, icon_px, 400), font(&face, 13 * pct / 100, 600)];
+        MON_FONTS.with_borrow_mut(|m| {
+            if m.len() > 8 {
+                m.drain().for_each(|(_, fs)| fs.iter().filter(|f| !f.is_null()).for_each(|&f| { DeleteObject(f); }));
+            }
+            m.insert(key, fonts);
+        });
         return fonts;
     }
-    fonts.iter().filter(|f| !f.is_null()).for_each(|&f| {
-        DeleteObject(f);
-    });
+    let _ = hit;
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
-    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
+    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-((px as f32 * scale) as i32), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
     let icon_px = (16.0 * icon_size as f32 / 100.0).round() as i32;
     let fonts = [font(&face, 13 * pct / 100, 400), font(&face, 12 * pct / 100, 400), font(&gface, icon_px, 400), font(&face, 13 * pct / 100, 600)];
     FONTS.set((fonts, key));
     fonts
+}
+
+unsafe fn bar_fonts() -> [HFONT; 4] {
+    bar_fonts_for(SCALE.get())
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -3022,6 +3056,7 @@ fn windows_ru(n: usize) -> String {
     use i18n::Lang;
     let w = match lang!() {
         Lang::En | Lang::Cs => if n == 1 { "window" } else { "windows" },
+        Lang::Id => "jendela",
         Lang::Pt => if n == 1 { "janela" } else { "janelas" },
         Lang::Ja => "ウィンドウ",
         Lang::Zh => "个窗口",
@@ -3037,6 +3072,10 @@ fn windows_ru(n: usize) -> String {
 /// Right-click menu of an app button, like the Windows 11 jump list: the app on top, its windows (when there are several),
 /// open / pin / Start, then close and end process in red.
 unsafe fn app_menu(hwnd: HWND, h: i32) {
+    app_menu_at(tip_cx(&bar_layout(hwnd), h), h);
+}
+
+unsafe fn app_menu_at(cx: i32, h: i32) {
     #[derive(Clone, Copy)]
     enum A {
         Win(HWND),
@@ -3101,7 +3140,7 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
     let acts: Vec<A> = items.iter().map(|x| x.1).collect();
     let items = items.into_iter().map(|x| x.0).collect();
     let first_pid = wins.first().map_or(0, |&w| { let mut pid = 0; GetWindowThreadProcessId(w, &mut pid); pid });
-    fly::menu(tip_cx(&bar_layout(hwnd), h), Some((icon, "", name, sub)), items, move |i| {
+    fly::menu(cx, Some((icon, "", name, sub)), items, move |i| {
         match acts.get(i).copied() {
             Some(A::Win(w)) => {
                 bring(w);
@@ -3594,12 +3633,30 @@ unsafe fn tile_windows() {
     if wins.is_empty() {
         return;
     }
-    let mut wa: RECT = zeroed();
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0);
-    for &w in &wins {
-        ShowWindow(w, SW_RESTORE); // a maximized window ignores tiling
+    let mut by_mon: Vec<(isize, Vec<HWND>)> = Vec::new();
+    for w in wins {
+        let m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) as isize;
+        if let Some((_, list)) = by_mon.iter_mut().find(|(k, _)| *k == m) {
+            list.push(w);
+        } else {
+            by_mon.push((m, vec![w]));
+        }
     }
-    TileWindows(null_mut(), MDITILE_VERTICAL, &wa, wins.len() as u32, wins.as_ptr());
+    for (m, group) in by_mon {
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        let wa = if GetMonitorInfoW(m as _, &mut mi) != 0 {
+            mi.rcWork
+        } else {
+            let mut wa: RECT = zeroed();
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0);
+            wa
+        };
+        for &w in &group {
+            ShowWindow(w, SW_RESTORE); // a maximized window ignores tiling
+        }
+        TileWindows(null_mut(), MDITILE_VERTICAL, &wa, group.len() as u32, group.as_ptr());
+    }
 }
 
 /// The end of what was typed (the pill is narrow), with a caret.

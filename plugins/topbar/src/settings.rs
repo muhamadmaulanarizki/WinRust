@@ -87,31 +87,31 @@ thread_local! {
 }
 
 fn title() -> &'static str {
-    t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置")
+    t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置", id: "Pengaturan bar")
 }
 
 /// (glyph, name, what it holds) of each section, in order.
 fn sections() -> [(&'static str, &'static str, &'static str); 7] {
     [
-        ("\u{E790}", t!("Тема и цвета", "Theme and colors", ja: "テーマと色", pt: "Tema e cores", zh: "主题与颜色"), t!("Готовый вид панели и окон и ваши цвета поверх него", "A ready-made look for the bar and windows, and your colors on top", ja: "バーとウィンドウのできあいの外観と、その上に適用する色", pt: "Uma aparência pronta para a barra e as janelas, e suas cores por cima", zh: "任务栏和窗口的现成外观，以及在其上的自定义颜色")),
-        ("\u{E8F1}", t!("Сохранённые виды", "Saved looks", ja: "保存した外観", pt: "Aparências salvas", zh: "已保存的外观"), t!("Свои наборы на любое настроение", "Your own looks for any mood", ja: "気分に合わせたオリジナルの外観", pt: "Suas próprias aparências para qualquer humor", zh: "随心保存自己的外观")),
-        ("\u{E740}", t!("Положение и размер", "Position and size", ja: "位置とサイズ", pt: "Posição e tamanho", zh: "位置与大小"), t!("У какого края экрана и насколько крупно", "Which edge of the screen, and how big", ja: "画面のどの端に置くか、どのくらいの大きさか", pt: "Em qual borda da tela e de que tamanho", zh: "位于屏幕哪一边，以及大小")),
-        ("\u{E8A9}", t!("Кнопки на панели", "Buttons on the bar", ja: "バーのボタン", pt: "Botões na barra", zh: "任务栏按钮"), t!("Где они стоят и какие видны", "Where they sit and which are shown", ja: "ボタンの位置と表示するもの", pt: "Onde ficam e quais aparecem", zh: "按钮的位置以及显示哪些")),
-        ("\u{E7F4}", t!("Окна и уведомления", "Windows and notifications", ja: "ウィンドウと通知", pt: "Janelas e notificações", zh: "窗口与通知"), t!("Как ведут себя окна, мониторы и уведомления", "How windows, monitors and notifications behave", ja: "ウィンドウ、モニター、通知の動作", pt: "Como janelas, monitores e notificações se comportam", zh: "窗口、显示器和通知的行为")),
-        ("\u{E774}", t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言"), t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言")),
-        ("\u{E777}", t!("Сброс", "Reset", ja: "リセット", pt: "Restaurar", zh: "重置"), t!("Тема, цвета, панель. Сохранённые виды останутся", "Theme, colors, bar. Saved looks stay", ja: "テーマ、色、バー。保存した外観は残ります", pt: "Tema, cores, barra. As aparências salvas permanecem", zh: "主题、颜色、任务栏。已保存的外观保留")),
+        ("\u{E790}", t!("Тема и цвета", "Theme and colors", ja: "テーマと色", pt: "Tema e cores", zh: "主题与颜色", id: "Tema dan warna"), t!("Готовый вид панели и окон и ваши цвета поверх него", "A ready-made look for the bar and windows, and your colors on top", ja: "バーとウィンドウのできあいの外観と、その上に適用する色", pt: "Uma aparência pronta para a barra e as janelas, e suas cores por cima", zh: "任务栏和窗口的现成外观，以及在其上的自定义颜色", id: "Tampilan siap pakai untuk bar dan jendela, ditambah warna pilihanmu")),
+        ("\u{E8F1}", t!("Сохранённые виды", "Saved looks", ja: "保存した外観", pt: "Aparências salvas", zh: "已保存的外观", id: "Tampilan tersimpan"), t!("Свои наборы на любое настроение", "Your own looks for any mood", ja: "気分に合わせたオリジナルの外観", pt: "Suas próprias aparências para qualquer humor", zh: "随心保存自己的外观", id: "Setelan tampilanmu sendiri sesuai suasana")),
+        ("\u{E740}", t!("Положение и размер", "Position and size", ja: "位置とサイズ", pt: "Posição e tamanho", zh: "位置与大小", id: "Posisi dan ukuran"), t!("У какого края экрана и насколько крупно", "Which edge of the screen, and how big", ja: "画面のどの端に置くか、どのくらいの大きさか", pt: "Em qual borda da tela e de que tamanho", zh: "位于屏幕哪一边，以及大小", id: "Di tepi layar mana dan seberapa besar")),
+        ("\u{E8A9}", t!("Кнопки на панели", "Buttons on the bar", ja: "バーのボタン", pt: "Botões na barra", zh: "任务栏按钮", id: "Tombol di bar"), t!("Где они стоят и какие видны", "Where they sit and which are shown", ja: "ボタンの位置と表示するもの", pt: "Onde ficam e quais aparecem", zh: "按钮的位置以及显示哪些", id: "Posisi tombol dan apa saja yang tampil")),
+        ("\u{E7F4}", t!("Окна и уведомления", "Windows and notifications", ja: "ウィンドウと通知", pt: "Janelas e notificações", zh: "窗口与通知", id: "Jendela dan notifikasi"), t!("Как ведут себя окна, мониторы и уведомления", "How windows, monitors and notifications behave", ja: "ウィンドウ、モニター、通知の動作", pt: "Como janelas, monitores e notificações se comportam", zh: "窗口、显示器和通知的行为", id: "Cara kerja jendela, monitor, dan notifikasi")),
+        ("\u{E774}", t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言", id: "Bahasa"), t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言", id: "Bahasa untuk semua program WinRust")),
+        ("\u{E777}", t!("Сброс", "Reset", ja: "リセット", pt: "Restaurar", zh: "重置", id: "Reset"), t!("Тема, цвета, панель. Сохранённые виды останутся", "Theme, colors, bar. Saved looks stay", ja: "テーマ、色、バー。保存した外観は残ります", pt: "Tema, cores, barra. As aparências salvas permanecem", zh: "主题、颜色、任务栏。已保存的外观保留", id: "Tema, warna, bar. Tampilan tersimpan tetap ada")),
     ]
 }
 
 pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
     use i18n::style::Style::*;
     match s {
-        Normal => t!("Обычный", "Normal", ja: "通常", pt: "Normal", zh: "正常"),
-        Terminal => t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端"),
-        Dock => t!("Плавающий док", "Floating dock", ja: "フローティング ドック", pt: "Dock flutuante", zh: "悬浮停靠"),
-        Tiling => t!("Тайлинг", "Tiling", ja: "タイル表示", pt: "Lado a lado", zh: "平铺"),
-        Road => t!("Белая дорога", "White road", ja: "白い道", pt: "Estrada branca", zh: "白色道路"),
-        Ruby => t!("Рубин", "Ruby", ja: "ルビー", pt: "Rubi", zh: "红宝石"),
+        Normal => t!("Обычный", "Normal", ja: "通常", pt: "Normal", zh: "正常", id: "Normal"),
+        Terminal => t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端", id: "Terminal"),
+        Dock => t!("Плавающий док", "Floating dock", ja: "フローティング ドック", pt: "Dock flutuante", zh: "悬浮停靠", id: "Dock melayang"),
+        Tiling => t!("Тайлинг", "Tiling", ja: "タイル表示", pt: "Lado a lado", zh: "平铺", id: "Tiling"),
+        Road => t!("Белая дорога", "White road", ja: "白い道", pt: "Estrada branca", zh: "白色道路", id: "Jalan putih"),
+        Ruby => t!("Рубин", "Ruby", ja: "ルビー", pt: "Rubi", zh: "红宝石", id: "Rubi"),
         Win98 => "Windows 98",
         Win7 => "Windows 7",
     }
@@ -120,18 +120,18 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
 pub(crate) fn side_name(s: i18n::style::Side) -> &'static str {
     use i18n::style::Side::*;
     match s {
-        Bottom => t!("Снизу", "Bottom", ja: "下", pt: "Embaixo", zh: "底部"),
-        Top => t!("Сверху", "Top", ja: "上", pt: "Em cima", zh: "顶部"),
-        Left => t!("Слева", "Left", ja: "左", pt: "Esquerda", zh: "左侧"),
-        Right => t!("Справа", "Right", ja: "右", pt: "Direita", zh: "右侧"),
+        Bottom => t!("Снизу", "Bottom", ja: "下", pt: "Embaixo", zh: "底部", id: "Bawah"),
+        Top => t!("Сверху", "Top", ja: "上", pt: "Em cima", zh: "顶部", id: "Atas"),
+        Left => t!("Слева", "Left", ja: "左", pt: "Esquerda", zh: "左侧", id: "Kiri"),
+        Right => t!("Справа", "Right", ja: "右", pt: "Direita", zh: "右侧", id: "Kanan"),
     }
 }
 
 pub(crate) fn size_name(n: u8) -> &'static str {
     match n {
-        0 => t!("Маленькая", "Small", ja: "小", pt: "Pequena", zh: "小"),
-        2 => t!("Большая", "Large", ja: "大", pt: "Grande", zh: "大"),
-        _ => t!("Обычная", "Normal", ja: "通常", pt: "Normal", zh: "正常"),
+        0 => t!("Маленькая", "Small", ja: "小", pt: "Pequena", zh: "小", id: "Kecil"),
+        2 => t!("Большая", "Large", ja: "大", pt: "Grande", zh: "大", id: "Besar"),
+        _ => t!("Обычная", "Normal", ja: "通常", pt: "Normal", zh: "正常", id: "Normal"),
     }
 }
 
@@ -331,8 +331,8 @@ unsafe fn rows(s: usize) -> Vec<Row> {
         ],
         5 => {
             use i18n::Lang::*;
-            let mut v = vec![head(t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言"))];
-            v.extend([En, Ru, Ja, Pt, Zh, Cs].into_iter().map(|l| {
+            let mut v = vec![head(t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言", id: "Bahasa semua program WinRust"))];
+            v.extend([En, Ru, Ja, Pt, Zh, Cs, Id].into_iter().map(|l| {
                 radio(l.name(), l == lang!(), move || {
                     i18n::set_lang(l);
                     InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
@@ -341,10 +341,10 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             v
         }
         _ => vec![
-            head(t!("По умолчанию", "Defaults", ja: "既定値", pt: "Padrões", zh: "默认值")),
+            head(t!("По умолчанию", "Defaults", ja: "既定値", pt: "Padrões", zh: "默认值", id: "Bawaan")),
             Row {
                 confirm: true,
-                ..Row::new(t!("Сбросить всё по умолчанию", "Reset everything to defaults", ja: "すべて初期設定に戻す", pt: "Restaurar tudo ao padrão", zh: "将所有设置恢复默认"), Kind::Danger, |_| {
+                ..Row::new(t!("Сбросить всё по умолчанию", "Reset everything to defaults", ja: "すべて初期設定に戻す", pt: "Restaurar tudo ao padrão", zh: "将所有设置恢复默认", id: "Reset semua ke setelan awal"), Kind::Danger, |_| {
                     i18n::style::reset_all();
                     crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, 0));
                     relook(true);

@@ -195,9 +195,9 @@ impl Hist {
     fn forward(&mut self) -> Option<PathBuf> { if self.pos + 1 < self.v.len() { self.pos += 1; Some(self.v[self.pos].clone()) } else { None } }
 }
 
-struct State { list: HWND, tab: HWND, edit: HWND, dir: PathBuf, rows: Vec<Row>, thumbs: bool, himl: isize, tabs: Vec<PathBuf>, active: usize, hist: Hist }
+struct State { list: HWND, tab: HWND, edit: HWND, dir: PathBuf, rows: Vec<Row>, thumbs: bool, himl: isize, tabs: Vec<PathBuf>, tab_views: Vec<(Option<String>, usize)>, active: usize, hist: Hist }
 thread_local! {
-    static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } });
+    static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], tab_views: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } });
 }
 static SORT_COL: AtomicUsize = AtomicUsize::new(0); // 0 name, 1 size, 2 modified
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
@@ -985,6 +985,47 @@ fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
     Some(rows)
 }
 
+fn save_tab_view() {
+    let (list, active) = ST.with_borrow(|st| (st.list, st.active));
+    if list.is_null() { return; }
+    let sel_i = put(list, LVM_GETNEXTITEM, usize::MAX, (LVNI_FOCUSED | LVNI_SELECTED) as isize);
+    let sel_i = if sel_i >= 0 { sel_i } else { put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) };
+    let top = put(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+    ST.with_borrow_mut(|st| {
+        if st.tab_views.len() < st.tabs.len() {
+            st.tab_views.resize(st.tabs.len(), (None, 0));
+        }
+        let name = usize::try_from(sel_i).ok().and_then(|i| st.rows.get(i)).filter(|r| !r.hdr).map(|r| r.name.clone());
+        if let Some(v) = st.tab_views.get_mut(active) {
+            *v = (name, top);
+        }
+    });
+}
+
+fn restore_tab_view(sel_name: Option<String>, top: usize) {
+    let (list, n, sel_idx) = ST.with_borrow(|st| {
+        let idx = sel_name.as_deref().and_then(|name| st.rows.iter().position(|r| r.name.eq_ignore_ascii_case(name)));
+        (st.list, st.rows.len(), idx)
+    });
+    if list.is_null() || n == 0 { return; }
+    unsafe {
+        if let Some(i) = sel_idx {
+            let mut it: LVITEMW = std::mem::zeroed();
+            it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            it.state = LVIS_SELECTED | LVIS_FOCUSED;
+            put(list, LVM_SETITEMSTATE, i, &it as *const _ as isize);
+        }
+        if top > 0 && top < n {
+            let per_page = put(list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+            let end = (top + per_page.saturating_sub(1)).min(n - 1);
+            put(list, LVM_ENSUREVISIBLE, end, 0);
+            put(list, LVM_ENSUREVISIBLE, top, 0);
+        } else if let Some(i) = sel_idx {
+            put(list, LVM_ENSUREVISIBLE, i, 0);
+        }
+    }
+}
+
 /// Loads `dir` into the virtual list and the active tab. Unreadable dir (access denied, gone) leaves the view unchanged.
 /// Never call with ST borrowed: the list sends GETDISPINFO back into the window proc.
 fn load(h: HWND, dir: PathBuf) {
@@ -992,7 +1033,14 @@ fn load(h: HWND, dir: PathBuf) {
     if !desk() { unsafe { SetWindowTextW(h, w(&dir.to_string_lossy()).as_ptr()) }; }
     let same = ST.with_borrow(|st| st.dir == dir); // a reload keeps the scroll (#281)
     let (list, tab, edit, active, n) = ST.with_borrow_mut(|st| {
+        if st.tab_views.len() < st.tabs.len() {
+            st.tab_views.resize(st.tabs.len(), (None, 0));
+        }
+        let changed_tab_dir = st.tabs.get(st.active).is_some_and(|t| *t != dir);
         if let Some(t) = st.tabs.get_mut(st.active) { *t = dir.clone(); }
+        if changed_tab_dir {
+            if let Some(v) = st.tab_views.get_mut(st.active) { *v = (None, 0); }
+        }
         st.dir = dir.clone(); st.rows = rows;
         if !NAV.load(Relaxed) { st.hist.visit(dir.clone()); }
         (st.list, st.tab, st.edit, st.active, st.rows.len())
@@ -1166,19 +1214,37 @@ fn col(list: HWND, i: i32, text: &str, width: i32, right: bool) {
 
 /// Opens a new tab on the current folder.
 fn tab_new() {
-    let tab = ST.with_borrow_mut(|st| { st.tabs.push(st.dir.clone()); st.active = st.tabs.len() - 1; st.tab });
+    save_tab_view();
+    let tab = ST.with_borrow_mut(|st| {
+        st.tabs.push(st.dir.clone());
+        st.tab_views.push((None, 0));
+        st.active = st.tabs.len() - 1;
+        st.tab
+    });
     tab_text(tab, 0, "", true);
 }
 
 /// Opens `dir` in a new tab, staying on the current one (middle click on a folder row).
 fn tab_open(dir: PathBuf) {
-    let tab = ST.with_borrow_mut(|st| { st.tabs.push(dir); st.tab });
+    let tab = ST.with_borrow_mut(|st| {
+        st.tabs.push(dir);
+        st.tab_views.push((None, 0));
+        st.tab
+    });
     tab_text(tab, 0, "", true); // insert: the bar repaints with the new tab, the listing stays
 }
 
 fn tab_select(h: HWND, i: usize) {
-    let dir = ST.with_borrow_mut(|st| { st.active = i; st.tabs[i].clone() });
+    save_tab_view();
+    let (dir, view) = ST.with_borrow_mut(|st| {
+        st.active = i;
+        if st.tab_views.len() < st.tabs.len() {
+            st.tab_views.resize(st.tabs.len(), (None, 0));
+        }
+        (st.tabs[i].clone(), st.tab_views.get(i).cloned().unwrap_or((None, 0)))
+    });
     load(h, dir);
+    restore_tab_view(view.0, view.1);
 }
 
 fn tab_close(h: HWND) { let a = ST.with_borrow(|st| st.active); tab_close_at(h, a); }
@@ -1188,12 +1254,20 @@ fn tab_close_at(h: HWND, i: usize) {
     let (tab, was_active) = ST.with_borrow_mut(|st| {
         if st.tabs.len() < 2 || i >= st.tabs.len() { return (st.tab, None); }
         st.tabs.remove(i);
+        if i < st.tab_views.len() {
+            st.tab_views.remove(i);
+        }
         let before = st.active;
         st.active = if i < before { before - 1 } else { before.min(st.tabs.len() - 1) };
         (st.tab, Some(i == before))
     });
     match was_active {
-        Some(true) => { let a = ST.with_borrow(|st| st.active); tab_select(h, a); }
+        Some(true) => {
+            let (a, dir, view) = ST.with_borrow(|st| (st.active, st.tabs[st.active].clone(), st.tab_views.get(st.active).cloned().unwrap_or((None, 0))));
+            let _ = a;
+            load(h, dir);
+            restore_tab_view(view.0, view.1);
+        }
         Some(false) => tab_text(tab, 0, "", false),
         None => {}
     }
@@ -2321,7 +2395,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     if single_click() { put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize); }
                     preview::attach(list);
                 }
-                ST.with_borrow_mut(|st| { st.list = list; st.tab = tab; st.edit = edit; st.tabs = vec![PathBuf::new()]; });
+                ST.with_borrow_mut(|st| { st.list = list; st.tab = tab; st.edit = edit; st.tabs = vec![PathBuf::new()]; st.tab_views = vec![(None, 0)]; });
                 if !desk() { ui::place_edit(tab); }
                 let _ = sh::register_drop(list as _, h as isize);
                 if !desk() { let _ = sh::register_drop(ui::nav_window() as _, h as isize); } // drops onto the left pane's folders

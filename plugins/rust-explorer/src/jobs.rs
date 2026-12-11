@@ -338,10 +338,64 @@ fn extract_one(archive: &Path, out: &Path) -> Result<(), String> {
     extract_with(archive, out, &Progress::new(String::new()))
 }
 
+fn safe_join_7z(dest: &Path, entry_name: &str) -> Result<PathBuf, sevenz_rust2::Error> {
+    use std::path::Component;
+    let normalized = entry_name.replace('\\', "/");
+    let mut result = dest.to_path_buf();
+    for component in Path::new(&normalized).components() {
+        match component {
+            Component::Normal(part) => result.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("unsafe entry path escapes destination: {entry_name}")).into());
+            }
+        }
+    }
+    Ok(result)
+}
+
+struct CountRead<'a> {
+    inner: &'a mut dyn std::io::Read,
+    p: &'a Progress,
+}
+
+impl std::io::Read for CountRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.p.cancelled() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.p.bytes.fetch_add(n as u64, Relaxed);
+        }
+        Ok(n)
+    }
+}
+
 fn extract_with(archive: &Path, out: &Path, p: &Progress) -> Result<(), String> {
     let is7z = archive.extension().is_some_and(|e| e.eq_ignore_ascii_case("7z"));
     if is7z {
-        return sevenz_rust2::decompress_file(archive, out).map_err(|e| e.to_string());
+        let file = fs::File::open(archive).map_err(|e| e.to_string())?;
+        let mut seven = sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty()).map_err(|e| e.to_string())?;
+        let files = &seven.archive().files;
+        p.total_files.store(files.iter().filter(|f| !f.is_directory()).count() as u64, Relaxed);
+        p.total_bytes.store(files.iter().map(|f| f.size()).sum(), Relaxed);
+        if !out.exists() {
+            fs::create_dir_all(out).map_err(|e| e.to_string())?;
+        }
+        seven.for_each_entries(|entry, reader| {
+            if p.cancelled() {
+                return Ok(false);
+            }
+            let dest_path = safe_join_7z(out, entry.name())?;
+            let mut counted = CountRead { inner: reader, p };
+            let ok = sevenz_rust2::default_entry_extract_fn(entry, &mut counted, &dest_path)?;
+            if !entry.is_directory() {
+                p.files.fetch_add(1, Relaxed);
+            }
+            Ok(ok && !p.cancelled())
+        }).map_err(|e| e.to_string())?;
+        return if p.cancelled() { Err("cancelled".into()) } else { Ok(()) };
     }
     crate::zipx::extract(archive, out, |t| _ = p.total_bytes.fetch_add(t, Relaxed), |n| { p.bytes.fetch_add(n, Relaxed); !p.cancelled() })
 }
@@ -450,13 +504,16 @@ mod tests {
         tree(&d);
         let a = d.join("t.7z");
         sevenz_rust2::compress_to_path(d.join("src"), &a).unwrap();
-        extract_one(&a, &d.join("back")).unwrap();
+        let p = Progress::new(String::new());
+        extract_with(&a, &d.join("back"), &p).unwrap();
         let found: Vec<PathBuf> = {
             let mut v = vec![];
             walk(&d.join("back"), PathBuf::new(), &mut v).unwrap();
             v.into_iter().filter(|e| e.2.is_some()).map(|e| e.1).collect()
         };
         assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!((p.files.load(Relaxed), p.total_files.load(Relaxed)), (3, 3));
+        assert_eq!(p.bytes.load(Relaxed), p.total_bytes.load(Relaxed));
         let two = found.iter().find(|p| p.ends_with("two.bin")).unwrap();
         assert_eq!(fs::read(d.join("back").join(two)).unwrap(), vec![7u8; 300_000]);
         let _ = fs::remove_dir_all(&d);

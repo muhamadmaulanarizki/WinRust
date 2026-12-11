@@ -40,6 +40,7 @@ const _: () = assert!(size_of::<Ent>() == 10);
 struct Index {
     ents: Vec<Ent>,
     arena: Vec<u8>,
+    dirs: Vec<u8>, // 1 bit per record: FILE_ATTRIBUTE_DIRECTORY
     live: usize,
     garbage: usize, // arena bytes owned by deleted/renamed entries
 }
@@ -57,7 +58,33 @@ impl Index {
         self.live
     }
 
+    fn set_dir(&mut self, rec: usize, dir: bool) {
+        let byte = rec >> 3;
+        if byte >= self.dirs.len() {
+            if !dir {
+                return;
+            }
+            self.dirs.resize(byte + 1, 0);
+        }
+        let mask = 1u8 << (rec & 7);
+        if dir {
+            self.dirs[byte] |= mask;
+        } else {
+            self.dirs[byte] &= !mask;
+        }
+    }
+
+    fn is_dir(&self, rec: u32) -> bool {
+        let rec = rec as usize;
+        self.dirs.get(rec >> 3).is_some_and(|b| (b & (1u8 << (rec & 7))) != 0)
+    }
+
+    #[cfg(test)]
     fn insert(&mut self, frn: u64, parent: u64, name: &str) {
+        self.insert_ent(frn, parent, name, false);
+    }
+
+    fn insert_ent(&mut self, frn: u64, parent: u64, name: &str, is_dir: bool) {
         let rec = (frn & REC_MASK) as usize;
         if rec >= MAX_REC || name.len() > u16::MAX as usize {
             return;
@@ -81,6 +108,7 @@ impl Index {
         let off = self.arena.len() as u32;
         self.arena.extend_from_slice(name.as_bytes());
         self.ents[rec] = Ent { parent: (parent & REC_MASK) as u32, off, len: name.len() as u16 };
+        self.set_dir(rec, is_dir);
         // a dead name is kept until it is an eighth of the arena (was a third: ~4 MB held for nothing on a busy disk)
         if self.garbage > (2 << 20) && self.garbage * 8 > self.arena.len() {
             self.compact();
@@ -88,11 +116,13 @@ impl Index {
     }
 
     fn remove(&mut self, frn: u64) {
-        if let Some(e) = self.ents.get_mut((frn & REC_MASK) as usize) {
+        let rec = (frn & REC_MASK) as usize;
+        if let Some(e) = self.ents.get_mut(rec) {
             if e.len > 0 {
                 self.garbage += e.len as usize;
                 e.len = 0;
                 self.live -= 1;
+                self.set_dir(rec, false);
             }
         }
     }
@@ -147,11 +177,11 @@ impl Index {
         for v in [jid, usn as u64, self.ents.len() as u64, self.arena.len() as u64, self.live as u64] {
             w.write_all(&v.to_le_bytes())?;
         }
-        for e in &self.ents {
+        for (i, e) in self.ents.iter().enumerate() {
             w.write_all(&e.parent.to_le_bytes())?;
             w.write_all(&e.off.to_le_bytes())?;
             w.write_all(&e.len.to_le_bytes())?;
-            w.write_all(&[0, 0])?;
+            w.write_all(&[self.is_dir(i as u32) as u8, 0])?;
         }
         w.write_all(&self.arena)
     }
@@ -170,17 +200,25 @@ impl Index {
         }
         let arena = b[HEADER + n_ents * 12..].to_vec();
         let (mut ents, mut seen, mut used) = (Vec::with_capacity(n_ents), 0usize, 0usize);
-        for c in b[HEADER..HEADER + n_ents * 12].chunks_exact(12) {
+        let mut dirs = Vec::new();
+        for (i, c) in b[HEADER..HEADER + n_ents * 12].chunks_exact(12).enumerate() {
             let e = Ent { parent: u32::from_le_bytes(c[0..4].try_into().unwrap()), off: u32::from_le_bytes(c[4..8].try_into().unwrap()), len: u16::from_le_bytes(c[8..10].try_into().unwrap()) };
             if e.len > 0 {
                 let name = arena.get(e.off as usize..e.off as usize + e.len as usize)?;
                 std::str::from_utf8(name).ok()?;
                 seen += 1;
                 used += e.len as usize;
+                if c[10] & 1 != 0 {
+                    let byte = i >> 3;
+                    if byte >= dirs.len() {
+                        dirs.resize(byte + 1, 0);
+                    }
+                    dirs[byte] |= 1u8 << (i & 7);
+                }
             }
             ents.push(e);
         }
-        (seen == live).then(|| (Index { ents, arena, live, garbage: arena_len.saturating_sub(used) }, jid, usn))
+        (seen == live).then(|| (Index { ents, arena, dirs, live, garbage: arena_len.saturating_sub(used) }, jid, usn))
     }
 
     /// Drop the slack left by growth; call once after the initial scan.
@@ -206,8 +244,8 @@ fn open_volume(drive: char) -> Result<HANDLE, String> {
     Ok(h)
 }
 
-/// Calls f(frn, parent frn, reason, name) for each USN_RECORD_V2 in an ioctl reply (first 8 bytes = next cursor).
-fn records(b: &[u8], mut f: impl FnMut(u64, u64, u32, String)) {
+/// Calls f(frn, parent frn, reason, is_dir, name) for each USN_RECORD_V2 in an ioctl reply (first 8 bytes = next cursor).
+fn records(b: &[u8], mut f: impl FnMut(u64, u64, u32, bool, String)) {
     let mut off = 8;
     while off + 60 <= b.len() {
         let r = &b[off..];
@@ -218,10 +256,11 @@ fn records(b: &[u8], mut f: impl FnMut(u64, u64, u32, String)) {
         let frn = u64::from_le_bytes(r[8..16].try_into().unwrap());
         let parent = u64::from_le_bytes(r[16..24].try_into().unwrap());
         let reason = u32::from_le_bytes(r[40..44].try_into().unwrap());
+        let attrs = u32::from_le_bytes(r[52..56].try_into().unwrap());
         let nlen = u16::from_le_bytes(r[56..58].try_into().unwrap()) as usize;
         let noff = u16::from_le_bytes(r[58..60].try_into().unwrap()) as usize;
         let name: Vec<u16> = r[noff..noff + nlen].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        f(frn, parent, reason, String::from_utf16_lossy(&name));
+        f(frn, parent, reason, attrs & FILE_ATTRIBUTE_DIRECTORY != 0, String::from_utf16_lossy(&name));
         off += len;
     }
 }
@@ -253,8 +292,8 @@ fn scan(h: HANDLE) -> Result<Index, String> {
         }
         let b = &buf[..n as usize];
         med.StartFileReferenceNumber = u64::from_le_bytes(b[..8].try_into().unwrap());
-        records(b, |frn, parent, _, name| {
-            idx.insert(frn, parent, &name);
+        records(b, |frn, parent, _, is_dir, name| {
+            idx.insert_ent(frn, parent, &name, is_dir);
         });
     }
 }
@@ -318,11 +357,11 @@ fn tail(drive: char, sh: &Mutex<Shared>) {
         usn = i64::from_le_bytes(b[..8].try_into().unwrap());
         let mut g = sh.lock().unwrap();
         if b.len() > 8 {
-            records(b, |frn, parent, reason, name| {
+            records(b, |frn, parent, reason, is_dir, name| {
                 if reason & USN_REASON_FILE_DELETE != 0 {
                     g.idx.remove(frn);
                 } else {
-                    g.idx.insert(frn, parent, &name);
+                    g.idx.insert_ent(frn, parent, &name, is_dir);
                 }
             });
             g.dirty = true;
@@ -442,16 +481,102 @@ fn contains_ci(name: &str, t: &str) -> bool {
     }
 }
 
+struct QueryFilter<'a> {
+    plain: Vec<&'a str>,
+    exts: Vec<String>,
+    dirs: Vec<&'a str>,
+    want_dir: Option<bool>,
+}
+
+fn parse_query(terms: &[String]) -> QueryFilter<'_> {
+    let mut f = QueryFilter { plain: Vec::new(), exts: Vec::new(), dirs: Vec::new(), want_dir: None };
+    for t in terms {
+        if let Some(ext_arg) = t.strip_prefix("ext:") {
+            for part in ext_arg.split(',') {
+                let p = part.trim_start_matches('.');
+                if !p.is_empty() {
+                    f.exts.push(format!(".{p}"));
+                }
+            }
+        } else if let Some(dir_arg) = t.strip_prefix("in:") {
+            if !dir_arg.is_empty() {
+                f.dirs.push(dir_arg);
+            }
+        } else if matches!(t.as_str(), "file:" | "is:file") {
+            f.want_dir = Some(false);
+        } else if matches!(t.as_str(), "dir:" | "folder:" | "is:dir") {
+            f.want_dir = Some(true);
+        } else if !t.is_empty() {
+            f.plain.push(t.as_str());
+        }
+    }
+    f
+}
+
+fn ends_with_ci(name: &str, suffix_lower: &str) -> bool {
+    if name.len() < suffix_lower.len() {
+        return false;
+    }
+    if name.is_ascii() && suffix_lower.is_ascii() {
+        name.as_bytes()[name.len() - suffix_lower.len()..].eq_ignore_ascii_case(suffix_lower.as_bytes())
+    } else {
+        name.to_lowercase().ends_with(suffix_lower)
+    }
+}
+
+fn dir_path_lower(idx: &Index, drive: char, mut rec: u32) -> String {
+    let Some((parent, _)) = idx.get(rec) else { return String::new() };
+    rec = parent;
+    let mut parts = Vec::new();
+    while let Some((p, name)) = idx.get(rec) {
+        parts.push(name);
+        rec = p;
+        if parts.len() > 256 {
+            break;
+        }
+    }
+    parts.reverse();
+    let mut s = format!("{}:\\", drive.to_ascii_lowercase());
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            s.push('\\');
+        }
+        s.push_str(&p.to_lowercase());
+    }
+    s
+}
+
 /// Ranked paths (exact name, then name starts with first term, then the rest; shorter names first) and total hit count.
 fn query(idx: &Index, drive: char, terms: &[String]) -> (Vec<String>, usize) {
+    let f = parse_query(terms);
+    if f.plain.is_empty() && f.exts.is_empty() && f.dirs.is_empty() && f.want_dir.is_none() {
+        return (Vec::new(), 0);
+    }
     // Shortcuts (.lnk) are candidates first: Start Menu entries are how apps get found, and a plain
     // name-length cut could drop "Google Chrome.lnk" behind hundreds of chrome_*.pak files.
     let mut hits: Vec<(u8, u8, usize, u32)> = idx.par_filter_map(|rec, n| {
-        if !terms.iter().all(|t| contains_ci(n, t)) {
+        if let Some(wd) = f.want_dir {
+            if idx.is_dir(rec) != wd {
+                return None;
+            }
+        }
+        if !f.exts.is_empty() && !f.exts.iter().any(|e| ends_with_ci(n, e)) {
             return None;
         }
+        if !f.plain.iter().all(|t| contains_ci(n, t)) {
+            return None;
+        }
+        if !f.dirs.is_empty() {
+            let parent = dir_path_lower(idx, drive, rec);
+            if !f.dirs.iter().all(|d| parent.contains(d)) {
+                return None;
+            }
+        }
         let n = n.to_lowercase(); // only for the few hits
-        let rank = if n == terms[0] { 0 } else if n.starts_with(&terms[0]) { 1 } else { 2 };
+        let rank = match f.plain.first() {
+            Some(&first) => if n == first { 0 } else if n.starts_with(first) { 1 } else { 2 },
+            None => 2,
+        };
         Some((!(n.ends_with(".lnk") || n.ends_with(".exe")) as u8, rank, n.len(), rec))
     });
     let total = hits.len();
@@ -902,5 +1027,38 @@ mod tests {
         assert_eq!(p[1], "C:\\Users\\Docs\\Report Final.TXT");
         assert_eq!(query(&idx, 'C', &["report".into(), "txt".into()]).1, 1);
         assert_eq!(query(&idx, 'C', &["nope".into()]).1, 0);
+    }
+
+    #[test]
+    fn smart_query_filters_and_dir_roundtrip() {
+        let mut idx = Index::new();
+        idx.insert_ent(5, 0, "Users", true);
+        idx.insert_ent(6, 5, "Docs", true);
+        idx.insert_ent(7, 5, "Downloads", true);
+        idx.insert_ent(8, 6, "report.pdf", false);
+        idx.insert_ent(9, 7, "report.txt", false);
+        idx.insert_ent(10, 7, "photo.png", false);
+
+        let (p, total) = query(&idx, 'C', &["ext:pdf".into()]);
+        assert_eq!((total, p), (1, vec!["C:\\Users\\Docs\\report.pdf".to_string()]));
+
+        let (p, total) = query(&idx, 'C', &["ext:pdf,png".into()]);
+        assert_eq!(total, 2);
+        assert!(p.contains(&"C:\\Users\\Docs\\report.pdf".to_string()));
+        assert!(p.contains(&"C:\\Users\\Downloads\\photo.png".to_string()));
+
+        let (p, total) = query(&idx, 'C', &["report".into(), "in:downloads".into()]);
+        assert_eq!((total, p), (1, vec!["C:\\Users\\Downloads\\report.txt".to_string()]));
+
+        let (p, total) = query(&idx, 'C', &["dir:".into()]);
+        assert_eq!(total, 3);
+        assert!(p.iter().all(|s| !s.contains('.')));
+
+        let (_, total) = query(&idx, 'C', &["file:".into(), "ext:txt".into()]);
+        assert_eq!(total, 1);
+
+        let (back, _, _) = Index::read_from(&snapshot(&idx)).unwrap();
+        assert!(back.is_dir(6));
+        assert!(!back.is_dir(8));
     }
 }

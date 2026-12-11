@@ -65,6 +65,8 @@ pub enum Lang {
     Zh,
     /// Czech: texts without `cs:` show the English one (#259).
     Cs,
+    /// Indonesian: texts without `id:` fall back to the English one.
+    Id,
 }
 
 impl Lang {
@@ -77,6 +79,7 @@ impl Lang {
             Lang::Pt => "Português",
             Lang::Zh => "简体中文",
             Lang::Cs => "Čeština",
+            Lang::Id => "Bahasa Indonesia",
         }
     }
     /// The language after this one: the switch button goes round them.
@@ -87,13 +90,14 @@ impl Lang {
             Lang::Ja => Lang::Pt,
             Lang::Pt => Lang::Zh,
             Lang::Zh => Lang::Cs,
-            Lang::Cs => Lang::En,
+            Lang::Cs => Lang::Id,
+            Lang::Id => Lang::En,
         }
     }
     fn code(self) -> &'static str {
-        ["en", "ru", "ja", "pt", "zh", "cs"][self as usize]
+        ["en", "ru", "ja", "pt", "zh", "cs", "id"][self as usize]
     }
-    /// The language of a code or a lang.txt line (`en`, `ru`, `ja`, `pt`, `zh`; `zh-CN` and `zh_CN` work too).
+    /// The language of a code or a lang.txt line (`en`, `ru`, `ja`, `pt`, `zh`, `cs`, `id`; `zh-CN` and `id-ID` work too).
     pub fn parse(s: &str) -> Lang {
         let s = s.trim().to_ascii_lowercase();
         match s.get(..2) {
@@ -102,6 +106,7 @@ impl Lang {
             Some("pt") => Lang::Pt,
             Some("zh") => Lang::Zh,
             Some("cs") => Lang::Cs,
+            Some("id") | Some("in") => Lang::Id,
             _ => Lang::En,
         }
     }
@@ -126,6 +131,7 @@ pub fn lang() -> Lang {
         3 => Lang::Pt,
         4 => Lang::Zh,
         5 => Lang::Cs,
+        6 => Lang::Id,
         _ => {
             let l = file().and_then(|f| std::fs::read_to_string(f).ok()).map_or_else(system_lang, |s| Lang::parse(&s));
             LANG.store(l as u8, Relaxed);
@@ -149,6 +155,7 @@ fn lang_of_langid(id: u16) -> Lang {
         0x16 => Lang::Pt,
         0x04 => Lang::Zh,
         0x05 => Lang::Cs,
+        0x21 => Lang::Id,
         _ => Lang::En,
     }
 }
@@ -162,6 +169,7 @@ fn langid_maps_to_ui_language() {
     assert_eq!(lang_of_langid(0x0804), Lang::Zh); // zh-CN
     assert_eq!(lang_of_langid(0x0409), Lang::En);
     assert_eq!(lang_of_langid(0x0405), Lang::Cs); // cs-CZ
+    assert_eq!(lang_of_langid(0x0421), Lang::Id); // id-ID
 }
 
 fn now_ms() -> u64 {
@@ -220,6 +228,37 @@ macro_rules! dot {
 /// Without `ja:`/`pt:`/`zh:` those languages show the English text.
 #[macro_export]
 macro_rules! t {
+    ($ru:expr, $en:expr, ja: $ja:expr, pt: $pt:expr, zh: $zh:expr, cs: $cs:expr, id: $id:expr $(,)?) => {
+        match $crate::lang!() {
+            $crate::Lang::Id => $id,
+            _ => $crate::t!($ru, $en, ja: $ja, pt: $pt, zh: $zh, cs: $cs),
+        }
+    };
+    ($ru:expr, $en:expr, ja: $ja:expr, pt: $pt:expr, zh: $zh:expr, id: $id:expr $(,)?) => {
+        match $crate::lang!() {
+            $crate::Lang::Id => $id,
+            _ => $crate::t!($ru, $en, ja: $ja, pt: $pt, zh: $zh),
+        }
+    };
+    ($ru:expr, $en:expr, ja: $ja:expr, pt: $pt:expr, id: $id:expr $(,)?) => {
+        match $crate::lang!() {
+            $crate::Lang::Id => $id,
+            _ => $crate::t!($ru, $en, ja: $ja, pt: $pt),
+        }
+    };
+    ($ru:expr, $en:expr, zh: $zh:expr, id: $id:expr $(,)?) => {
+        match $crate::lang!() {
+            $crate::Lang::Id => $id,
+            _ => $crate::t!($ru, $en, zh: $zh),
+        }
+    };
+    ($ru:expr, $en:expr, id: $id:expr $(,)?) => {
+        match $crate::lang!() {
+            $crate::Lang::Ru => $ru,
+            $crate::Lang::Id => $id,
+            _ => $en,
+        }
+    };
     // a text with its Czech translation: the other arms show English for Czech
     ($ru:expr, $en:expr, ja: $ja:expr, pt: $pt:expr, zh: $zh:expr, cs: $cs:expr $(,)?) => {
         match $crate::lang!() {
@@ -234,7 +273,7 @@ macro_rules! t {
             $crate::Lang::Ja => $ja,
             $crate::Lang::Pt => $pt,
             $crate::Lang::Zh => $zh,
-            $crate::Lang::Cs => $en,
+            $crate::Lang::Cs | $crate::Lang::Id => $en,
         }
     };
     ($ru:expr, $en:expr, ja: $ja:expr, pt: $pt:expr $(,)?) => {
@@ -243,7 +282,7 @@ macro_rules! t {
             $crate::Lang::En => $en,
             $crate::Lang::Ja => $ja,
             $crate::Lang::Pt => $pt,
-            $crate::Lang::Zh | $crate::Lang::Cs => $en,
+            $crate::Lang::Zh | $crate::Lang::Cs | $crate::Lang::Id => $en,
         }
     };
     ($ru:expr, $en:expr, zh: $zh:expr $(,)?) => {
@@ -259,9 +298,34 @@ macro_rules! t {
 }
 
 /// `tf!("русский {}", "english {}", ja: "日本語 {}", pt: "português {}", zh: "中文 {}", args...)`: format! in the current
-/// language (all templates are checked at compile time). Without `ja:`/`pt:`/`zh:` those languages use the English one.
+/// language (all templates are checked at compile time). Without `ja:`/`pt:`/`zh:`/`id:` those languages use the English one.
 #[macro_export]
 macro_rules! tf {
+    ($ru:literal, $en:literal, ja: $ja:literal, pt: $pt:literal, zh: $zh:literal, id: $id:literal $(, $a:expr)* $(,)?) => {
+        match $crate::lang!() {
+            $crate::Lang::Id => format!($id $(, $a)*),
+            _ => $crate::tf!($ru, $en, ja: $ja, pt: $pt, zh: $zh $(, $a)*),
+        }
+    };
+    ($ru:literal, $en:literal, ja: $ja:literal, pt: $pt:literal, id: $id:literal $(, $a:expr)* $(,)?) => {
+        match $crate::lang!() {
+            $crate::Lang::Id => format!($id $(, $a)*),
+            _ => $crate::tf!($ru, $en, ja: $ja, pt: $pt $(, $a)*),
+        }
+    };
+    ($ru:literal, $en:literal, zh: $zh:literal, id: $id:literal $(, $a:expr)* $(,)?) => {
+        match $crate::lang!() {
+            $crate::Lang::Id => format!($id $(, $a)*),
+            _ => $crate::tf!($ru, $en, zh: $zh $(, $a)*),
+        }
+    };
+    ($ru:literal, $en:literal, id: $id:literal $(, $a:expr)* $(,)?) => {
+        match $crate::lang!() {
+            $crate::Lang::Ru => format!($ru $(, $a)*),
+            $crate::Lang::Id => format!($id $(, $a)*),
+            _ => format!($en $(, $a)*),
+        }
+    };
     ($ru:literal, $en:literal, ja: $ja:literal, pt: $pt:literal, zh: $zh:literal $(, $a:expr)* $(,)?) => {
         match $crate::lang!() {
             $crate::Lang::Ru => format!($ru $(, $a)*),
@@ -269,7 +333,7 @@ macro_rules! tf {
             $crate::Lang::Ja => format!($ja $(, $a)*),
             $crate::Lang::Pt => format!($pt $(, $a)*),
             $crate::Lang::Zh => format!($zh $(, $a)*),
-            $crate::Lang::Cs => format!($en $(, $a)*),
+            $crate::Lang::Cs | $crate::Lang::Id => format!($en $(, $a)*),
         }
     };
     ($ru:literal, $en:literal, ja: $ja:literal, pt: $pt:literal $(, $a:expr)* $(,)?) => {
@@ -278,7 +342,7 @@ macro_rules! tf {
             $crate::Lang::En => format!($en $(, $a)*),
             $crate::Lang::Ja => format!($ja $(, $a)*),
             $crate::Lang::Pt => format!($pt $(, $a)*),
-            $crate::Lang::Zh | $crate::Lang::Cs => format!($en $(, $a)*),
+            $crate::Lang::Zh | $crate::Lang::Cs | $crate::Lang::Id => format!($en $(, $a)*),
         }
     };
     ($ru:literal, $en:literal, zh: $zh:literal $(, $a:expr)* $(,)?) => {
@@ -300,7 +364,8 @@ mod tests {
         assert_eq!(t!("да", "yes"), "да");
         assert_eq!(tf!("{} шт", "{} pcs", 3), "3 шт");
         assert_eq!(t!("да", "yes", ja: "はい", pt: "sim", zh: "是"), "да");
-        assert_eq!(tf!("{} шт", "{} pcs", ja: "{} 個", pt: "{} un.", zh: "{} 个", 3), "3 шт");
+        assert_eq!(t!("да", "yes", ja: "はい", pt: "sim", zh: "是", id: "ya"), "да");
+        assert_eq!(tf!("{} шт", "{} pcs", ja: "{} 個", pt: "{} un.", zh: "{} 个", id: "{} buah", 3), "3 шт");
     }
 
     #[test]
@@ -310,8 +375,10 @@ mod tests {
         assert_eq!(Lang::parse("ZH-cn"), Lang::Zh);
         assert_eq!(Lang::parse("zh_Hans"), Lang::Zh);
         assert_eq!(Lang::Zh.next(), Lang::Cs);
-        assert_eq!(Lang::Cs.next(), Lang::En);
+        assert_eq!(Lang::Cs.next(), Lang::Id);
+        assert_eq!(Lang::Id.next(), Lang::En);
         assert_eq!(Lang::parse("cs-CZ"), Lang::Cs);
+        assert_eq!(Lang::parse("id-ID"), Lang::Id);
         assert_eq!(Lang::parse("JA"), Lang::Ja);
         assert_eq!(Lang::parse("ru"), Lang::Ru);
         assert_eq!(Lang::parse("x"), Lang::En);

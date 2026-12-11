@@ -262,22 +262,79 @@ const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// The strengths on offer: Kelvin (0 = off).
 pub const NIGHT_STEPS: [u32; 5] = [0, 5500, 4800, 4200, 3600];
+pub const NIGHT_WARMTH: [u32; 4] = [5500, 4800, 4200, 3600];
+pub const NIGHT_START_HOURS: [u32; 7] = [17, 18, 19, 20, 21, 22, 23];
+pub const NIGHT_END_HOURS: [u32; 6] = [5, 6, 7, 8, 9, 10];
 
 pub fn night_kelvin() -> u32 {
     sys::dword(HKEY_CURRENT_USER, NIGHT, "Kelvin").unwrap_or(0)
 }
 
+pub fn night_sched() -> bool {
+    sys::dword(HKEY_CURRENT_USER, NIGHT, "SchedOn").unwrap_or(0) != 0
+}
+
+pub fn night_hours() -> (u32, u32) {
+    let s = sys::dword(HKEY_CURRENT_USER, NIGHT, "StartHour").unwrap_or(21).min(23);
+    let e = sys::dword(HKEY_CURRENT_USER, NIGHT, "EndHour").unwrap_or(7).min(23);
+    (s, e)
+}
+
+pub fn night_sched_kelvin() -> u32 {
+    match sys::dword(HKEY_CURRENT_USER, NIGHT, "SchedKelvin").unwrap_or(4200) {
+        0 => 4200,
+        k => k,
+    }
+}
+
+pub fn night_start_text() -> String {
+    format!("{:02}:00", night_hours().0)
+}
+
+pub fn night_end_text() -> String {
+    format!("{:02}:00", night_hours().1)
+}
+
+pub fn night_sched_kelvin_text() -> String {
+    format!("{} K", night_sched_kelvin())
+}
+
 pub fn night_text() -> String {
     match night_kelvin() {
-        0 => t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关").into(),
+        0 => t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关", id: "Mati").into(),
         k => format!("{k} K"),
     }
 }
 
-/// Switches the filter: the helper starts (and starts with Windows) while it is on, and puts the colours back when it is off.
-pub fn set_night(k: u32) {
-    sys::set_hkcu_dword(NIGHT, "Kelvin", k);
-    if k > 0 {
+pub fn scheduled_active(now_min: u32, start_h: u32, end_h: u32) -> bool {
+    let (s, e) = ((start_h % 24) * 60, (end_h % 24) * 60);
+    if s == e {
+        false
+    } else if s < e {
+        now_min >= s && now_min < e
+    } else {
+        now_min >= s || now_min < e
+    }
+}
+
+pub fn effective_night_kelvin(manual_k: u32, sched_on: bool, now_min: u32, start_h: u32, end_h: u32, sched_k: u32) -> u32 {
+    if manual_k > 0 {
+        manual_k
+    } else if sched_on && scheduled_active(now_min, start_h, end_h) {
+        sched_k.max(1000)
+    } else {
+        0
+    }
+}
+
+fn now_minutes() -> u32 {
+    let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    t.wHour as u32 * 60 + t.wMinute as u32
+}
+
+fn ensure_night_helper() {
+    if night_kelvin() > 0 || night_sched() {
         if let Ok(exe) = std::env::current_exe() {
             sys::set_hkcu_string(RUN, "WinRustNightLight", &format!("\"{}\" --nightlight", exe.display()));
             use std::os::windows::process::CommandExt;
@@ -285,6 +342,28 @@ pub fn set_night(k: u32) {
         }
     } else {
         sys::set_hkcu_string(RUN, "WinRustNightLight", "");
+    }
+}
+
+/// Switches the filter: the helper starts (and starts with Windows) while manual or schedule is on, and puts the colours back when off.
+pub fn set_night(k: u32) {
+    sys::set_hkcu_dword(NIGHT, "Kelvin", k);
+    ensure_night_helper();
+}
+
+pub fn set_night_sched(on: bool) {
+    sys::set_hkcu_dword(NIGHT, "SchedOn", on as u32);
+    ensure_night_helper();
+}
+
+pub fn set_night_hours(start_h: u32, end_h: u32) {
+    sys::set_hkcu_dword(NIGHT, "StartHour", start_h % 24);
+    sys::set_hkcu_dword(NIGHT, "EndHour", end_h % 24);
+}
+
+pub fn set_night_sched_kelvin(k: u32) {
+    if k > 0 {
+        sys::set_hkcu_dword(NIGHT, "SchedKelvin", k);
     }
 }
 
@@ -341,9 +420,12 @@ pub fn night_helper() {
         }
     }
     loop {
-        let k = night_kelvin();
+        let manual = night_kelvin();
+        let sched = night_sched();
+        let (sh, eh) = night_hours();
+        let k = effective_night_kelvin(manual, sched, now_minutes(), sh, eh, night_sched_kelvin());
         apply_ramp(k);
-        if k == 0 {
+        if manual == 0 && !sched {
             return;
         }
         std::thread::sleep(Duration::from_secs(3));
@@ -435,6 +517,18 @@ mod tests {
         assert_eq!(clean_dir(&d, Duration::ZERO), (15, 2));
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
         std::fs::remove_dir(&d).unwrap();
+    }
+
+    #[test]
+    fn night_schedule_wraps_past_midnight_and_same_day() {
+        assert!(scheduled_active(22 * 60, 21, 7));
+        assert!(scheduled_active(2 * 60, 21, 7));
+        assert!(!scheduled_active(12 * 60, 21, 7));
+        assert!(scheduled_active(19 * 60, 18, 22));
+        assert!(!scheduled_active(22 * 60, 18, 22));
+        assert_eq!(effective_night_kelvin(4800, true, 12 * 60, 21, 7, 3600), 4800);
+        assert_eq!(effective_night_kelvin(0, true, 23 * 60, 21, 7, 3600), 3600);
+        assert_eq!(effective_night_kelvin(0, true, 12 * 60, 21, 7, 3600), 0);
     }
 }
 

@@ -92,22 +92,65 @@ fn restore(pid: u32, (born, prio): (u64, u32)) {
     }
 }
 
+fn state_file() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(r"WinRust\eco-changed.txt"))
+}
+
+fn parse_changed(s: &str) -> Changed {
+    let mut map = HashMap::new();
+    for line in s.lines() {
+        let mut p = line.split_whitespace();
+        if let (Some(pid), Some(born), Some(prio)) = (p.next().and_then(|v| v.parse().ok()), p.next().and_then(|v| v.parse().ok()), p.next().and_then(|v| v.parse().ok())) {
+            map.insert(pid, (born, prio));
+        }
+    }
+    map
+}
+
+fn format_changed(c: &Changed) -> String {
+    let mut rows: Vec<_> = c.iter().map(|(&pid, &(born, prio))| (pid, born, prio)).collect();
+    rows.sort_unstable();
+    rows.into_iter().map(|(pid, born, prio)| format!("{pid} {born} {prio}\n")).collect()
+}
+
+fn load_changed(path: Option<&PathBuf>) -> Changed {
+    path.and_then(|p| std::fs::read_to_string(p).ok()).map(|s| parse_changed(&s)).unwrap_or_default()
+}
+
+fn save_changed(path: Option<&PathBuf>, c: &Changed) {
+    let Some(p) = path else { return };
+    if c.is_empty() {
+        let _ = std::fs::remove_file(p);
+        return;
+    }
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(p, format_changed(c));
+}
+
 /// Endless loop for topbar. Does nothing (one file check per tick) while the profile is off.
-/// shortcut: what was changed lives in memory only, so a topbar restart mid-game leaves those programs slow until they restart; persist it if that bites.
+/// Restores any previously throttled background processes across restarts by reading persisted state.
 pub fn auto_loop() {
     let mut cpu: HashMap<u32, u64> = HashMap::new();
-    let mut changed = Changed::new();
+    let sf = state_file();
+    let mut changed = load_changed(sf.as_ref());
     loop {
         thread::sleep(TICK);
         if !game_on() {
-            changed.drain().for_each(|(p, c)| restore(p, c));
+            if !changed.is_empty() {
+                changed.drain().for_each(|(p, c)| restore(p, c));
+                save_changed(sf.as_ref(), &changed);
+            }
             cpu.clear();
             continue;
         }
+        let mut dirty = false;
         let mut fg = 0u32;
         unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut fg) };
         if let Some(c) = changed.remove(&fg) {
             restore(fg, c); // brought to the front: full speed again
+            dirty = true;
         }
         let me = std::process::id();
         let procs = processes();
@@ -127,12 +170,17 @@ pub fn auto_loop() {
                         throttle(h, true);
                         unsafe { SetPriorityClass(h, IDLE_PRIORITY_CLASS) };
                         changed.insert(pid, (born, prio));
+                        dirty = true;
                     }
                 }
             }
             unsafe { CloseHandle(h) };
         }
+        let before = changed.len();
         changed.retain(|p, _| seen.contains_key(p)); // exited
+        if dirty || changed.len() != before {
+            save_changed(sf.as_ref(), &changed);
+        }
         cpu = seen;
     }
 }
@@ -158,5 +206,14 @@ mod tests {
         let (born, _) = unsafe { times(h) }.unwrap();
         assert!(born > 0);
         unsafe { CloseHandle(h) };
+    }
+
+    #[test]
+    fn changed_state_roundtrips() {
+        let mut c = Changed::new();
+        c.insert(1234, (987654321, 0x20));
+        c.insert(5678, (11223344, 0x4000));
+        let txt = format_changed(&c);
+        assert_eq!(parse_changed(&txt), c);
     }
 }

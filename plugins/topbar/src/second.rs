@@ -1,9 +1,9 @@
 //! topbar: a bar on every other monitor (#124), like Windows 11's: Start, the same pins and windows, the clock, and the
 //! tray icons chosen for that monitor (#305). The system group stays on the primary one.
-//! shortcut: always horizontal (a side bar or the dock is a plain strip here), the primary monitor's scale, no tooltips,
-//! previews or app menus; a button with several windows steps through them.
+//! Uses each monitor's own DPI scale and supports tooltips, app jump-list right-click menus, and bar context menu.
 use super::*;
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HMONITOR};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 
 thread_local! {
     static BARS: RefCell<Vec<(HWND, [i32; 4])>> = const { RefCell::new(Vec::new()) }; // window and its monitor (l, t, r, b)
@@ -52,8 +52,22 @@ pub unsafe fn others() -> Vec<[i32; 4]> {
     v
 }
 
-fn height() -> i32 {
-    if vert() { sc(BAR_H) } else { bar_h() }
+unsafe fn mon_scale(hwnd: HWND) -> f32 {
+    let dpi = if hwnd.is_null() { 0 } else { GetDpiForWindow(hwnd) };
+    if dpi > 0 { dpi as f32 / 96.0 } else { SCALE.get() }
+}
+
+fn sv(s: f32, v: i32) -> i32 {
+    (v as f32 * s).round() as i32
+}
+
+fn height_for(s: f32) -> i32 {
+    if vert() {
+        sv(s, BAR_H)
+    } else {
+        let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3];
+        sv(s, BAR_H + d)
+    }
 }
 
 /// The bar's rectangle on a monitor.
@@ -82,9 +96,10 @@ pub(crate) unsafe fn sync() {
     }
     for (w, m) in bars() {
         apply_opacity(w);
-        let b = bar_rect(m, height(), at_top());
+        let h = height_for(mon_scale(w));
+        let b = bar_rect(m, h, at_top());
         SetWindowPos(w, HWND_TOPMOST, b[0], b[1], b[2] - b[0], b[3] - b[1], SWP_NOACTIVATE);
-        set_work_area(rect(work(m, if i18n::style::autohide() { 0 } else { height() }, at_top())));
+        set_work_area(rect(work(m, if i18n::style::autohide() { 0 } else { h }, at_top())));
         InvalidateRect(w, null(), 0);
     }
     update(BAR.load(Relaxed) as HWND);
@@ -101,7 +116,7 @@ pub(crate) unsafe fn update(main: HWND) {
     GetCursorPos(&mut pt);
     for (w, m) in list {
         let shown = IsWindowVisible(w) != 0;
-        let b = bar_rect(m, height(), at_top());
+        let b = bar_rect(m, height_for(mon_scale(w)), at_top());
         let edge = if at_top() { pt.y == m[1] } else { pt.y == m[3] - 1 };
         let over = pt.x >= b[0] && pt.x < b[2] && (edge || (shown && pt.y >= b[1] && pt.y < b[3]));
         let show = covered != Some(m) && (!i18n::style::autohide() || over || fly::any_open());
@@ -147,8 +162,8 @@ fn row(w: i32, n: i32, gap: i32, max: i32, side: i32, left: bool) -> (i32, i32) 
     (x0, bw)
 }
 
-fn clock_w() -> i32 {
-    sc(96)
+fn clock_w(s: f32) -> i32 {
+    sv(s, 96)
 }
 
 const CHEV: i32 = -20; // chooses the tray icons of this monitor
@@ -192,8 +207,8 @@ fn icons(hwnd: HWND) -> Vec<usize> {
 }
 
 /// Left edge of tray cell `k` (the chevron is the leftmost, k = 0) on a bar `width` wide with `n` icons.
-fn tray_x(width: i32, n: usize, k: usize) -> i32 {
-    width - clock_w() - (n as i32 + 1 - k as i32) * sc(TRAY_W)
+fn tray_x(s: f32, width: i32, n: usize, k: usize) -> i32 {
+    width - clock_w(s) - (n as i32 + 1 - k as i32) * sv(s, TRAY_W)
 }
 
 unsafe fn choose(hwnd: HWND) {
@@ -229,29 +244,42 @@ unsafe fn shown(w: HWND) -> Vec<usize> {
     })
 }
 
-unsafe fn geometry(width: i32, n: i32, n_icons: usize) -> (i32, i32, i32) {
-    let tray = (n_icons + 1) as i32 * sc(TRAY_W);
-    let (x0, bw) = row(width, n, sc(4), sc(44), clock_w() + tray, i18n::style::align_left());
+unsafe fn geometry(s: f32, width: i32, n: i32, n_icons: usize) -> (i32, i32, i32) {
+    let tray = (n_icons + 1) as i32 * sv(s, TRAY_W);
+    let (x0, bw) = row(width, n, sv(s, 4), sv(s, 44), clock_w(s) + tray, i18n::style::align_left());
     (x0, bw, n)
 }
 
 /// CLOCK, CHEV, TAPP + the icon's place on this bar, a button index (0 = Start) or NONE.
 unsafe fn hit(w: HWND, x: i32) -> i32 {
+    hit_with_cx(w, x).0
+}
+
+unsafe fn hit_with_cx(w: HWND, x: i32) -> (i32, i32) {
+    let s = mon_scale(w);
     let mut r: RECT = zeroed();
     GetClientRect(w, &mut r);
-    if x >= r.right - clock_w() {
-        return CLOCK;
+    if x >= r.right - clock_w(s) {
+        return (CLOCK, r.right - clock_w(s) / 2);
     }
     let n_icons = icons(w).len();
-    let tx0 = tray_x(r.right, n_icons, 0);
+    let tx0 = tray_x(s, r.right, n_icons, 0);
     if x >= tx0 {
-        let k = ((x - tx0) / sc(TRAY_W).max(1)) as usize;
-        return if k == 0 { CHEV } else { TAPP + k as i32 - 1 };
+        let tw = sv(s, TRAY_W).max(1);
+        let k = ((x - tx0) / tw) as usize;
+        let id = if k == 0 { CHEV } else { TAPP + k as i32 - 1 };
+        return (id, tx0 + k as i32 * tw + tw / 2);
     }
     let list = shown(w);
-    let (x0, bw, n) = geometry(r.right, list.len() as i32, n_icons);
-    let (d, step) = (x - x0, bw + sc(4));
-    if d < 0 || d % step >= bw || d / step >= n || x + bw > tx0 { NONE } else { list[(d / step) as usize] as i32 }
+    let (x0, bw, n) = geometry(s, r.right, list.len() as i32, n_icons);
+    let gap = sv(s, 4);
+    let (d, step) = (x - x0, bw + gap);
+    if d < 0 || d % step >= bw || d / step >= n || x + bw > tx0 {
+        (NONE, x)
+    } else {
+        let slot = d / step;
+        (list[slot as usize] as i32, x0 + slot * step + bw / 2)
+    }
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -259,27 +287,28 @@ unsafe fn paint(hwnd: HWND) {
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
+    let s = mon_scale(hwnd);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
     let old = SelectObject(dc, bmp);
     SetBkMode(dc, TRANSPARENT as i32);
-    let [f_txt, f_small, _, f_bold] = bar_fonts();
+    let [f_txt, f_small, _, f_bold] = bar_fonts_for(s);
     let of = SelectObject(dc, f_txt);
     fill(dc, cr, pal().bg, 0);
     let edge = if at_top() { cr.bottom - 1 } else { 0 };
     fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
 
-    let (top, bot) = (sc(4), cr.bottom - sc(4));
+    let (top, bot) = (sv(s, 4), cr.bottom - sv(s, 4));
     let mid = (top + bot) / 2;
     let hot = if HOT.get().0 == hwnd { HOT.get().1 } else { NONE };
     let fg = GetForegroundWindow();
     let kept = icons(hwnd);
-    let tx0 = tray_x(cr.right, kept.len(), 0);
+    let tx0 = tray_x(s, cr.right, kept.len(), 0);
     let list = shown(hwnd);
-    let (x0, bw, _) = geometry(cr.right, list.len() as i32, kept.len());
+    let (x0, bw, _) = geometry(s, cr.right, list.len() as i32, kept.len());
     BTNS.with_borrow(|btns| {
         for (slot, &i) in list.iter().enumerate() {
             let Some(b) = btns.get(i) else { continue };
-            let x = x0 + slot as i32 * (bw + sc(4));
+            let x = x0 + slot as i32 * (bw + sv(s, 4));
             if x + bw > tx0 {
                 break;
             }
@@ -288,17 +317,17 @@ unsafe fn paint(hwnd: HWND) {
             let act = !away && b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w)));
             if att {
-                fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
+                fill(dc, r, mix(pal().bg, pal().accent, 0.4), sv(s, 8));
             } else if act {
-                fill(dc, r, mix(pal().active, pal().accent, 0.12), sc(8));
+                fill(dc, r, mix(pal().active, pal().accent, 0.12), sv(s, 8));
             } else if hot == i as i32 {
-                fill(dc, r, pal().hover, sc(8));
+                fill(dc, r, pal().hover, sv(s, 8));
             }
             if i == 0 {
-                let (t, g, cx) = (sc(8), sc(1).max(1), (r.left + r.right) / 2);
+                let (t, g, cx) = (sv(s, 8), sv(s, 1).max(1), (r.left + r.right) / 2);
                 for (dx, dy) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
                     let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
-                    fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, pal().accent, sc(3));
+                    fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, pal().accent, sv(s, 3));
                 }
                 continue;
             }
@@ -307,45 +336,45 @@ unsafe fn paint(hwnd: HWND) {
                 None => b.icon,
             };
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
-            let isz = icon_px().min(bw - sc(6));
+            let isz = sv(s, (24.0 * i18n::style::icon_size() as f32 / 100.0).round() as i32).max(1).min(bw - sv(s, 6));
             if !ic.is_null() {
-                DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2), ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sv(s, 2), ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
             if !away && !b.wins.is_empty() {
-                let pw = if act { sc(18) } else { sc(6) };
-                fill(dc, RECT { left: x + (bw - pw) / 2, top: bot - sc(4), right: x + (bw + pw) / 2, bottom: bot - sc(1) }, if act || att { pal().accent } else { pal().dim }, sc(3));
+                let pw = if act { sv(s, 18) } else { sv(s, 6) };
+                fill(dc, RECT { left: x + (bw - pw) / 2, top: bot - sv(s, 4), right: x + (bw + pw) / 2, bottom: bot - sv(s, 1) }, if act || att { pal().accent } else { pal().dim }, sv(s, 3));
             }
         }
     });
 
     let cell = |k: usize| {
-        let left = tray_x(cr.right, kept.len(), k);
-        RECT { left, top, right: left + sc(TRAY_W), bottom: bot }
+        let left = tray_x(s, cr.right, kept.len(), k);
+        RECT { left, top, right: left + sv(s, TRAY_W), bottom: bot }
     };
     if hot == CHEV {
-        fill(dc, cell(0), pal().hover, sc(8));
+        fill(dc, cell(0), pal().hover, sv(s, 8));
     }
     text(dc, if at_top() { "⌄" } else { "⌃" }, cell(0), pal().dim, DT_CENTER);
     TAPPS.with_borrow(|t| {
         for (k, &i) in kept.iter().enumerate() {
             let r = cell(k + 1);
             if hot == TAPP + k as i32 {
-                fill(dc, r, pal().hover, sc(8));
+                fill(dc, r, pal().hover, sv(s, 8));
             }
-            let s = sc(16);
-            DrawIconEx(dc, r.left + (sc(TRAY_W) - s) / 2, mid - s / 2, t[i].icon, s, s, 0, null_mut(), DI_NORMAL);
+            let isz = sv(s, 16);
+            DrawIconEx(dc, r.left + (sv(s, TRAY_W) - isz) / 2, mid - isz / 2, t[i].icon, isz, isz, 0, null_mut(), DI_NORMAL);
         }
     });
 
-    let cb = RECT { left: cr.right - clock_w(), top, right: cr.right - sc(6), bottom: bot };
+    let cb = RECT { left: cr.right - clock_w(s), top, right: cr.right - sv(s, 6), bottom: bot };
     if hot == CLOCK {
-        fill(dc, cb, pal().hover, sc(8));
+        fill(dc, cb, pal().hover, sv(s, 8));
     }
     let (tm, dt) = clock_texts();
     SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { bottom: mid + sc(1), ..cb }, pal().text, DT_CENTER);
+    text(dc, &tm, RECT { bottom: mid + sv(s, 1), ..cb }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
-    text(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    text(dc, &dt, RECT { top: mid - sv(s, 1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
 
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
@@ -401,31 +430,77 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
     }
 }
 
+unsafe fn tip_for(hwnd: HWND, h: i32) -> String {
+    if h == CHEV {
+        return t!("Значки на этом мониторе", "Icons on this monitor", ja: "このモニターのアイコン", pt: "Ícones neste monitor", zh: "此显示器上的图标", id: "Ikon di monitor ini").into();
+    }
+    if (TAPP..TAPP + 64).contains(&h) {
+        let k = (h - TAPP) as usize;
+        return icons(hwnd).get(k).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| x.tip.clone()))).unwrap_or_default();
+    }
+    tip_text(h)
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let x = (lp & 0xffff) as i16 as i32;
     match msg {
         WM_PAINT => paint(hwnd),
         WM_ERASEBKGND => return 1,
+        WM_TIMER if wp == 2 => {
+            KillTimer(hwnd, 2);
+            let (hw, h) = HOT.get();
+            if hw == hwnd && h != NONE && !fly::any_open() {
+                let mut pt: POINT = zeroed();
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+                let (h2, cx) = hit_with_cx(hwnd, pt.x);
+                if h2 == h {
+                    let mut b: RECT = zeroed();
+                    GetWindowRect(hwnd, &mut b);
+                    show_tip_at(tip_for(hwnd, h), b.left + cx, Some(b));
+                }
+            }
+        }
         WM_MOUSEMOVE => {
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
             let now = (hwnd, hit(hwnd, x));
             if HOT.replace(now) != now {
+                hide_tip(hwnd);
+                if now.1 != NONE {
+                    SetTimer(hwnd, 2, 450, None);
+                }
                 InvalidateRect(hwnd, null(), 0);
             }
         }
         WM_MOUSELEAVE => {
             HOT.set((null_mut(), NONE));
+            hide_tip(hwnd);
             InvalidateRect(hwnd, null(), 0);
         }
         WM_LBUTTONUP | WM_RBUTTONUP if (TAPP..TAPP + 64).contains(&hit(hwnd, x)) => {
+            hide_tip(hwnd);
             let k = (hit(hwnd, x) - TAPP) as usize;
             if let Some(&i) = icons(hwnd).get(k) {
                 let t = TAPPS.with_borrow(|t| t.get(i).map(|x| (x.hwnd, x.uid, x.cb, x.ver)));
                 t.into_iter().for_each(|t| tray_click(t, msg == WM_LBUTTONUP));
             }
         }
+        WM_RBUTTONDOWN => {
+            hide_tip(hwnd);
+            let (h, cx) = hit_with_cx(hwnd, x);
+            let mut b: RECT = zeroed();
+            GetWindowRect(hwnd, &mut b);
+            if h >= 1 {
+                app_menu_at(b.left + cx, h);
+                fly::move_to_bar(fly::Kind::Menu, b, at_top());
+            } else if h == NONE || h == CLOCK {
+                fly::context_menu(b.left + x);
+                fly::move_to_bar(fly::Kind::Menu, b, at_top());
+            }
+        }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+            hide_tip(hwnd);
             press_button(hwnd, hit(hwnd, x), msg);
             InvalidateRect(hwnd, null(), 0);
         }
