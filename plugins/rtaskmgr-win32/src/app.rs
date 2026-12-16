@@ -192,6 +192,67 @@ fn theme_seg_at(card_r: i32, scale: f64, x: i32) -> Option<u8> {
     Some(((x - ctl_l) / seg_w).clamp(0, 2) as u8)
 }
 
+fn compute_col_x(cols: &[Col], body: R, s: f64) -> Vec<i32> {
+    let has_flex = cols.iter().any(|c| c.w == 0.0);
+    let min_flex = if has_flex { (120.0 * s).round() } else { 0.0 };
+    let fixed_px: f64 = cols.iter().map(|c| c.w * s).sum();
+    let avail_fixed = (body.w() as f64 - min_flex).max((80.0 * s).round());
+    let col_scale = if fixed_px > avail_fixed && fixed_px > 0.0 { avail_fixed / fixed_px } else { 1.0 };
+    let rest = (body.w() as f64 - fixed_px * col_scale).max(min_flex);
+    let mut out = Vec::with_capacity(cols.len() + 1);
+    let mut x = body.l;
+    out.push(x);
+    for (idx, c) in cols.iter().enumerate() {
+        x += if c.w == 0.0 {
+            rest.round() as i32
+        } else {
+            (c.w * s * col_scale).round() as i32
+        };
+        if idx + 1 == cols.len() && (has_flex || col_scale < 1.0) {
+            x = body.r.max(body.l);
+        }
+        out.push(x);
+    }
+    out
+}
+
+fn btn_state_enabled(has_sel: bool, boost_st: Option<&crate::boost::State>, b: Btn) -> bool {
+    match b {
+        Btn::RunTask | Btn::More => true,
+        Btn::BoostOn | Btn::BoostOff => {
+            if !has_sel {
+                return false;
+            }
+            match boost_st {
+                Some(crate::boost::State::Busy | crate::boost::State::Unavailable(_)) => false,
+                Some(crate::boost::State::Info(_)) => b == Btn::BoostOn,
+                _ => true,
+            }
+        }
+        Btn::EndTask | Btn::Efficiency | Btn::SvcStart | Btn::SvcStop | Btn::StartEnable | Btn::StartDisable | Btn::RuleDelete => has_sel,
+    }
+}
+
+fn perf_content_height(g: &G, it: &PerfItem, m: R) -> f64 {
+    let frac = match it.layout {
+        GLayout::Single => 0.50,
+        GLayout::Stack => 0.50,
+        GLayout::Grid => 0.56,
+    };
+    let block_h = ((m.h() as f64 * frac) as i32).max(g.px(180.0));
+    let mut y = m.t + g.px(56.0) + block_h + g.px(30.0);
+    if it.composition.is_some() {
+        y += g.px(22.0 + 28.0 + 18.0);
+    }
+    let colw = g.px(200.0);
+    let cols = it.stat_cols.max(1);
+    let rows = (it.stats.len() + cols - 1) / cols;
+    let by_end = y + (rows as i32 - 1) * g.px(66.0);
+    let stats_r = m.l + cols as i32 * (colw + g.px(20.0)) + g.px(40.0);
+    let ry = if m.r - stats_r >= g.px(380.0) { y } else { by_end + g.px(66.0) } + it.facts.len() as i32 * g.px(22.0);
+    (ry.max(by_end + g.px(52.0)) - m.t + g.px(16.0)).max(0) as f64
+}
+
 impl App {
     // ================= раскладка =================
     pub fn compute_layout(&self, g: &G, ui: &Ui, d: &Data, w: i32, h: i32) -> Lay {
@@ -202,7 +263,6 @@ impl App {
         let nav_toggle = R::new(0, px(6.0), px(NAV_W), px(6.0 + 44.0));
         let nav_items: Vec<R> = (0..NAV.len()).map(|i| R::new(0, px(56.0 + i as f64 * 44.0), nav_w, px(56.0 + i as f64 * 44.0 + 44.0))).collect();
         let band = R::new(nav_w, 0, w, px(BAND_H));
-        let title = R::new(band.l + px(20.0), 0, band.l + px(320.0), band.b);
         // кнопки справа налево
         let mut buttons = vec![];
         let mut right = band.r - px(12.0);
@@ -214,12 +274,15 @@ impl App {
         }
         buttons.reverse();
         let btn_left = buttons.first().map_or(band.r, |b| b.0.l);
-        let search_min_l = title.l + px(190.0);
+        let title_l = band.l + px(20.0);
+        let search_min_l = title_l + px(190.0);
         let search_max_r = (btn_left - px(8.0)).max(search_min_l);
         let avail = (search_max_r - search_min_l).max(0);
         let sw = px(440.0).min(avail);
         let sx = ((band.l + btn_left) / 2 - sw / 2 + px(60.0)).clamp(search_min_l, (search_max_r - sw).max(search_min_l));
         let search = R::new(sx, px(10.0), (sx + sw).min(search_max_r), px(10.0 + 32.0));
+        let title_max_r = if ui.page_has_search() && sw >= px(90.0) { search.l - px(8.0) } else { btn_left - px(8.0) };
+        let title = R::new(title_l, 0, (band.l + px(320.0)).min(title_max_r.max(title_l)), band.b);
         let body = R::new(nav_w, band.b, w, h);
         let mut lay = Lay {
             client: R::new(0, 0, w, h),
@@ -245,28 +308,21 @@ impl App {
             let hh = px(if ui.page == Page::Processes { 56.0 } else { 36.0 });
             lay.header = R::new(body.l, body.t, body.r, body.t + hh);
             lay.rows_area = R::new(body.l, body.t + hh, body.r, body.b);
-            let fixed: f64 = cols.iter().map(|c| c.w).sum();
-            let rest = (body.w() as f64 - fixed * s).max(px(140.0) as f64);
-            let mut x = body.l;
-            lay.col_x.push(x);
-            for c in &cols {
-                x += if c.w == 0.0 { rest as i32 } else { px(c.w) };
-                lay.col_x.push(x);
-            }
+            lay.col_x = compute_col_x(&cols, body, s);
             lay.vbar = lay.rows_area;
         }
         match ui.page {
             Page::Performance => {
                 lay.perf_list = R::new(body.l, body.t, body.l + px(268.0), body.b);
                 let n = perf_kinds(d).len().max(1) as i32;
-                let item_h = px(76.0).min((body.h() - px(16.0)) / n); // при множестве устройств пункты сжимаются
+                let item_h = px(76.0).min(((body.h() - px(16.0)) / n).max(px(28.0))); // при множестве устройств пункты сжимаются
                 lay.perf_items = (0..n).map(|i| R::new(lay.perf_list.l + px(6.0), body.t + px(8.0) + i * item_h, lay.perf_list.r - px(6.0), body.t + px(8.0) + (i + 1) * item_h)).collect();
                 lay.perf_main = R::new(lay.perf_list.r + px(24.0), body.t + px(16.0), body.r - px(24.0), body.b - px(12.0));
             }
             Page::Settings => {
                 let ids = [SettingId::Theme, SettingId::Tray, SettingId::Autostart, SettingId::Etw, SettingId::GpuTemp];
                 let cw = (body.w() - px(48.0)).min(px(900.0));
-                lay.setting_cards = ids.iter().enumerate().map(|(i, id)| (R::new(body.l + px(24.0), body.t + px(16.0) + i as i32 * px(76.0), body.l + px(24.0) + cw, body.t + px(16.0) + i as i32 * px(76.0) + px(66.0)), *id)).collect();
+                lay.setting_cards = ids.iter().enumerate().map(|(i, id)| (R::new(body.l + px(24.0), body.t + px(16.0) + i as i32 * px(90.0), body.l + px(24.0) + cw, body.t + px(16.0) + i as i32 * px(90.0) + px(80.0)), *id)).collect();
             }
             _ => {}
         }
@@ -279,6 +335,11 @@ impl App {
             Page::Insights => {
                 let w = (lay.body.w() - g.px(48.0)).min(g.px(900.0));
                 d.hints().iter().map(|h| (g.wrap_h(h, Font::Ui, w - g.px(32.0)) + g.px(34.0)) as f64).sum::<f64>() + g.px(32.0) as f64
+            }
+            Page::Performance => {
+                let items = perf_items(d);
+                let sel_idx = items.iter().position(|i| i.kind == ui.perf_sel).unwrap_or(0);
+                items.get(sel_idx).map_or(0.0, |it| perf_content_height(g, it, lay.perf_main))
             }
             _ => ui.rows.len() as f64 * g.px(ROW_H) as f64,
         }
@@ -378,7 +439,7 @@ impl App {
             Page::Performance => lay.perf_items.iter().position(|r| r.contains(x, y)).map_or(Hit::None, Hit::PerfItem),
             Page::Settings => lay.setting_cards.iter().position(|c| c.0.contains(x, y)).map_or(Hit::None, Hit::Setting),
             _ if ui.has_table() => {
-                if lay.header.contains(x, y) {
+                if lay.header.contains(x, y) && ui.page != Page::Boost {
                     let cols = columns(ui.page);
                     return header_col_at(&lay.col_x, cols.len(), x).map_or(Hit::None, Hit::Header);
                 }
@@ -407,14 +468,15 @@ impl App {
     }
 
     pub fn btn_enabled(&self, ui: &Ui, d: &Data, b: Btn) -> bool {
-        let has_sel = ui.sel.is_some();
-        match b {
-            Btn::RunTask | Btn::More => true,
-            Btn::EndTask | Btn::Efficiency | Btn::SvcStart | Btn::SvcStop | Btn::StartEnable | Btn::StartDisable | Btn::RuleDelete | Btn::BoostOn | Btn::BoostOff => {
-                let _ = d;
-                has_sel
-            }
-        }
+        let boost_st = if matches!(b, Btn::BoostOn | Btn::BoostOff) {
+            ui.sel
+                .as_deref()
+                .and_then(crate::boost::Id::from_key)
+                .map(|id| crate::boost::state(id, d.is_admin))
+        } else {
+            None
+        };
+        btn_state_enabled(ui.sel.is_some(), boost_st.as_ref(), b)
     }
 
     // ================= события мыши/клавиатуры =================
@@ -434,17 +496,21 @@ impl App {
                     redraw = true;
                 }
             }
-        // подсказка над ячейкой «Подозрительное»: появляется после короткой паузы
+        // подсказка над ячейкой «Подозрительное» или описанием в Speed / Startup
         let mut want_tip: Option<(String, (i32, i32))> = None;
         if let (Hit::Row(i), Some(lay)) = (hit, &ui.lay)
-            && ui.page == Page::Processes
             && lay.col_x.len() >= 2 {
-                let last = lay.col_x.len() - 2;
-                if x >= lay.col_x[last] && x < lay.col_x[last + 1]
-                    && let Some(r) = ui.rows.get(i)
-                        && !r.tip.is_empty() {
-                            want_tip = Some((r.tip.clone(), (x, y)));
-                        }
+                let show = match ui.page {
+                    Page::Processes => {
+                        let last = lay.col_x.len() - 2;
+                        x >= lay.col_x[last] && x < lay.col_x[last + 1]
+                    }
+                    Page::Boost | Page::Startup => true,
+                    _ => false,
+                };
+                if show && let Some(r) = ui.rows.get(i) && !r.tip.is_empty() {
+                    want_tip = Some((r.tip.clone(), (x, y)));
+                }
             }
         if want_tip.is_none() && ui.tip.is_some() {
             ui.tip = None;
@@ -568,7 +634,7 @@ impl App {
 
     pub fn on_wheel(&self, delta: i16) {
         let mut ui = self.ui.borrow_mut();
-        ui.scroll -= delta as f64 / 120.0 * 3.0 * (ROW_H * self.scale).round();
+        ui.scroll = (ui.scroll - delta as f64 / 120.0 * 3.0 * (ROW_H * self.scale).round()).max(0.0);
         ui.tip = None;
         drop(ui);
         self.invalidate();
@@ -654,7 +720,7 @@ impl App {
                 None
             }
             VK_DELETE => {
-                self.do_act(Act::EndTask);
+                self.do_act(if page == Page::Rules { Act::RuleDelete } else { Act::EndTask });
                 None
             }
             VK_F5 => {
@@ -803,6 +869,9 @@ impl App {
 
     // ================= кнопки, настройки =================
     fn on_button(&self, hwnd: HWND, b: Btn) {
+        if !self.btn_enabled(&self.ui.borrow(), &self.data.borrow(), b) {
+            return;
+        }
         match b {
             Btn::RunTask => self.do_act(Act::RunTask),
             Btn::EndTask => self.do_act(Act::EndTask),
@@ -818,7 +887,7 @@ impl App {
                 let items = self.more_menu();
                 let r = self.ui.borrow().lay.as_ref().and_then(|l| l.buttons.iter().find(|x| x.1 == Btn::More).map(|x| x.0));
                 if let Some(r) = r {
-                    let (x, y) = self.to_screen(hwnd, r.r - 220, r.b + 2);
+                    let (x, y) = self.to_screen(hwnd, (r.r - (220.0 * self.scale) as i32).max(0), r.b + (2.0 * self.scale) as i32);
                     if let Some(a) = self.show_menu(hwnd, &items, x, y) {
                         self.do_act(a);
                     }
@@ -1050,12 +1119,18 @@ impl App {
             let d = self.data.borrow();
             let total = pids.len();
             pids.retain(|&p| d.sys.process(sysinfo::Pid::from_u32(p)).is_none_or(|x| !CRITICAL.contains(&x.name().to_string_lossy().to_lowercase().as_str())));
-            if pids.len() < total {
+            if pids.len() < total && pids.is_empty() {
                 drop(d);
                 self.toast(t!("Критичные системные процессы (csrss, lsass, smss и т.п.) защищены и пропущены", "Critical system processes (csrss, lsass, smss, etc.) are protected and skipped", ja: "重要なシステム プロセス (csrss、lsass、smss など) は保護されているためスキップされます", pt: "Processos críticos do sistema (csrss, lsass, smss etc.) são protegidos e ignorados", zh: "关键系统进程（csrss、lsass、smss 等）受保护，将被跳过"));
-                if pids.is_empty() {
-                    return;
-                }
+                return;
+            }
+        }
+        if act == Act::TrimWs {
+            let self_pid = std::process::id();
+            pids.retain(|&p| p != self_pid);
+            if pids.is_empty() {
+                self.toast(t!("Сам диспетчер задач не обрезается", "Skipped Task Manager itself", id: "Melewati Task Manager sendiri"));
+                return;
             }
         }
         if (act == Act::EndTask && pids.len() > 1 || act == Act::EndTree) && !self.confirm(&tf!("Завершить процессов: {} (для дерева — вместе с потомками)?", "End {} processes (for a tree, together with their children)?", ja: "{} 個のプロセスを終了しますか (ツリーの場合は子プロセスも含む)?", pt: "Finalizar {} processos (no caso de árvore, junto com os filhos)?", zh: "结束 {} 个进程（若是进程树，将连同子进程一起结束）？", pids.len())) {
@@ -1096,7 +1171,7 @@ impl App {
                 report(if on { t!("Приостановка", "Suspending", ja: "中断中", pt: "Suspendendo", zh: "正在挂起") } else { t!("Возобновление", "Resuming", ja: "再開中", pt: "Retomando", zh: "正在继续") }, ok.len());
             }
             Act::TrimWs => {
-                let ok = pids.iter().filter(|&&p| p != std::process::id() && sys::trim_ws(p)).count();
+                let ok = pids.iter().filter(|&&p| sys::trim_ws(p)).count();
                 report(t!("Очистка памяти", "Trimming memory", ja: "メモリをトリム", pt: "Liberando memória", zh: "精简内存", id: "Pemangkasan memori"), ok);
             }
             Act::Efficiency => {
@@ -1429,6 +1504,23 @@ mod tests {
         assert_eq!(theme_seg_at(800, 1.0, 610), Some(0));
         assert_eq!(theme_seg_at(800, 1.0, 770), Some(2));
         assert_eq!(theme_seg_at(800, 1.0, 790), None);
+    }
+
+    #[test]
+    fn boost_button_and_narrow_table_helpers_work() {
+        use crate::boost::State;
+        assert!(!btn_state_enabled(false, None, Btn::BoostOn));
+        assert!(!btn_state_enabled(false, None, Btn::BoostOff));
+        assert!(btn_state_enabled(true, Some(&State::Info("x".into())), Btn::BoostOn));
+        assert!(!btn_state_enabled(true, Some(&State::Info("x".into())), Btn::BoostOff));
+        assert!(!btn_state_enabled(true, Some(&State::Busy), Btn::BoostOn));
+        assert!(!btn_state_enabled(true, Some(&State::Unavailable("no".into())), Btn::BoostOff));
+
+        let cols = columns(Page::Processes);
+        let xs = compute_col_x(&cols, R::new(48, 52, 600, 500), 1.0);
+        assert_eq!(xs.len(), cols.len() + 1);
+        assert_eq!(*xs.first().unwrap(), 48);
+        assert_eq!(*xs.last().unwrap(), 600);
     }
 }
 

@@ -269,7 +269,7 @@ pub(crate) fn update_box(_w: f32) -> Box4 {
 
 /// The language drop-down at the right end of the header, and one item of its list.
 pub(crate) fn lang_box(_w: f32) -> Box4 {
-    [X1 - 132.0, 19.0, X1, 45.0]
+    [X1 - 160.0, 19.0, X1, 45.0]
 }
 const LANG_ITEM_H: f32 = 26.0; // one item of the open list
 const LANG_LIST: &str = "WinRustLangList";
@@ -406,7 +406,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
     ui.text("W", mark, 16.0, 800, ON_ACCENT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     ui.text("WinRust", [PAD + 32.0, 0.0, X1, HEAD_H], 20.0, 700, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     let tw = ui.width("WinRust", 20.0, 700);
-    ui.text(t!("Установка", "Setup", ja: "セットアップ", pt: "Instalação", zh: "安装程序"), [PAD + 40.0 + tw, 0.0, X1 - 140.0, HEAD_H], 16.0, 300, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    ui.text(t!("Установка", "Setup", ja: "セットアップ", pt: "Instalação", zh: "安装程序"), [PAD + 40.0 + tw, 0.0, X1 - 168.0, HEAD_H], 16.0, 300, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     let lb = lang_box(w);
     let open = LANG_OPEN.get().is_some();
     ui.round(lb, 3.0, if hot(ID_LANG) || open { rgb(40, 40, 40) } else { HEAD }, if open { ACCENT } else { rgb(70, 70, 70) });
@@ -1051,13 +1051,6 @@ const LANG_ANIM_MS: f32 = 160.0;
 pub(crate) const WM_LANG_DONE: u32 = WM_APP + 9; // a language was picked in the list: say that a restart is needed
 const LANGS: [i18n::Lang; 7] = [i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Ja, i18n::Lang::Pt, i18n::Lang::Zh, i18n::Lang::Cs, i18n::Lang::Id];
 
-unsafe fn lang_scale() -> f32 {
-    let dc = GetDC(null_mut());
-    let s = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
-    ReleaseDC(null_mut(), dc);
-    s
-}
-
 /// The item of the open list under `y` (device px), if any.
 fn lang_item_at(y: i32, s: f32) -> Option<usize> {
     let pad = (4.0 * s) as i32;
@@ -1071,7 +1064,7 @@ unsafe fn paint_lang_list(h: HWND) {
     let dc = BeginPaint(h, &mut ps);
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
-    let s = lang_scale();
+    let s = scale();
     let bg = CreateSolidBrush(PANEL);
     FillRect(dc, &rc, bg);
     DeleteObject(bg);
@@ -1096,8 +1089,8 @@ unsafe fn paint_lang_list(h: HWND) {
         let f = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, if cur { ACCENT } else { TEXT });
-        let mut tr = r;
-        DrawTextW(dc, wide(l.name()).as_ptr(), -1, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        let mut tr = RECT { left: r.left + (6.0 * s) as i32, right: r.right - (24.0 * s) as i32, ..r };
+        DrawTextW(dc, wide(l.name()).as_ptr(), -1, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         if cur {
             let icon = CreateFontW(-(12.0 * s) as i32, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::icon_face()).as_ptr());
             let fi = SelectObject(dc, icon);
@@ -1119,7 +1112,7 @@ unsafe extern "system" fn lang_list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_MOUSEMOVE => {
-            let s = lang_scale();
+            let s = scale();
             let y = (lp >> 16) as i16 as i32;
             let i = lang_item_at(y, s).unwrap_or(usize::MAX);
             if i != LANG_HOVER.get() {
@@ -1136,7 +1129,7 @@ unsafe extern "system" fn lang_list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_LBUTTONUP => {
-            let s = lang_scale();
+            let s = scale();
             let y = (lp >> 16) as i16 as i32;
             if let Some(i) = lang_item_at(y, s) {
                 let written = i18n::set_lang(LANGS[i]);
@@ -1162,7 +1155,7 @@ unsafe extern "system" fn lang_list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let t = (t0.elapsed().as_secs_f32() * 1000.0 / LANG_ANIM_MS).min(1.0);
                 let e = 1.0 - (1.0 - t).powi(3);
                 SetLayeredWindowAttributes(h, 0, (255.0 * e) as u8, LWA_ALPHA);
-                SetWindowPos(h, null_mut(), x, y - (8.0 * lang_scale() * (1.0 - e)) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                SetWindowPos(h, null_mut(), x, y - (8.0 * scale() * (1.0 - e)) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 if t >= 1.0 {
                     KillTimer(h, 1);
                     LANG_ANIM.set(None);
@@ -1187,7 +1180,7 @@ pub(crate) unsafe fn open_lang_list(hwnd: HWND) {
     if LANG_OPEN.get().is_some() {
         return;
     }
-    let s = lang_scale();
+    let s = scale();
     let hi = GetModuleHandleW(null());
     let cls = wide(LANG_LIST);
     let wc = WNDCLASSW { lpfnWndProc: Some(lang_list_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: cls.as_ptr(), ..zeroed() };

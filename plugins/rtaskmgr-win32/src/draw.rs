@@ -113,6 +113,7 @@ impl App {
 
         // шапка
         let sort = ui.sort_of(page);
+        let sortable = page != Page::Boost;
         for (i, c) in cols.iter().enumerate() {
             let cell = R::new(xs[i], lay.header.t, xs[i + 1], lay.header.b);
             let mut fill = None;
@@ -123,14 +124,16 @@ impl App {
             if let Some(f) = fill {
                 g.fill(cell, f);
             }
-            let hov = ui.hit == Hit::Header(i);
-            if hov || sort.0 == i {
+            let hov = sortable && ui.hit == Hit::Header(i);
+            let is_sort = sortable && sort.0 == i;
+            if hov || is_sort {
                 g.fill(cell, if th.dark { th.heat1.lerp(th.bg, 0.45).lerp(fill.unwrap_or(th.bg), 0.5) } else { th.hover });
-                if let Some(f) = fill.filter(|_| sort.0 != i) {
+                if let Some(f) = fill.filter(|_| !is_sort) {
                     g.fill(cell, f.lerp(th.text, 0.06));
                 }
             }
             let inner = cell.inset(g.px(8.0));
+            let text_r = if is_sort && c.metric.is_none() && page != Page::Processes { (inner.r - g.px(20.0)).max(inner.l) } else { inner.r };
             if let Some(m) = c.metric {
                 let val = agg_text(d, m);
                 if page == Page::Processes {
@@ -141,12 +144,12 @@ impl App {
                     g.text_right(inner, c.title, Font::Semibold, th.text);
                 }
             } else if c.align == Align::Right {
-                g.text_right(R::new(inner.l, cell.t, inner.r, cell.b - if page == Page::Processes { g.px(4.0) } else { 0 }), c.title, if page == Page::Processes { Font::Small } else { Font::Semibold }, if page == Page::Processes { th.dim } else { th.text });
+                g.text_right(R::new(inner.l, cell.t, text_r, cell.b - if page == Page::Processes { g.px(4.0) } else { 0 }), c.title, if page == Page::Processes { Font::Small } else { Font::Semibold }, if page == Page::Processes { th.dim } else { th.text });
             } else {
-                let lr = R::new(inner.l + if i == 0 { g.px(12.0) } else { 0 }, if page == Page::Processes { cell.b - g.px(28.0) } else { cell.t }, inner.r, cell.b - if page == Page::Processes { g.px(2.0) } else { 0 });
+                let lr = R::new(inner.l + if i == 0 { g.px(12.0) } else { 0 }, if page == Page::Processes { cell.b - g.px(28.0) } else { cell.t }, text_r, cell.b - if page == Page::Processes { g.px(2.0) } else { 0 });
                 g.text(lr, c.title, if page == Page::Processes { Font::Small } else { Font::Semibold }, if page == Page::Processes { th.dim } else { th.text });
             }
-            if sort.0 == i {
+            if is_sort {
                 let ch = if sort.1 { '\u{E70D}' } else { '\u{E70E}' }; // стрелка вниз/вверх
                 let ar = R::new(cell.l + (cell.w() - g.px(16.0)) / 2, cell.t + g.px(0.0), cell.l + (cell.w() + g.px(16.0)) / 2, cell.t + g.px(12.0));
                 if c.metric.is_some() {
@@ -262,14 +265,15 @@ impl App {
             g.round(*r, g.px(6.0), Some(th.panel), Some(th.border));
             let (title, desc) = setting_text(*id);
             g.text(R::new(r.l + g.px(16.0), r.t + g.px(8.0), r.r - g.px(220.0), r.t + g.px(30.0)), title, Font::Semibold, th.text);
-            g.text(R::new(r.l + g.px(16.0), r.t + g.px(30.0), r.r - g.px(220.0), r.b - g.px(6.0)), desc, Font::Small, th.dim);
+            g.text_wrapped(R::new(r.l + g.px(16.0), r.t + g.px(30.0), r.r - g.px(220.0), r.b - g.px(6.0)), desc, Font::Small, th.dim);
             let ctl = R::new(r.r - g.px(200.0), r.t, r.r - g.px(16.0), r.b);
             match id {
                 SettingId::Theme => {
                     let seg = [t!("Светлая", "Light", ja: "ライト", pt: "Claro", zh: "浅色"), t!("Тёмная", "Dark", ja: "ダーク", pt: "Escuro", zh: "深色"), t!("Системная", "System", ja: "システム", pt: "Sistema", zh: "系统")];
                     let sw = ctl.w() / 3;
+                    let pad_v = ((r.h() - g.px(38.0)) / 2).max(g.px(8.0));
                     for (i, s) in seg.iter().enumerate() {
-                        let sr = R::new(ctl.l + i as i32 * sw, r.t + g.px(14.0), ctl.l + (i as i32 + 1) * sw, r.b - g.px(14.0));
+                        let sr = R::new(ctl.l + i as i32 * sw, r.t + pad_v, ctl.l + (i as i32 + 1) * sw, r.b - pad_v);
                         let on = d.cfg.theme as usize == i;
                         g.round(sr, g.px(4.0), Some(if on { th.accent } else { th.bg }), Some(th.border));
                         g.text_center(sr, s, Font::Small, if on { if th.dark { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) } } else { th.text });
@@ -300,25 +304,41 @@ impl App {
         let sel_idx = items.iter().position(|i| i.kind == ui.perf_sel).unwrap_or(0);
         g.fill(lay.perf_list, th.bg);
         for (i, r) in lay.perf_items.iter().enumerate() {
-            let it = &items[i];
+            let Some(it) = items.get(i) else { break };
             let sel = sel_idx == i;
             let hov = ui.hit == Hit::PerfItem(i);
+            g.clip(*r);
             if sel || hov {
                 g.round(r.inset(g.px(2.0)), g.px(6.0), Some(if sel { th.sel } else { th.hover }), None);
             }
-            let thumb = R::new(r.l + g.px(10.0), r.t + g.px(10.0), r.l + g.px(10.0) + g.px(72.0), r.b - g.px(10.0));
+            let pad = (r.h() / 6).min(g.px(10.0));
+            let thumb = R::new(r.l + g.px(10.0), r.t + pad, r.l + g.px(10.0) + g.px(72.0), (r.b - pad).max(r.t + pad + g.px(8.0)));
             draw_graph(g, thumb, &it.graphs[0].series, it.graphs[0].ymax, false);
             let tx = thumb.r + g.px(10.0);
-            g.text(R::new(tx, r.t + g.px(10.0), r.r - g.px(6.0), r.t + g.px(30.0)), &it.title, Font::Ui, th.text);
-            g.text(R::new(tx, r.t + g.px(30.0), r.r - g.px(6.0), r.t + g.px(48.0)), &it.line1, Font::Small, th.dim);
-            g.text(R::new(tx, r.t + g.px(46.0), r.r - g.px(6.0), r.t + g.px(64.0)), &it.line2, Font::Small, th.dim);
+            if r.h() >= g.px(64.0) {
+                g.text(R::new(tx, r.t + g.px(10.0), r.r - g.px(6.0), r.t + g.px(30.0)), &it.title, Font::Ui, th.text);
+                g.text(R::new(tx, r.t + g.px(30.0), r.r - g.px(6.0), r.t + g.px(48.0)), &it.line1, Font::Small, th.dim);
+                g.text(R::new(tx, r.t + g.px(46.0), r.r - g.px(6.0), r.t + g.px(64.0)), &it.line2, Font::Small, th.dim);
+            } else if r.h() >= g.px(46.0) {
+                g.text(R::new(tx, r.t + g.px(6.0), r.r - g.px(6.0), r.t + g.px(24.0)), &it.title, Font::Ui, th.text);
+                g.text(R::new(tx, r.t + g.px(24.0), r.r - g.px(6.0), r.r.min(r.t + g.px(42.0))), &it.line1, Font::Small, th.dim);
+            } else {
+                g.text(R::new(tx, r.t, r.r - g.px(6.0), r.b), &it.title, Font::Ui, th.text);
+            }
         }
+        g.unclip();
         g.vline(lay.perf_list.r, lay.perf_list.t, lay.perf_list.b, th.border);
 
         let m = lay.perf_main;
         let it = &items[sel_idx];
-        g.text(R::new(m.l, m.t, m.r - g.px(420.0), m.t + g.px(48.0)), &it.big_title, Font::Huge, th.text);
-        g.text_right(R::new(m.r - g.px(420.0), m.t + g.px(10.0), m.r, m.t + g.px(40.0)), &it.device, Font::Big, th.text);
+        g.clip(m);
+        let mt = m.t - ui.scroll as i32;
+        let dev_w = (m.w() * 3 / 5).min(g.px(420.0)).max(g.px(120.0));
+        let title_r = (m.r - dev_w - g.px(12.0)).max(m.l + g.px(80.0));
+        g.text(R::new(m.l, mt, title_r, mt + g.px(48.0)), &it.big_title, Font::Huge, th.text);
+        if m.r > title_r + g.px(12.0) {
+            g.text_right(R::new(title_r + g.px(8.0), mt + g.px(10.0), m.r, mt + g.px(40.0)), &it.device, Font::Big, th.text);
+        }
 
         let frac = match it.layout {
             GLayout::Single => 0.50,
@@ -326,7 +346,7 @@ impl App {
             GLayout::Grid => 0.56,
         };
         let block_h = ((m.h() as f64 * frac) as i32).max(g.px(180.0));
-        let block = R::new(m.l, m.t + g.px(56.0), m.r, m.t + g.px(56.0) + block_h);
+        let block = R::new(m.l, mt + g.px(56.0), m.r, mt + g.px(56.0) + block_h);
         self.draw_graph_block(g, it, block);
         g.text(R::new(m.l, block.b + g.px(2.0), m.l + g.px(200.0), block.b + g.px(20.0)), t!("60 секунд", "60 seconds", ja: "60 秒", pt: "60 segundos", zh: "60 秒"), Font::Small, th.dim);
         g.text_right(R::new(m.r - g.px(100.0), block.b + g.px(2.0), m.r, block.b + g.px(20.0)), "0", Font::Small, th.dim);
@@ -367,6 +387,7 @@ impl App {
             g.text(R::new(rx + kw, ry, m.r, ry + g.px(22.0)), v, Font::Small, th.text);
             ry += g.px(22.0);
         }
+        g.unclip();
     }
 
     /// Графики страницы: один большой, два друг под другом или сетка 2×N.
@@ -374,8 +395,12 @@ impl App {
         let gap = g.px(10.0);
         let one = |gs: &GraphSpec, rr: R| {
             let lab = g.px(18.0);
-            g.text(R::new(rr.l, rr.t, rr.r - g.px(120.0), rr.t + lab), &gs.label, Font::Small, g.th.dim);
-            g.text_right(R::new(rr.r - g.px(160.0), rr.t, rr.r, rr.t + lab), &gs.right, Font::Small, g.th.dim);
+            let right_w = g.text_w(&gs.right, Font::Small).min(rr.w() / 2);
+            let split = (rr.r - right_w - if right_w > 0 { g.px(8.0) } else { 0 }).max(rr.l);
+            g.text(R::new(rr.l, rr.t, split, rr.t + lab), &gs.label, Font::Small, g.th.dim);
+            if right_w > 0 {
+                g.text_right(R::new(split, rr.t, rr.r, rr.t + lab), &gs.right, Font::Small, g.th.dim);
+            }
             draw_graph(g, R::new(rr.l, rr.t + lab + g.px(2.0), rr.r, rr.b), &gs.series, gs.ymax, true);
         };
         match it.layout {

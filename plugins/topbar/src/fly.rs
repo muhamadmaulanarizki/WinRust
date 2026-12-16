@@ -120,7 +120,7 @@ thread_local! {
     static CAL: Cell<(i32, i32)> = const { Cell::new((2026, 1)) };
     static NETS: RefCell<Vec<Net>> = const { RefCell::new(Vec::new()) };
     static CONN: RefCell<Option<Conn>> = const { RefCell::new(None) };
-    static PASS: RefCell<Option<(usize, String)>> = const { RefCell::new(None) };
+    static PASS: RefCell<Option<(String, i32, String)>> = const { RefCell::new(None) }; // (ssid, auth, input)
     static NOTE: RefCell<String> = const { RefCell::new(String::new()) };
     static CONNECTING: RefCell<Option<(String, u64)>> = const { RefCell::new(None) }; // the network being joined and since when: its row animates
     static CTX: RefCell<Option<(String, i32, i32, u64)>> = const { RefCell::new(None) }; // Wi-Fi right-click menu: network (by name: the list reorders), x, y (px), opened at
@@ -524,8 +524,11 @@ fn lcd_io(code: u32, input: Option<[u8; 3]>) -> Option<[u8; 3]> {
     }
 }
 
-fn read_brightness() {
-    std::thread::spawn(|| {
+const WM_QUICK_RESIZE: u32 = WM_APP + 22;
+
+fn read_brightness(hw: HWND) {
+    let hwnd = hw as isize;
+    std::thread::spawn(move || {
         let ac = unsafe {
             let mut s: windows_sys::Win32::System::Power::SYSTEM_POWER_STATUS = zeroed();
             windows_sys::Win32::System::Power::GetSystemPowerStatus(&mut s) != 0 && s.ACLineStatus == 1
@@ -535,6 +538,11 @@ fn read_brightness() {
             crate::wmi::int(r"root\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness", "CurrentBrightness")
         });
         BRIGHT.store(v.unwrap_or(-1), Relaxed);
+        unsafe {
+            if v.is_some() && hwnd != 0 && IsWindow(hwnd as HWND) != 0 {
+                PostMessageW(hwnd as HWND, WM_QUICK_RESIZE, 0, 0);
+            }
+        }
     });
 }
 
@@ -742,7 +750,7 @@ fn esc(s: &str) -> String {
 }
 
 fn is_enterprise(auth: i32) -> bool {
-    matches!(auth, 3 | 6)
+    matches!(auth, 3 | 6 | 8 | 11)
 }
 
 fn mask_prompt(input: &str, enterprise: bool) -> String {
@@ -763,7 +771,12 @@ fn parse_eap_creds(input: &str) -> Option<(&str, &str)> {
 fn eap_profile_xml(ssid: &str, auth_algo: i32) -> String {
     let hex: String = ssid.as_bytes().iter().map(|b| format!("{b:02X}")).collect();
     let name = esc(ssid);
-    let (auth, enc) = if auth_algo == 3 { ("WPA", "TKIP") } else { ("WPA2", "AES") };
+    let (auth, enc) = match auth_algo {
+        3 => ("WPA", "TKIP"),
+        8 => ("WPA3", "GCMP256"),
+        11 => ("WPA3", "AES"),
+        _ => ("WPA2", "AES"),
+    };
     format!(
         r#"<?xml version="1.0"?><WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1"><name>{name}</name><SSIDConfig><SSID><hex>{hex}</hex><name>{name}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption><authentication>{auth}</authentication><encryption>{enc}</encryption><useOneX>true</useOneX></authEncryption><OneX xmlns="http://www.microsoft.com/networking/OneX/v1"><authMode>user</authMode><EAPConfig><EapHostConfig xmlns="http://www.microsoft.com/provisioning/EapHostConfig" xmlns:eapCommon="http://www.microsoft.com/provisioning/EapCommon" xmlns:baseEap="http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1"><EapMethod><eapCommon:Type>25</eapCommon:Type><eapCommon:AuthorId>0</eapCommon:AuthorId></EapMethod><Config xmlns:baseEap="http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1" xmlns:msPeap="http://www.microsoft.com/provisioning/MsPeapConnectionPropertiesV1" xmlns:msChapV2="http://www.microsoft.com/provisioning/MsChapV2ConnectionPropertiesV1"><baseEap:Eap><baseEap:Type>25</baseEap:Type><msPeap:EapType><msPeap:ServerValidation><msPeap:DisableUserPromptForServerValidation>true</msPeap:DisableUserPromptForServerValidation><msPeap:ServerNames></msPeap:ServerNames></msPeap:ServerValidation><msPeap:FastReconnect>true</msPeap:FastReconnect><msPeap:InnerEapOptional>false</msPeap:InnerEapOptional><baseEap:Eap><baseEap:Type>26</baseEap:Type><msChapV2:EapType><msChapV2:UseWinLogonCredentials>false</msChapV2:UseWinLogonCredentials></msChapV2:EapType></baseEap:Eap><msPeap:EnableQuarantineChecks>false</msPeap:EnableQuarantineChecks><msPeap:RequireCryptoBinding>false</msPeap:RequireCryptoBinding><msPeap:PeapExtensions/></msPeap:EapType></baseEap:Eap></Config></EapHostConfig></EAPConfig></OneX></security></MSM></WLANProfile>"#
     )
@@ -847,10 +860,26 @@ fn size(k: Kind) -> (i32, i32) {
     match k {
         Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders()),
         Kind::Cal => (330, CAL_H + NOTES_H),
-        Kind::Wifi => (360, wifi_rows().2),
+        Kind::Wifi => {
+            let h = wifi_rows().2;
+            (360, if PASS.with_borrow(|p| p.is_some()) { h.max(218) } else { h })
+        }
         Kind::Start => (560, 640),
         Kind::Menu => (MW, menu_rows().1),
     }
+}
+
+unsafe fn resize_fly(hw: HWND, k: Kind) {
+    if hw.is_null() || IsWindow(hw) == 0 {
+        return;
+    }
+    let (w, h) = (sc(size(k).0), sc(size(k).1));
+    let (x, _) = FIN.get();
+    let y = pop_y(h);
+    FIN.set((x, y));
+    SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+    InvalidateRect(hw, null(), 0);
 }
 
 /// Wi-Fi panel rows in logical px: (top, bottom) per network (the connected one is a taller card),
@@ -1379,10 +1408,7 @@ pub fn toggle(k: Kind) {
         GetLocalTime(&mut t);
         CAL.set((t.wYear as i32, t.wMonth as i32));
         match k {
-            Kind::Quick => {
-                read_brightness();
-                crate::quick::refresh();
-            }
+            Kind::Quick => crate::quick::refresh(),
             Kind::Cal => crate::notif::refresh(),
             Kind::Start => {
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
@@ -1403,6 +1429,9 @@ pub fn toggle(k: Kind) {
         let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
         let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy + sc(14), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
         SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
+        if k == Kind::Quick {
+            read_brightness(hw);
+        }
         if k == Kind::Start {
             // accept file drops (an app dragged onto the panel is added to Start); the bar may be elevated, so lift UIPI for them
             DragAcceptFiles(hw, 1);
@@ -1455,6 +1484,11 @@ unsafe fn launch(i: usize) -> bool {
     if let Some(g) = wstr(&app.1).strip_prefix(GROUP) {
         let mut open = OPEN_GROUP.lock().unwrap();
         *open = if *open == g { String::new() } else { g.to_string() };
+        drop(open);
+        let max_s = filtered().len().saturating_sub(ROWS);
+        if SCROLL.get() > max_s {
+            SCROLL.set(max_s);
+        }
         InvalidateRect(FH.get(), null(), 0);
         return false; // the panel stays
     }
@@ -1517,9 +1551,9 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             slide(a, x, rect);
         }
         Act::WifiMore => toggle(Kind::Wifi),
-        Act::WifiSwitch => wifi_radio(WIFI.get() < 0 && NETS.with_borrow(|n| n.is_empty())),
+        Act::WifiSwitch => wifi_radio(!(WIFI.get() >= 0 || NETS.with_borrow(|n| !n.is_empty()))),
         Act::Tile(i) => match i {
-            0 => wifi_radio(WIFI.get() < 0),
+            0 => wifi_radio(!(WIFI.get() >= 0 || NETS.with_borrow(|n| !n.is_empty()))),
             5 => {
                 close();
                 keys(&[VK_LWIN, VK_CONTROL, b'L' as u16]); // live captions
@@ -1622,8 +1656,10 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 start_connecting(&ssid);
             } else if !secure {
                 NETS.with_borrow(|l| wifi_join(&l[i], ""));
-            } else if matches!(auth, 3 | 4 | 6 | 7 | 8 | 9) {
-                PASS.set(Some((i, String::new())));
+            } else if matches!(auth, 3 | 4 | 6 | 7 | 8 | 9 | 11) {
+                PASS.set(Some((ssid, auth, String::new())));
+                NOTE.set(String::new());
+                resize_fly(FH.get(), Kind::Wifi);
             } else {
                 open(&wide("ms-settings:network-wifi"));
                 close();
@@ -1760,7 +1796,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 None => t!("Нет", "None", ja: "なし", pt: "Nenhum", zh: "无").to_string(),
             };
             let (hot, night) = (crate::quick::hotspot(), crate::quick::night_light());
-            let states = [q >= 0, bt == Some(true), air == Some(true), acc, eco, false, hot == Some(true), night == Some(true), false];
+            let wifi_on = q >= 0 || NETS.with_borrow(|n| !n.is_empty());
+            let states = [wifi_on, bt == Some(true), air == Some(true), acc, eco, false, hot == Some(true), night == Some(true), false];
             let tiles = [
                 ("\u{E701}", "Wi‑Fi".to_string(), wsub),
                 ("\u{E702}", t!("Bluetooth", "Bluetooth", ja: "Bluetooth", pt: "Bluetooth", zh: "蓝牙").to_string(), onoff(bt)),
@@ -1967,8 +2004,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
             fill(dc, RECT { left: kx - kr, top: ky - kr, right: kx + kr, bottom: ky + kr }, rgb(255, 255, 255), 2 * kr);
             let rs = rects(k);
             let pass = PASS.with_borrow(|p| p.clone());
-            if let Some((i, p)) = pass {
-                let (name, ent) = NETS.with_borrow(|n| n.get(i).map(|n| (n.ssid.clone(), is_enterprise(n.auth))).unwrap_or_default());
+            if let Some((name, auth, p)) = pass {
+                let ent = is_enterprise(auth);
                 SelectObject(dc, f_txt);
                 let title = if ent {
                     tf!("Логин для «{name}»", "Enterprise login for “{name}”", ja: "「{name}」のログイン", pt: "Login corporativo de “{name}”", zh: "“{name}”的企业登录")
@@ -1979,23 +2016,36 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 fill(dc, r(16, 90, w - 16, 128), pal().accent, sc(10));
                 fill(dc, r(18, 92, w - 18, 126), card, sc(8));
                 let dots = mask_prompt(&p, ent);
-                text(dc, &dots, r(30, 90, w - 30, 128), pal().text, DT_LEFT);
-                // a blinking caret after the dots
-                if now_ms() / 530 % 2 == 0 {
-                    let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                    let wd = wide(&dots);
+                let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                let wd = wide(&dots);
+                if !dots.is_empty() {
                     DrawTextW(dc, wd.as_ptr(), -1, &mut tr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-                    let cx = sc(30) + tr.right - tr.left + sc(2);
+                }
+                let tw = tr.right - tr.left;
+                let max_w = (sc(w - 30) - sc(30) - sc(4)).max(1);
+                let overflow = (tw - max_w).max(0);
+                let saved = SaveDC(dc);
+                IntersectClipRect(dc, sc(24), sc(90), sc(w - 24), sc(128));
+                SetTextColor(dc, pal().text);
+                let mut draw_rc = RECT { left: sc(30) - overflow, top: sc(90), right: sc(w - 30) + tw, bottom: sc(128) };
+                DrawTextW(dc, wd.as_ptr(), -1, &mut draw_rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_NOCLIP);
+                // a blinking caret after the text, clamped inside the box
+                if now_ms() / 530 % 2 == 0 {
+                    let cx = (sc(30) - overflow + tw + sc(2)).min(sc(w - 28));
                     fill(dc, RECT { left: cx, top: sc(100), right: cx + sc(2), bottom: sc(118) }, pal().accent, 0);
                 }
+                RestoreDC(dc, saved);
                 BUSY.set(true);
                 SelectObject(dc, f_small);
-                let hint = if ent {
-                    t!("логин:пароль (пусто = Настройки) · Enter — вход", "user:password (empty = Settings) · Enter — connect", ja: "user:password (空欄 = 設定) · Enter — 接続", pt: "usuário:senha (vazio = Configurações) · Enter — conectar", zh: "用户名:密码（留空=设置）· Enter — 连接")
+                let note = NOTE.with_borrow(|n| n.clone());
+                let (hint, hcol) = if !note.is_empty() {
+                    (note, WARN)
+                } else if ent {
+                    (t!("логин:пароль (пусто = Настройки) · Enter — вход", "user:password (empty = Settings) · Enter — connect", ja: "user:password (空欄 = 設定) · Enter — 接続", pt: "usuário:senha (vazio = Configurações) · Enter — conectar", zh: "用户名:密码（留空=设置）· Enter — 连接").into(), pal().dim)
                 } else {
-                    t!("Enter — подключиться · Esc — отмена", "Enter — connect · Esc — cancel", ja: "Enter — 接続 · Esc — キャンセル", pt: "Enter — conectar · Esc — cancelar", zh: "Enter — 连接 · Esc — 取消")
+                    (t!("Enter — подключиться · Esc — отмена", "Enter — connect · Esc — cancel", ja: "Enter — 接続 · Esc — キャンセル", pt: "Enter — conectar · Esc — cancelar", zh: "Enter — 连接 · Esc — 取消").into(), pal().dim)
                 };
-                text(dc, hint, r(18, 136, w - 18, 156), pal().dim, DT_LEFT);
+                text(dc, &hint, r(18, 136, w - 18, 156), hcol, DT_LEFT);
             } else {
                 let (rows, label, _) = wifi_rows();
                 let conn = CONN.with_borrow(|c| c.as_ref().map(|c| (c.q, c.phy, c.rx, c.tx)));
@@ -2374,6 +2424,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             InvalidateRect(hw, null(), 0);
         }
+        WM_QUICK_RESIZE if k == Kind::Quick => {
+            resize_fly(hw, k);
+        }
         WM_NETS_READY => {
             if let Some(note) = PENDING_NET_NOTE.lock().unwrap().take() {
                 NOTE.set(note);
@@ -2381,13 +2434,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if let Some((nets, conn)) = PENDING_NETS.lock().unwrap().take() {
                 apply_nets(nets, conn);
                 if k == Kind::Wifi && PASS.with_borrow(|p| p.is_none()) {
-                    let (w, h) = (sc(size(k).0), sc(size(k).1));
-                    // the panel hangs above the bar: keep its bottom edge where it is and grow / shrink upward
-                    let (x, _) = FIN.get();
-                    let y = pop_y(h);
-                    FIN.set((x, y));
-                    SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                    SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+                    resize_fly(hw, k);
                 }
             }
             InvalidateRect(hw, null(), 0);
@@ -2497,6 +2544,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     CTX.set(None);
                 } else if PASS.with_borrow(|p| p.is_some()) {
                     PASS.set(None);
+                    NOTE.set(String::new());
+                    resize_fly(hw, Kind::Wifi);
                 } else if k == Kind::Start && QUERY.with_borrow(|q| !q.is_empty()) {
                     QUERY.set(String::new()); // Esc clears the search first, the next one closes
                     SCROLL.set(0);
@@ -2507,18 +2556,31 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
             } else if k == Kind::Wifi && PASS.with_borrow(|p| p.is_some()) {
                 if c == 13 {
-                    if let Some((i, p)) = PASS.take() {
-                        let ent = NETS.with_borrow(|n| n.get(i).is_some_and(|n| is_enterprise(n.auth)));
+                    let cur = PASS.with_borrow(|p| p.clone());
+                    if let Some((ssid, auth, p)) = cur {
+                        let ent = is_enterprise(auth);
                         if ent && p.is_empty() {
+                            PASS.set(None);
                             open(&wide("ms-settings:network-wifi"));
                             close();
                             return 0;
                         }
-                        NETS.with_borrow(|n| if let Some(net) = n.get(i) { wifi_join(net, &p); });
+                        if ent && parse_eap_creds(&p).is_none() {
+                            NOTE.set(t!("Введите логин:пароль", "Enter user:password", ja: "user:password の形式で入力してください", pt: "Digite usuário:senha", zh: "请输入 用户名:密码").into());
+                            InvalidateRect(hw, null(), 0);
+                            return 0;
+                        }
+                        PASS.set(None);
+                        NOTE.set(String::new());
+                        resize_fly(hw, Kind::Wifi);
+                        NETS.with_borrow(|n| if let Some(net) = n.iter().find(|x| x.ssid == ssid) { wifi_join(net, &p); });
                     }
-                } else if let Some(p) = PASS.with_borrow_mut(|p| p.as_mut().map(|p| &mut p.1 as *mut String)) {
+                } else if let Some(p) = PASS.with_borrow_mut(|p| p.as_mut().map(|p| &mut p.2 as *mut String)) {
                     let p = &mut *p;
-                    if c == 8 {
+                    if c == 127 {
+                        let t = p.trim_end().len();
+                        p.truncate(p[..t].rfind(|ch: char| ch == ' ' || ch == ':').map_or(0, |i| i + 1));
+                    } else if c == 8 {
                         p.pop();
                     } else if let Some(ch) = char::from_u32(c).filter(|_| c >= 32) {
                         p.push(ch);

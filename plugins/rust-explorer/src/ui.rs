@@ -148,15 +148,28 @@ pub fn dark_mode() {
 
 /// The WinRust style changed (the topbar's broadcast): the lists take the new colours and font, everything repaints.
 pub unsafe fn restyle(h: HWND) {
-    unsafe extern "system" fn each(c: HWND, _: LPARAM) -> i32 {
+    let thumbs = ST.with(|c| c.try_borrow().is_ok_and(|s| s.thumbs));
+    let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
+    let br = BRUSH.replace(0);
+    if br != 0 {
+        DeleteObject(br as HGDIOBJ);
+    }
+    if !edit.is_null() {
+        let old = SendMessageW(edit, WM_GETFONT, 0, 0) as isize;
+        SendMessageW(edit, WM_SETFONT, font(13, 400, ui_face()) as usize, 1);
+        if old != 0 {
+            DeleteObject(old as HGDIOBJ);
+        }
+    }
+    unsafe extern "system" fn each(c: HWND, l: LPARAM) -> i32 {
         let mut cls = [0u16; 32];
         let n = GetClassNameW(c, cls.as_mut_ptr(), 32).max(0) as usize;
         if String::from_utf16_lossy(&cls[..n]) == "SysListView32" {
-            style_list(c);
+            style_list_with_height(c, l == 0);
         }
         1
     }
-    EnumChildWindows(h, Some(each), 0);
+    EnumChildWindows(h, Some(each), thumbs as isize);
     // the list rows' cached fonts and the title bar follow too
     let (a, b) = FONTS.replace((0, 0));
     for f in [a, b].into_iter().filter(|&f| f != 0) {
@@ -171,6 +184,10 @@ pub unsafe fn restyle(h: HWND) {
 
 /// Dark list: themed scrollbars and header, own colours and font, taller rows.
 pub fn style_list(list: HWND) {
+    style_list_with_height(list, true);
+}
+
+fn style_list_with_height(list: HWND, with_height: bool) {
     unsafe {
         SetWindowTheme(list, w("DarkMode_Explorer").as_ptr(), ptr::null());
         let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
@@ -179,7 +196,7 @@ pub fn style_list(list: HWND) {
         let old = SendMessageW(list, WM_GETFONT, 0, 0) as isize;
         SendMessageW(list, WM_SETFONT, font(14, 400, ui_face()) as usize, 1);
         if old != 0 { DeleteObject(old as HGDIOBJ); }
-        row_height(list, true);
+        row_height(list, with_height);
         SetWindowSubclass(list, Some(list_sub), 1, 0); // paints the column header (the theme alone leaves it dim)
     }
 }
@@ -318,7 +335,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             text(dc, &friendly_date(time), rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
             let kind = if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
             text(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
-            if !is_dir { text(dc, &size_text(size), rc(x[3], r.top, x[3] + cw[3] - sc(14), r.bottom), dim, DT_RIGHT); }
+            if !is_dir || size > 0 { text(dc, &size_text(size), rc(x[3], r.top, x[3] + cw[3] - sc(14), r.bottom), dim, DT_RIGHT); }
             SelectObject(dc, of);
             CDRF_SKIPDEFAULT as isize
         }
@@ -415,12 +432,17 @@ struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: 
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
+fn tab_has_close(n: usize, i: usize, tw: i32, active: usize, hot: i32) -> bool {
+    n > 1 && tw >= sc(48) && (i == active || hot == TAB + i as i32 || hot == CLOSE + i as i32)
+}
+
 fn layout(cw: i32, n: usize) -> Layout {
     let (ty0, ty1) = (sc(8), sc(36));
-    let tw = ((cw - sc(12) * 2 - sc(36)) / n.max(1) as i32 - sc(4)).clamp(sc(28), sc(220));
+    let avail = (cw - sc(12) * 2 - sc(36)).max(sc(28));
+    let tw = (avail / n.max(1) as i32 - sc(4)).clamp(sc(20), sc(220));
     let tabs: Vec<RECT> = (0..n as i32).map(|i| { let l = sc(12) + i * (tw + sc(4)); rc(l, ty0, l + tw, ty1) }).collect();
     let close = tabs.iter().map(|t| rc(t.right - sc(26), (t.top + t.bottom) / 2 - sc(10), t.right - sc(6), (t.top + t.bottom) / 2 + sc(10))).collect();
-    let px = tabs.last().map_or(sc(12), |t| t.right + sc(4));
+    let px = tabs.last().map_or(sc(12), |t| t.right + sc(4)).min(cw - sc(38));
     let plus = rc(px, ty0 + sc(2), px + sc(26), ty1 - sc(2));
     let (by0, by1, bs) = (sc(44), sc(80), sc(36));
     let btn = |i: i32| rc(sc(12) + i * (bs + sc(4)), by0, sc(12) + i * (bs + sc(4)) + bs, by1);
@@ -437,7 +459,14 @@ fn layout(cw: i32, n: usize) -> Layout {
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
 
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
-    for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
+    let active = ST.with(|c| c.try_borrow().ok().map_or(0, |s| s.active));
+    let hot = HOT.get();
+    let tw = l.tabs.first().map_or(0, |t| t.right - t.left);
+    for (i, c) in l.close.iter().enumerate() {
+        if tab_has_close(l.tabs.len(), i, tw, active, hot) && inside(c, x, y) {
+            return CLOSE + i as i32;
+        }
+    }
     for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
     for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (SEARCH, &l.search), (VIEW, &l.view), (MORE, &l.more), (PLUS, &l.plus)] {
         if inside(r, x, y) { return k; }
@@ -543,15 +572,17 @@ unsafe fn paint_chrome(hwnd: HWND) {
     let of = SelectObject(dc, f_txt);
 
     // tabs
+    let tw = l.tabs.first().map_or(0, |t| t.right - t.left);
     for (i, t) in l.tabs.iter().enumerate() {
         let on = i == active;
         let (th, ta) = (hv(TAB + i as i32, hot == TAB + i as i32 || hot == CLOSE + i as i32), hv(1000 + i as i32, on));
         let p = press_t(TAB + i as i32);
+        let show_close = tab_has_close(labels.len(), i, tw, active, hot);
         fill(dc, *t, mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.35 * p), sc(8));
         if ta > 0.01 { fill(dc, rc(t.left + (t.right - t.left) / 2 - sc(12), t.bottom - sc(3), t.left + (t.right - t.left) / 2 + sc(12), t.bottom), mix(pal().active, pal().accent, ta), sc(3)); }
         SelectObject(dc, f_txt);
-        text(dc, &labels[i], rc(t.left + sc(14), t.top, t.right - sc(if labels.len() > 1 { 30 } else { 10 }), t.bottom), mix(pal().dim, pal().text, ta.max(th)), DT_LEFT);
-        if labels.len() > 1 && (on || th > 0.05) {
+        text(dc, &labels[i], rc(t.left + sc(10), t.top, t.right - sc(if show_close { 30 } else { 8 }), t.bottom), mix(pal().dim, pal().text, ta.max(th)), DT_LEFT);
+        if show_close {
             let c = l.close[i];
             glow(dc, CLOSE + i as i32, c, mix(pal().bg, pal().active, ta), pal().hover, sc(6), hot == CLOSE + i as i32);
             SelectObject(dc, f_small);

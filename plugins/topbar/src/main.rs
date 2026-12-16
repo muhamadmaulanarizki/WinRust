@@ -485,6 +485,10 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if let (true, Some((t, key))) = (i >= 0, ti) {
                 if msg == WM_MBUTTONDOWN {
                     toggle_shown(&key);
+                    InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
+                    let (_, fw, fh) = fly_size();
+                    SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, fw + 1, fh + 1, rr(12), rr(12)), 1);
+                    SetWindowPos(hwnd, null_mut(), 0, 0, fw, fh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
                     InvalidateRect(hwnd, null(), 0);
                 } else {
                     ShowWindow(hwnd, SW_HIDE);
@@ -710,7 +714,7 @@ unsafe fn alt_tab(back: bool) {
             SetTimer(sw, SW_CLIP_TIMER, 10, None);
         }
         sw_layout(sw);
-        if SW_CLIP.get().is_some() {
+        if SW_CLIP.get().is_some() || !SW_WAIT_ALT.load(Relaxed) {
             let ex = GetWindowLongW(sw, GWL_EXSTYLE) as u32;
             SetWindowLongW(sw, GWL_EXSTYLE, (ex & !WS_EX_NOACTIVATE) as i32);
             force_fg(sw);
@@ -788,10 +792,12 @@ unsafe fn alt_done(cancel: bool) {
     }
     // we took the focus and made the switcher activatable because a game was clipping the pointer: put the style back,
     // return the focus to that game on Esc, and give it its mouse-look clip back when we stay on / return to it
-    if let Some((c, fg)) = SW_CLIP.take() {
-        let sw = SWWND.get();
+    let clip = SW_CLIP.take();
+    if clip.is_some() || (GetWindowLongW(sw, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE) == 0 {
         let ex = GetWindowLongW(sw, GWL_EXSTYLE) as u32;
         SetWindowLongW(sw, GWL_EXSTYLE, (ex | WS_EX_NOACTIVATE) as i32);
+    }
+    if let Some((c, fg)) = clip {
         if cancel {
             force_fg(fg);
         }
@@ -841,9 +847,10 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 alt_done(false);
             }
         }
-        WM_ACTIVATE if wp & 0xffff == 0 && SWITCHING.load(Relaxed) && SW_CLIP.with(|c| c.get().is_some()) => {
+        WM_ACTIVATE if wp & 0xffff == 0 && SWITCHING.load(Relaxed) && (SW_CLIP.with(|c| c.get().is_some()) || !SW_WAIT_ALT.load(Relaxed)) => {
+            let cancel = !SW_WAIT_ALT.load(Relaxed);
             SWITCHING.store(false, Relaxed);
-            alt_done(false);
+            alt_done(cancel);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -1987,21 +1994,19 @@ fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_left: i32, 
 
 fn layout(w: i32) -> Layout {
     let gap = sc(4);
-    let clock = (w - sc(6) - clock_w(), w - sc(6));
+    let clock_len = if vert() { sc(44) } else { clock_w() };
+    let clock = (w - sc(6) - clock_len, w - sc(6));
     let power = (clock.0 - sc(4) - sc(32) * power_keys().len() as i32, clock.0 - sc(4));
     let sys = (power.0 - sc(4) - sys_w(), power.0 - sc(4));
-    let wid = (sys.0 - widgets::width(), sys.0);
+    let wid = (sys.0 - if vert() { 0 } else { widgets::width() }, sys.0);
     let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
     let margin = (w - apps.0) + sc(8); // keep the button group centered and clear of both sides
     let sl = i18n::style::start_left();
     let btns_len = primary_n() as i32;
     let lead = lead_keys().len() as i32;
     let total_n = btns_len + lead; // + the search and Task View slots
-    let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
+    let mut bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
     let group_n = total_n - i32::from(sl);
-    // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
-    let right_limit = w - margin - (group_n * (bw + gap) - gap);
-    let centered = (w - (group_n * (bw + gap) - gap)) / 2;
     let (start_left_x, gear_x) = if sl {
         let sx = sc(GEAR_X.0);
         (sx, sx + bw + gap)
@@ -2009,7 +2014,14 @@ fn layout(w: i32) -> Layout {
         (0, sc(GEAR_X.0))
     };
     let left_min = gear_x + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
-    let x0 = if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(left_min); // clear of the gear (and Start if pinned left)
+    let max_group = (apps.0 - sc(8) - left_min).max(0);
+    if group_n > 0 && group_n * (bw + gap) - gap > max_group {
+        bw = (((max_group + gap) / group_n) - gap).max(sc(8));
+    }
+    // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
+    let right_limit = (apps.0 - sc(8) - (group_n * (bw + gap) - gap)).max(left_min);
+    let centered = (w - (group_n * (bw + gap) - gap)) / 2;
+    let x0 = if i18n::style::align_left() { left_min } else { centered }.min(right_limit).max(left_min); // clear of the gear (and Start if pinned left)
     let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
     Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock }
 }
@@ -2176,6 +2188,11 @@ unsafe fn bar_step(hwnd: HWND) {
         KillTimer(hwnd, 5);
         if p == 0.0 {
             ShowWindow(hwnd, SW_HIDE); // not just moved away: a hidden bar cannot cover a game
+        } else {
+            static SETTLED_ONCE: AtomicBool = AtomicBool::new(false);
+            if !SETTLED_ONCE.swap(true, Relaxed) {
+                PostMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA as usize, 0);
+            }
         }
     }
 }
@@ -2678,7 +2695,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         fill(dc, RECT { left: bx + sc(2), top: by + sc(2), right: bx + sc(2) + fw, bottom: by + bh - sc(2) }, col, sc(2));
         fill(dc, RECT { left: bx + bw + sc(1), top: by + sc(3), right: bx + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1));
         SelectObject(dc, f_small);
-        text(dc, &format!("{pct}%"), cell(y1 + sc(SYS_VOL + SYS_BAT_W + 8), sc(18)), pal().text, DT_CENTER);
+        text(dc, &format!("{pct}%"), cell(by + bh + sc(2), sc(18)), pal().text, DT_CENTER);
     }
 
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
@@ -2686,9 +2703,9 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let (tm, dt) = clock_texts();
     let mid = (cb.top + cb.bottom) / 2;
     SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
+    text(dc, &tm, RECT { left: sc(2), top: cb.top, right: cr.right - sc(2), bottom: mid + sc(1) }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
-    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    text(dc, &dt, RECT { left: sc(2), top: mid - sc(1), right: cr.right - sc(2), bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
 }
 
 thread_local! {

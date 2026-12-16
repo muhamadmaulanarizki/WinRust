@@ -125,6 +125,10 @@ fn work_strips() -> (i32, i32) {
     use winrust_common::style;
     let mut b: RECT = unsafe { std::mem::zeroed() };
     if unsafe { GetWindowRect(bar, &mut b) } == 0 { return fallback; }
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    if b.top >= sh || b.bottom <= 0 || b.left >= sw || b.right <= 0 {
+        return fallback;
+    }
     bar_strips(style::side(), style::style(), style::autohide(), b, sh)
 }
 /// What a side bar covers on the left and right (#295).
@@ -133,9 +137,21 @@ fn desk_sides() -> (i32, i32) {
     let bar = unsafe { FindWindowW(w("topbar").as_ptr(), ptr::null()) };
     let mut b: RECT = unsafe { std::mem::zeroed() };
     if bar.is_null() || style::autohide() || unsafe { GetWindowRect(bar, &mut b) } == 0 { return (0, 0); }
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    if b.top >= sh || b.bottom <= 0 || b.left >= sw || b.right <= 0 {
+        let mut r: RECT = unsafe { std::mem::zeroed() };
+        if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut _ as *mut _, 0) } != 0 {
+            return match style::side() {
+                Side::Left => (r.left.max(0), 0),
+                Side::Right => (0, (sw - r.right).max(0)),
+                _ => (0, 0),
+            };
+        }
+        return (0, 0);
+    }
     match style::side() {
         Side::Left => (b.right.max(0), 0),
-        Side::Right => (0, (unsafe { GetSystemMetrics(SM_CXSCREEN) } - b.left).max(0)),
+        Side::Right => (0, (sw - b.left).max(0)),
         _ => (0, 0),
     }
 }
@@ -1062,6 +1078,7 @@ fn load(h: HWND, dir: PathBuf) {
         if desk() { desk::fill(list, n); } else { put(list, LVM_SETITEMCOUNT, n, 0); }
     }
     folder_sizes(h, dir, ST.with_borrow(|st| st.rows.iter().filter(|r| r.dir && !r.hdr).map(|r| r.name.clone()).collect()));
+    unsafe { ui::status_dirty(h) };
 }
 
 /// Asks the rust-search service of drive `d` (see plugins/rust-search): terms in, one path per line out.
@@ -2494,7 +2511,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 match wp {
                     1 => { let n = ST.with_borrow(|st| st.tabs.len()); if (lp as usize) < n { tab_select(h, lp as usize); } }
                     2 => tab_close_at(h, lp as usize),
-                    3 => tab_new(),
+                    3 => { tab_new(); load(h, cur_dir()); }
                     4 => nav(h, true),
                     5 => nav(h, false),
                     6 => { if let Some(p) = cur_dir().parent() { load(h, p.to_path_buf()) } }
@@ -2612,6 +2629,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         });
                         reset_thumbs();
                         put(list, LVM_REDRAWITEMS, 0, n as isize - 1);
+                        let hdr = put(list, LVM_GETHEADER, 0, 0) as HWND;
+                        if !hdr.is_null() { InvalidateRect(hdr, ptr::null(), 1); }
+                        ui::status_dirty(h);
                     }
                     LVN_BEGINDRAG => {
                         let (_, _, paths) = selected();
@@ -2677,7 +2697,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             0x48 if ctrl => { SHOW_HIDDEN.fetch_xor(true, Relaxed); } // Ctrl+H: hidden files
                             0x74 => {} // F5: just the reload below
                             0x4D if ctrl => { toggle_view(h); return 0; } // Ctrl+M: details <-> thumbnails
-                            0x54 if ctrl => { tab_new(); return 0; }
+                            0x54 if ctrl => { tab_new(); load(h, cur_dir()); return 0; }
                             0x57 if ctrl => { tab_close(h); return 0; }
                             0x09 if ctrl => {
                                 let next = ST.with_borrow(|st| (st.active + 1) % st.tabs.len());
@@ -2730,6 +2750,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     let list = ST.with_borrow_mut(|st| { st.rows = rows; st.list });
                     put(list, LVM_DELETEALLITEMS, 0, 0);
                     put(list, LVM_SETITEMCOUNT, n, 0);
+                    ui::status_dirty(h);
                 }
                 0
             }
@@ -2795,7 +2816,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_TIMER if desk() && wp == 7 => {
                 follow_wallpaper(h);
                 let list = ST.with_borrow(|st| st.list);
-                if set_desktop_spacing(list) { reload(h); }
+                static LAST_DESK_MARGINS: std::sync::Mutex<(i32, i32, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0));
+                let margins = (desk_top(), desk_bottom(), desk_sides().0, desk_sides().1);
+                let side_changed = {
+                    let mut last = LAST_DESK_MARGINS.lock().unwrap();
+                    let diff = *last != margins;
+                    *last = margins;
+                    diff
+                };
+                if set_desktop_spacing(list) || side_changed { reload(h); }
                 desk::check_live(list);
                 follow_bin(list);
                 0
