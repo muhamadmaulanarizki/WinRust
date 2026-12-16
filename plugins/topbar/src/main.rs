@@ -3840,6 +3840,9 @@ unsafe fn app_menu_at(cx: i32, h: i32) {
         Right,
         Start,
         Monitor,
+        SnapLeft,
+        SnapRight,
+        Maximize,
         Close,
         Kill,
     }
@@ -3887,6 +3890,9 @@ unsafe fn app_menu_at(cx: i32, h: i32) {
         items.push((fly::MItem::new(if s { t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除", es: "Quitar de Inicio", de: "Aus Start entfernen", fr: "Retirer de Démarrer", tr: "Başlat'tan kaldır", tw: "從開始功能表移除") } else { t!("Добавить в Пуск", "Add to Start", ja: "スタートに追加", pt: "Adicionar ao Iniciar", zh: "添加到开始菜单", es: "Agregar a Inicio", de: "Zu Start hinzufügen", fr: "Ajouter à Démarrer", tr: "Başlat'a ekle", tw: "新增至開始功能表", ko: "시작 메뉴에 추가") }), A::Start));
     }
     if !wins.is_empty() {
+        items.push((fly::MItem::new(t!("Слева", "Snap left", id: "Tempel kiri")), A::SnapLeft));
+        items.push((fly::MItem::new(t!("Справа", "Snap right", id: "Tempel kanan")), A::SnapRight));
+        items.push((fly::MItem::new(t!("Развернуть", "Maximize / Restore", id: "Maksimalkan / Pulihkan")), A::Maximize));
         if GetSystemMetrics(SM_CMONITORS) > 1 {
             items.push((fly::MItem::new(t!("На следующий монитор", "Move to the next monitor", ja: "次のモニターへ移動", pt: "Mover para o próximo monitor", zh: "移到下一个显示器", es: "Mover al siguiente monitor", de: "Auf den nächsten Monitor", fr: "Déplacer vers l’écran suivant", tr: "Sonraki ekrana taşı", tw: "移至下一個顯示器")), A::Monitor));
         }
@@ -3934,6 +3940,9 @@ unsafe fn app_menu_at(cx: i32, h: i32) {
             }
             Some(A::Start) => fly::start_toggle(&launch),
             Some(A::Monitor) => wins.iter().for_each(|&w| next_monitor(w)),
+            Some(A::SnapLeft) => if let Some(&w) = wins.first() { snap_window(w, -1); }
+            Some(A::SnapRight) => if let Some(&w) = wins.first() { snap_window(w, 1); }
+            Some(A::Maximize) => if let Some(&w) = wins.first() { snap_window(w, 0); }
             Some(A::Close) => wins.iter().for_each(|&w| close_window(w)),
             Some(A::Kill) => {
                 let mut pids: Vec<u32> = wins
@@ -4019,6 +4028,29 @@ unsafe fn drag_watch(on: bool) {
 }
 
 /// Moves a window to the next monitor, left to right and round again (#314); a maximized one stays maximized.
+unsafe fn snap_window(w: HWND, side: i8) {
+    if IsWindow(w) == 0 {
+        return;
+    }
+    if side == 0 {
+        ShowWindow(w, if IsZoomed(w) != 0 { SW_RESTORE } else { SW_MAXIMIZE });
+        bring(w);
+        return;
+    }
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi);
+    if IsZoomed(w) != 0 || IsIconic(w) != 0 {
+        ShowWindow(w, SW_RESTORE);
+    }
+    let work = mi.rcWork;
+    let half_w = (work.right - work.left) / 2;
+    let x = if side < 0 { work.left } else { work.left + half_w };
+    let width = if side < 0 { half_w } else { work.right - x };
+    SetWindowPos(w, null_mut(), x, work.top, width, work.bottom - work.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    bring(w);
+}
+
 unsafe fn next_monitor(w: HWND) {
     let mons = monitors();
     let mut mi: MONITORINFO = zeroed();

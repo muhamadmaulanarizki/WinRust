@@ -1,7 +1,7 @@
 //! Instant rows of the search card, shown above the file results: a calculator, Windows tools and settings by name, the
 //! commands of the user's mods, `kill <name>` for running programs. A row is one string
 //! "\u{1}title\u{1}subtitle\u{1}glyph\u{1}action" so it travels in the same list as the file paths.
-use winrust_common::{mods::{self, Mod}, t, tf};
+use winrust_common::{mods::{self, Mod}, proc::PortEntry, t, tf};
 
 pub const TAG: char = '\u{1}';
 /// The command of a script mod's hotkey or search command: "rhai:<script>:<h|c><index>" (rs-launcher calls the closure).
@@ -18,6 +18,16 @@ pub fn split(r: &str) -> Option<(&str, &str, &str, &str)> {
 }
 
 pub fn answers(q: &str, mods: &[Mod], procs: impl FnOnce() -> Vec<(u32, String)>) -> Vec<String> {
+    answers_with(q, mods, procs, Vec::new, Vec::new)
+}
+
+pub fn answers_with(
+    q: &str,
+    mods: &[Mod],
+    procs: impl FnOnce() -> Vec<(u32, String)>,
+    ports: impl FnOnce() -> Vec<PortEntry>,
+    clips: impl FnOnce() -> Vec<String>,
+) -> Vec<String> {
     let q = q.trim();
     let ql = q.to_lowercase();
     let mut v = vec![];
@@ -29,7 +39,47 @@ pub fn answers(q: &str, mods: &[Mod], procs: impl FnOnce() -> Vec<(u32, String)>
     }
     if let Some(x) = calc(q) {
         let s = num(x);
-        v.push(row(&format!("= {s}"), t!("Калькулятор  ·  ↵ копировать", "Calculator  ·  ↵ copy", ja: "電卓  ·  ↵ コピー", pt: "Calculadora  ·  ↵ copiar", zh: "计算器  ·  ↵ 复制", es: "Calculadora  ·  ↵ copiar", de: "Rechner  ·  ↵ kopieren", fr: "Calculatrice  ·  ↵ copier", tr: "Hesap makinesi · kopyalamak için Enter", tw: "小算盤  ·  ↵ 複製"), "\u{E8EF}", &format!("copy:{s}")));
+        v.push(row(&format!("= {s}"), t!("Калькулятор  ·  ↵ копировать", "Calculator  ·  ↵ copy", ja: "電卓  ·  ↵ コピー", pt: "Calculadora  ·  ↵ copiar", zh: "计算器  ·  ↵ 复制", es: "Calculadora  ·  ↵ copiar", de: "Rechner  ·  ↵ kopieren", fr: "Calculatrice  ·  ↵ copier", tr: "Hesap makinesi · kopyalamak için Enter", tw: "小算盤  ·  ↵ 複製", id: "Kalkulator  ·  ↵ salin"), "\u{E8EF}", &format!("copy:{s}")));
+    } else if let Some((title, sub, copy_val)) = convert(q) {
+        v.push(row(&title, &sub, "\u{E8EF}", &format!("copy:{copy_val}")));
+    }
+    if ql == "cb" || ql == "clip" || ql.starts_with("cb ") || ql.starts_with("clip ") {
+        let needle = ql.split_once(' ').map_or("", |x| x.1.trim());
+        for item in clips().into_iter().filter(|c| needle.is_empty() || c.to_lowercase().contains(needle)).take(10) {
+            let clean = item.replace(TAG, " ");
+            let one_line: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+            let preview: String = if one_line.chars().count() > 72 {
+                format!("{}…", one_line.chars().take(71).collect::<String>())
+            } else {
+                one_line
+            };
+            if !preview.is_empty() {
+                v.push(row(&preview, t!("Буфер обмена  ·  ↵ копировать", "Clipboard  ·  ↵ copy", id: "Clipboard  ·  ↵ salin"), "\u{E77F}", &format!("copy:{clean}")));
+            }
+        }
+        return v;
+    }
+    if let Some(port_q) = ql.strip_prefix("port ").map(str::trim).filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+        let exact = port_q.parse::<u16>().ok();
+        let all_ports = ports();
+        let proc_map: std::collections::HashMap<u32, String> = procs().into_iter().collect();
+        let mut matches: Vec<PortEntry> = all_ports
+            .iter()
+            .copied()
+            .filter(|e| exact.is_some_and(|p| e.port == p))
+            .collect();
+        if matches.is_empty() {
+            matches = all_ports
+                .into_iter()
+                .filter(|e| e.port.to_string().starts_with(port_q))
+                .collect();
+        }
+        for e in matches.into_iter().take(8) {
+            let pname = proc_map.get(&e.pid).map_or("process", String::as_str);
+            let title = tf!("Завершить {pname} ({} :{})", "End {pname} ({} :{})", id: "Akhiri {pname} ({} :{})", e.proto, e.port);
+            v.push(row(&title, &format!("PID {} · ↵ kill", e.pid), "\u{E711}", &format!("kill:{}", e.pid)));
+        }
+        return v;
     }
     if let Some(name) = ql.strip_prefix("kill ").map(str::trim).filter(|n| !n.is_empty()) {
         let mut p: Vec<(u32, String)> = procs().into_iter().filter(|(pid, n)| *pid > 4 && n.to_lowercase().contains(name)).collect();
@@ -152,6 +202,111 @@ fn num(x: f64) -> String {
     if s == "-0" { "0".into() } else { s.into() }
 }
 
+/// Quick hex/binary base conversion and common unit conversions (`1024 mb to gb`, `100 km to mi`, `30 c to f`).
+pub fn convert(s: &str) -> Option<(String, String, String)> {
+    let t = s.trim();
+    let tl = t.to_lowercase();
+    if let Some(hex) = tl.strip_prefix("0x").filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit())) {
+        let v = u64::from_str_radix(hex, 16).ok()?;
+        let copy = v.to_string();
+        return Some((format!("= {v} (0b{v:b})"), "Hex  ·  ↵ copy".into(), copy));
+    }
+    if let Some(bin) = tl.strip_prefix("0b").filter(|b| !b.is_empty() && b.chars().all(|c| c == '0' || c == '1')) {
+        let v = u64::from_str_radix(bin, 2).ok()?;
+        let copy = v.to_string();
+        return Some((format!("= {v} (0x{v:X})"), "Binary  ·  ↵ copy".into(), copy));
+    }
+    let (lhs, to_raw) = tl.split_once(" to ").or_else(|| tl.split_once(" -> "))?;
+    let lhs = lhs.trim();
+    let to = to_raw.trim();
+    let split_idx = lhs.find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',' && c != '-' && c != '+')?;
+    let val: f64 = lhs[..split_idx].trim().replace(',', ".").parse().ok()?;
+    let from = lhs[split_idx..].trim();
+    if !val.is_finite() || from.is_empty() || to.is_empty() {
+        return None;
+    }
+
+    let res = convert_unit(val, from, to)?;
+    let out = num(res);
+    let unit = to.to_uppercase();
+    Some((format!("= {out} {unit}"), "Converter  ·  ↵ copy".into(), out))
+}
+
+fn convert_unit(val: f64, from: &str, to: &str) -> Option<f64> {
+    let data = |u: &str| -> Option<f64> {
+        match u {
+            "b" | "byte" | "bytes" => Some(1.0),
+            "kb" | "kib" => Some(1024.0),
+            "mb" | "mib" => Some(1024.0 * 1024.0),
+            "gb" | "gib" => Some(1024.0 * 1024.0 * 1024.0),
+            "tb" | "tib" => Some(1024.0 * 1024.0 * 1024.0 * 1024.0),
+            _ => None,
+        }
+    };
+    if let (Some(a), Some(b)) = (data(from), data(to)) {
+        return Some(val * a / b);
+    }
+    let len = |u: &str| -> Option<f64> {
+        match u {
+            "mm" => Some(0.001),
+            "cm" => Some(0.01),
+            "m" => Some(1.0),
+            "km" => Some(1000.0),
+            "in" | "inch" => Some(0.0254),
+            "ft" => Some(0.3048),
+            "mi" | "mile" | "miles" => Some(1609.344),
+            _ => None,
+        }
+    };
+    if let (Some(a), Some(b)) = (len(from), len(to)) {
+        return Some(val * a / b);
+    }
+    let mass = |u: &str| -> Option<f64> {
+        match u {
+            "g" => Some(1.0),
+            "kg" => Some(1000.0),
+            "oz" => Some(28.349523125),
+            "lb" | "lbs" => Some(453.59237),
+            _ => None,
+        }
+    };
+    if let (Some(a), Some(b)) = (mass(from), mass(to)) {
+        return Some(val * a / b);
+    }
+    let time = |u: &str| -> Option<f64> {
+        match u {
+            "ms" => Some(0.001),
+            "s" | "sec" => Some(1.0),
+            "min" | "m" => Some(60.0),
+            "h" | "hr" | "hour" | "hours" => Some(3600.0),
+            "d" | "day" | "days" => Some(86400.0),
+            _ => None,
+        }
+    };
+    if let (Some(a), Some(b)) = (time(from), time(to)) {
+        return Some(val * a / b);
+    }
+    let norm_temp = |u: &str| match u {
+        "c" | "°c" | "celsius" => Some('c'),
+        "f" | "°f" | "fahrenheit" => Some('f'),
+        "k" | "kelvin" => Some('k'),
+        _ => None,
+    };
+    if let (Some(f), Some(t)) = (norm_temp(from), norm_temp(to)) {
+        let c = match f {
+            'c' => val,
+            'f' => (val - 32.0) * 5.0 / 9.0,
+            _ => val - 273.15,
+        };
+        return Some(match t {
+            'c' => c,
+            'f' => c * 9.0 / 5.0 + 32.0,
+            _ => c + 273.15,
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,5 +349,40 @@ mod tests {
         assert!(!acts("modem").contains(&"store".to_string()), "only the whole word opens the store");
         assert_eq!(store_act("moddel:v:a.rhai"), Some((false, true, "a.rhai")));
         assert_eq!(store_act("run:x"), None);
+    }
+
+    #[test]
+    fn converts_units_and_bases() {
+        let r = answers("0xff", &[], Vec::new);
+        assert_eq!(split(&r[0]).map(|x| (x.0, x.3)), Some(("= 255 (0b11111111)", "copy:255")));
+        let r = answers("0b101010", &[], Vec::new);
+        assert_eq!(split(&r[0]).map(|x| (x.0, x.3)), Some(("= 42 (0x2A)", "copy:42")));
+        let r = answers("1024 mb to gb", &[], Vec::new);
+        assert_eq!(split(&r[0]).map(|x| (x.0, x.3)), Some(("= 1 GB", "copy:1")));
+        let r = answers("0 c to f", &[], Vec::new);
+        assert_eq!(split(&r[0]).map(|x| (x.0, x.3)), Some(("= 32 F", "copy:32")));
+    }
+
+    #[test]
+    fn port_and_clipboard_rows() {
+        let p = answers_with(
+            "port 3000",
+            &[],
+            || vec![(4242, "node.exe".into())],
+            || vec![PortEntry { proto: "TCP", port: 3000, pid: 4242 }],
+            Vec::new,
+        );
+        assert_eq!(p.len(), 1);
+        assert_eq!(split(&p[0]).map(|x| x.3), Some("kill:4242"));
+
+        let c = answers_with(
+            "cb foo",
+            &[],
+            Vec::new,
+            Vec::new,
+            || vec!["hello\nworld".into(), "foo bar".into()],
+        );
+        assert_eq!(c.len(), 1);
+        assert_eq!(split(&c[0]).map(|x| (x.0, x.3)), Some(("foo bar", "copy:foo bar")));
     }
 }

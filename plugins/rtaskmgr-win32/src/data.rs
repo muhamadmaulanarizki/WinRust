@@ -113,6 +113,7 @@ pub struct Data {
     ema: HashMap<u32, f32>,
     pub svcs: Vec<sys::Svc>,
     pub svc_pids: HashMap<u32, Vec<String>>,
+    pub ports: HashMap<u32, Vec<winrust_common::proc::PortEntry>>,
     pub startup: Vec<startup::Item>,
     pub hist: Vec<Vec<String>>,
     pub series: Series,
@@ -183,6 +184,7 @@ impl Data {
             ema: HashMap::new(),
             svcs: vec![],
             svc_pids: HashMap::new(),
+            ports: HashMap::new(),
             startup: vec![],
             hist: vec![],
             series: Series::default(),
@@ -298,6 +300,12 @@ impl Data {
             self.svc_pids.clear();
             for s in self.svcs.iter().filter(|s| s.pid != 0) {
                 self.svc_pids.entry(s.pid).or_default().push(s.name.clone());
+            }
+        }
+        if self.ticks % 2 == 1 {
+            self.ports.clear();
+            for e in winrust_common::proc::listening_ports() {
+                self.ports.entry(e.pid).or_default().push(e);
             }
         }
         let titles = if self.ticks % 2 == 1 { Some(sys::window_titles()) } else { None };

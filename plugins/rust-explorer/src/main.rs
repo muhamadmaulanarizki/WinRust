@@ -1095,7 +1095,7 @@ fn find_row(len: usize, start: usize, typed: &str, name_at: impl Fn(usize) -> Op
 }
 
 fn this_pc(path: &Path) -> bool { path.as_os_str() == THIS_PC }
-fn pc_label() -> &'static str { t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑", es: "Este equipo", de: "Dieser PC", fr: "Ce PC", tr: "Bu Bilgisayar", tw: "本機", ko: "내 PC") }
+fn pc_label() -> &'static str { t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑", es: "Este equipo", de: "Dieser PC", fr: "Ce PC", tr: "Bu Bilgisayar", tw: "本機", ko: "내 PC", id: "PC Ini") }
 fn address_text(path: &Path) -> String {
     if this_pc(path) { pc_label().into() } else { path.to_string_lossy().into_owned() }
 }

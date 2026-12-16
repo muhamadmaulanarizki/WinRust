@@ -182,6 +182,84 @@ pub fn start_shell_explorer() -> std::io::Result<()> {
     }
 }
 
+/// An active TCP listener or bound UDP socket with its owning process ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortEntry {
+    pub proto: &'static str,
+    pub port: u16,
+    pub pid: u32,
+}
+
+fn read_port_table<T: Copy>(proto: &'static str, af: u16, fetch: unsafe fn(*mut c_void, *mut u32) -> u32, rows_of: unsafe fn(*const u8) -> &'static [T], info_of: fn(&T) -> (u32, u32)) -> Vec<PortEntry> {
+    let mut size = 0u32;
+    unsafe { fetch(null_mut(), &mut size) };
+    if size == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; size as usize + 64];
+    let mut sz = buf.len() as u32;
+    let rc = unsafe { fetch(buf.as_mut_ptr().cast(), &mut sz) };
+    if rc != 0 {
+        let _ = af;
+        return Vec::new();
+    }
+    let rows = unsafe { rows_of(buf.as_ptr()) };
+    rows.iter()
+        .filter_map(|r| {
+            let (raw_port, pid) = info_of(r);
+            let port = u16::from_be((raw_port & 0xFFFF) as u16);
+            (port > 0 && pid > 0).then_some(PortEntry { proto, port, pid })
+        })
+        .collect()
+}
+
+/// Lists active TCP listeners and UDP endpoints (IPv4 + IPv6), sorted by port and deduplicated.
+pub fn listening_ports() -> Vec<PortEntry> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let mut out = Vec::new();
+    unsafe fn tcp4(p: *mut c_void, sz: *mut u32) -> u32 {
+        unsafe { GetExtendedTcpTable(p, sz, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_LISTENER, 0) }
+    }
+    unsafe fn tcp6(p: *mut c_void, sz: *mut u32) -> u32 {
+        unsafe { GetExtendedTcpTable(p, sz, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0) }
+    }
+    unsafe fn udp4(p: *mut c_void, sz: *mut u32) -> u32 {
+        unsafe { GetExtendedUdpTable(p, sz, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0) }
+    }
+    unsafe fn udp6(p: *mut c_void, sz: *mut u32) -> u32 {
+        unsafe { GetExtendedUdpTable(p, sz, 0, AF_INET6 as u32, UDP_TABLE_OWNER_PID, 0) }
+    }
+    unsafe fn tcp4_rows(p: *const u8) -> &'static [MIB_TCPROW_OWNER_PID] {
+        let t = unsafe { &*p.cast::<MIB_TCPTABLE_OWNER_PID>() };
+        unsafe { std::slice::from_raw_parts(t.table.as_ptr(), t.dwNumEntries as usize) }
+    }
+    unsafe fn tcp6_rows(p: *const u8) -> &'static [MIB_TCP6ROW_OWNER_PID] {
+        let t = unsafe { &*p.cast::<MIB_TCP6TABLE_OWNER_PID>() };
+        unsafe { std::slice::from_raw_parts(t.table.as_ptr(), t.dwNumEntries as usize) }
+    }
+    unsafe fn udp4_rows(p: *const u8) -> &'static [MIB_UDPROW_OWNER_PID] {
+        let t = unsafe { &*p.cast::<MIB_UDPTABLE_OWNER_PID>() };
+        unsafe { std::slice::from_raw_parts(t.table.as_ptr(), t.dwNumEntries as usize) }
+    }
+    unsafe fn udp6_rows(p: *const u8) -> &'static [MIB_UDP6ROW_OWNER_PID] {
+        let t = unsafe { &*p.cast::<MIB_UDP6TABLE_OWNER_PID>() };
+        unsafe { std::slice::from_raw_parts(t.table.as_ptr(), t.dwNumEntries as usize) }
+    }
+
+    out.extend(read_port_table("TCP", AF_INET, tcp4, tcp4_rows, |r| (r.dwLocalPort, r.dwOwningPid)));
+    out.extend(read_port_table("TCP", AF_INET6, tcp6, tcp6_rows, |r| (r.dwLocalPort, r.dwOwningPid)));
+    out.extend(read_port_table("UDP", AF_INET, udp4, udp4_rows, |r| (r.dwLocalPort, r.dwOwningPid)));
+    out.extend(read_port_table("UDP", AF_INET6, udp6, udp6_rows, |r| (r.dwLocalPort, r.dwOwningPid)));
+    out.sort_unstable_by_key(|e| (e.port, e.proto, e.pid));
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_shell_cmdline;

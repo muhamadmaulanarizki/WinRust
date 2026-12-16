@@ -331,7 +331,7 @@ unsafe fn refresh(h: HWND) {
     let mods = st(|s| s.mods.clone());
     let scripts: Vec<_> = st(|s| s.scripts.iter().map(|x| x.2.clone()).collect());
     std::thread::spawn(move || {
-        let mut res = quick::answers(&q, &mods, winrust_common::proc::list);
+        let mut res = quick::answers_with(&q, &mods, winrust_common::proc::list, winrust_common::proc::listening_ports, clip_history);
         res.extend(mods_rt::search_rows(&q, &scripts));
         res.extend(ask(&q));
         if QUERY_SEQ.load(SeqCst) == seq {
@@ -601,6 +601,28 @@ unsafe fn get_clip() -> String {
     }
     CloseClipboard();
     s
+}
+
+static CLIP_HIST: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+unsafe fn record_clip() {
+    let text = unsafe { get_clip() };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || text.len() > 32 * 1024 {
+        return;
+    }
+    let mut hist = CLIP_HIST.lock().unwrap();
+    if let Some(pos) = hist.iter().position(|x| x == &text) {
+        hist.remove(pos);
+    }
+    hist.push_front(text);
+    while hist.len() > 25 {
+        hist.pop_back();
+    }
+}
+
+fn clip_history() -> Vec<String> {
+    CLIP_HIST.lock().unwrap().iter().cloned().collect()
 }
 
 unsafe fn set_clip(text: &str) {
@@ -973,6 +995,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         0x031D => {
+            record_clip();
             mods_rt::clipboard_changed(); // WM_CLIPBOARDUPDATE: a mod listens to `on clipboard`
             0
         }

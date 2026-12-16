@@ -219,6 +219,12 @@ fn proc_row(d: &Data, key: String, depth: u8, name: String, members: &[&Proc], e
         ""
     };
     let etw = d.etw.is_some();
+    let mut tip = tip_for(members, members.len() > 1);
+    let port_line = ports_tip(d, &members.iter().map(|p| p.pid).collect::<Vec<_>>());
+    if !port_line.is_empty() {
+        if !tip.is_empty() { tip.push('\n'); }
+        tip.push_str(&port_line);
+    }
     Row {
         key,
         depth,
@@ -229,9 +235,25 @@ fn proc_row(d: &Data, key: String, depth: u8, name: String, members: &[&Proc], e
         heat: vec![None, None, Some((cpu as f64, 40.0)), Some((mem as f64, 1.5e9)), Some((disk, 5e6)), Some((net, 5e6)), Some((gpu as f64, 40.0)), None],
         sortv: vec![f64::NAN, f64::NAN, cpu as f64, mem as f64, disk, net, gpu as f64, sev as f64],
         sev,
-        tip: tip_for(members, members.len() > 1),
+        tip,
         pids: members.iter().map(|p| p.pid).collect(),
         aux: String::new(),
+    }
+}
+
+fn ports_tip(d: &Data, pids: &[u32]) -> String {
+    let mut items: Vec<String> = pids
+        .iter()
+        .filter_map(|pid| d.ports.get(pid))
+        .flatten()
+        .map(|e| format!("{} :{}", e.proto, e.port))
+        .collect();
+    items.sort_unstable();
+    items.dedup();
+    if items.is_empty() {
+        String::new()
+    } else {
+        format!("Ports: {}", items.into_iter().take(6).collect::<Vec<_>>().join(", "))
     }
 }
 
@@ -243,7 +265,15 @@ pub struct BuildCtx<'a> {
 }
 
 fn matches(d: &Data, p: &Proc, q: &str) -> bool {
-    p.name.to_lowercase().contains(q)
+    let port_match = q
+        .strip_prefix("port:")
+        .or_else(|| q.strip_prefix(':'))
+        .map(str::trim)
+        .or_else(|| q.chars().all(|c| c.is_ascii_digit()).then_some(q))
+        .and_then(|s| s.parse::<u16>().ok())
+        .is_some_and(|port| d.ports.get(&p.pid).is_some_and(|list| list.iter().any(|e| e.port == port)));
+    port_match
+        || p.name.to_lowercase().contains(q)
         || p.pid.to_string() == q
         || friendly(d, p).to_lowercase().contains(q)
         || p.exe.as_deref().and_then(|e| d.res.get(e)).is_some_and(|r| r.company.to_lowercase().contains(q))
@@ -314,6 +344,7 @@ pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
                 sortv: vec![f64::NAN, p.pid as f64, f64::NAN, p.cpu as f64, p.mem as f64, p.commit as f64, p.disk, f64::NAN],
                 pids: vec![p.pid],
                 heat: vec![None; 8],
+                tip: ports_tip(d, &[p.pid]),
                 ..Default::default()
             })
             .collect(),

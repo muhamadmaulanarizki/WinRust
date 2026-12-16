@@ -676,9 +676,9 @@ impl App {
                 let show = match ui.page {
                     Page::Processes => {
                         let last = lay.col_x.len() - 2;
-                        x >= lay.col_x[last] && x < lay.col_x[last + 1]
+                        (x >= lay.col_x[last] && x < lay.col_x[last + 1]) || (x >= lay.col_x[0] && x < lay.col_x[1])
                     }
-                    Page::Boost | Page::Startup => true,
+                    Page::Boost | Page::Startup | Page::Details => true,
                     _ => false,
                 };
                 if show && let Some(r) = ui.rows.get(i) && !r.tip.is_empty() {

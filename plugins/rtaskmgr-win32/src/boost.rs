@@ -529,8 +529,38 @@ const TRIM_SKIP: &[&str] = &[
     "rust-explorer.exe", "rtaskmgr-win32.exe", "rs-launcher.exe", "rs.exe",
 ];
 
+const DEV_TRIM_KEEP: &[&str] = &[
+    "code.exe", "cursor.exe", "windsurf.exe", "devenv.exe", "rust-analyzer.exe",
+    "cargo.exe", "rustc.exe", "windowsterminal.exe", "wt.exe", "powershell.exe",
+    "pwsh.exe", "cmd.exe", "conhost.exe", "wsl.exe", "wslhost.exe", "antigravity.exe",
+];
+
+fn parse_trim_keep(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn load_trim_keep() -> Vec<String> {
+    let p = PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join(r"WinRust\rtaskmgr-trim-keep.txt");
+    std::fs::read_to_string(p).map(|t| parse_trim_keep(&t)).unwrap_or_default()
+}
+
+fn is_trimmable_idle_with_keep(name_lower: &str, pid: u32, fg_pid: u32, self_pid: u32, ws_bytes: u64, keep: &[String]) -> bool {
+    pid > 4
+        && pid != fg_pid
+        && pid != self_pid
+        && ws_bytes >= (16 << 20)
+        && !TRIM_SKIP.contains(&name_lower)
+        && !DEV_TRIM_KEEP.contains(&name_lower)
+        && !keep.iter().any(|k| k == name_lower)
+}
+
+#[cfg(test)]
 fn is_trimmable_idle(name_lower: &str, pid: u32, fg_pid: u32, self_pid: u32, ws_bytes: u64) -> bool {
-    pid > 4 && pid != fg_pid && pid != self_pid && ws_bytes >= (16 << 20) && !TRIM_SKIP.contains(&name_lower)
+    is_trimmable_idle_with_keep(name_lower, pid, fg_pid, self_pid, ws_bytes, &[])
 }
 
 fn trim_idle_now() -> Result<String, String> {
@@ -538,12 +568,13 @@ fn trim_idle_now() -> Result<String, String> {
     let Ok(mut s) = System::new() else { return Err("sysinfo".into()) };
     s.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_memory());
     let (fg, me) = (sys::foreground_pid(), std::process::id());
+    let keep = load_trim_keep();
     let mut trimmed = 0usize;
     let mut pids = vec![];
     for (pid, p) in s.processes() {
         let u = pid.as_u32();
         let name = p.name().to_string_lossy().to_lowercase();
-        if is_trimmable_idle(&name, u, fg, me, p.memory()) && sys::trim_ws(u) {
+        if is_trimmable_idle_with_keep(&name, u, fg, me, p.memory(), &keep) && sys::trim_ws(u) {
             trimmed += 1;
             pids.push((*pid, p.memory()));
         }
@@ -618,6 +649,9 @@ mod tests {
         assert!(!is_trimmable_idle("dwm.exe", 120, 500, 999, 128 << 20));
         assert!(!is_trimmable_idle("chrome.exe", 120, 500, 999, 4 << 20));
         assert!(is_trimmable_idle("msedgewebview2.exe", 120, 500, 999, 64 << 20));
+        assert!(!is_trimmable_idle("code.exe", 120, 500, 999, 128 << 20));
+        let custom = parse_trim_keep("# keep obs\nOBS64.exe\n");
+        assert!(!is_trimmable_idle_with_keep("obs64.exe", 120, 500, 999, 128 << 20, &custom));
     }
 
     #[test]
