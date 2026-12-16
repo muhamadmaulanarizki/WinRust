@@ -737,6 +737,48 @@ pub fn start_toggle(path: &str) {
 static EXE_GEN: AtomicU64 = AtomicU64::new(0);
 static LOOSE_WORK: OnceLock<(Mutex<Option<(u64, String, isize)>>, Condvar)> = OnceLock::new();
 
+/// Paths that mirror an already-installed system/Store binary or temporary setup file and should not flood Start search.
+fn skip_loose_exe(path_lower: &str, name_lower: &str) -> bool {
+    name_lower.is_empty()
+        || name_lower.contains("uninstall")
+        || [
+            r"\windows\winsxs\",
+            r"\windows\servicing\",
+            r"\windows\syswow64\",
+            r"\windows\installer\",
+            r"\windows\softwaredistribution\",
+            r"\program files\windowsapps\",
+            r"\appdata\local\microsoft\windowsapps\",
+            r"\appdata\local\temp\",
+            r"\$recycle.bin\",
+        ]
+        .iter()
+        .any(|dir| path_lower.contains(dir))
+}
+
+fn merge_loose_exes(apps: &mut Vec<AppEntry>, found: &[String]) -> bool {
+    apps.retain(|a| !a.loose);
+    let mut added = 0usize;
+    for line in found.iter().filter(|l| l.len() >= 4 && l[l.len() - 4..].eq_ignore_ascii_case(".exe")) {
+        if added >= 12 {
+            break;
+        }
+        let name = std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let name_lower = name.to_lowercase();
+        let path_lower = line.to_lowercase();
+        if skip_loose_exe(&path_lower, &name_lower) {
+            continue;
+        }
+        let w = wide(line);
+        if apps.iter().any(|a| !a.is_group && (a.path == w || a.lower == name_lower)) {
+            continue;
+        }
+        apps.push(AppEntry::new(name, w, true));
+        added += 1;
+    }
+    added > 0
+}
+
 fn loose_worker() -> &'static (Mutex<Option<(u64, String, isize)>>, Condvar) {
     LOOSE_WORK.get_or_init(|| {
         let pair = (Mutex::new(None), Condvar::new());
@@ -773,19 +815,10 @@ fn loose_worker() -> &'static (Mutex<Option<(u64, String, isize)>>, Condvar) {
                 if EXE_GEN.load(Relaxed) != gen_ {
                     continue;
                 }
-                let mut apps = APPS.lock().unwrap();
-                apps.retain(|a| !a.loose);
-                let mut added = false;
-                for line in found.iter().filter(|l| l.len() >= 4 && l[l.len() - 4..].eq_ignore_ascii_case(".exe")).take(12) {
-                    let w = wide(line);
-                    if apps.iter().any(|a| a.path == w) {
-                        continue;
-                    }
-                    let name = std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
-                    apps.push(AppEntry::new(name, w, true));
-                    added = true;
-                }
-                drop(apps);
+                let added = {
+                    let mut apps = APPS.lock().unwrap();
+                    merge_loose_exes(&mut apps, &found)
+                };
                 if added {
                     APPS_GEN.fetch_add(1, Release);
                     if START_HW.load(Relaxed) == hw {
@@ -3582,6 +3615,31 @@ mod tests {
         assert_eq!(score("calculator", "xyz"), None);
         assert_eq!(score("calculator", ""), None);
         assert_eq!(score("v", "v"), Some(0)); // one-letter initials do not count, the prefix does
+    }
+
+    #[test]
+    fn loose_exes_deduplicate_by_name_and_skip_system_copies() {
+        use super::{merge_loose_exes, AppEntry};
+        use crate::wide;
+        let mut apps = vec![
+            AppEntry::new("Notepad".into(), wide(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Notepad.lnk"), false),
+            AppEntry::new("Notepad++".into(), wide(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Notepad++.lnk"), false),
+        ];
+        let found = vec![
+            r"C:\Windows\notepad.exe".into(),
+            r"C:\Windows\System32\notepad.exe".into(),
+            r"C:\Windows\SysWOW64\notepad.exe".into(),
+            r"C:\Windows\WinSxS\amd64_microsoft-windows-notepad\notepad.exe".into(),
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11\Notepad\Notepad.exe".into(),
+            r"C:\Program Files\Notepad++\notepad++.exe".into(),
+            r"C:\Program Files\Notepad++\uninstall.exe".into(),
+            r"C:\Games\loliland.exe".into(),
+            r"D:\Backup\loliland.exe".into(),
+        ];
+        assert!(merge_loose_exes(&mut apps, &found));
+        let names: Vec<&str> = apps.iter().map(|a| a.lower.as_str()).collect();
+        assert_eq!(names, ["notepad", "notepad++", "loliland"]);
+        assert!(!merge_loose_exes(&mut apps, &[r"C:\Users\u\AppData\Local\Temp\notetool.exe".into()]));
     }
 }
 
