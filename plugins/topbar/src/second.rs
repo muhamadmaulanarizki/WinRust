@@ -111,7 +111,7 @@ pub(crate) unsafe fn update(main: HWND) {
     if list.is_empty() {
         return;
     }
-    let covered = fg_covers(main).map(|m| [m.left, m.top, m.right, m.bottom]);
+    let covered = fullscreen_monitors(main);
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
     for (w, m) in list {
@@ -119,7 +119,12 @@ pub(crate) unsafe fn update(main: HWND) {
         let b = bar_rect(m, height_for(mon_scale(w)), at_top());
         let edge = if at_top() { pt.y == m[1] } else { pt.y == m[3] - 1 };
         let over = pt.x >= b[0] && pt.x < b[2] && (edge || (shown && pt.y >= b[1] && pt.y < b[3]));
-        let show = covered != Some(m) && (!i18n::style::autohide() || over || fly::any_open());
+        let hides = match i18n::style::autohide_mode() {
+            i18n::style::AutoHide::Always => true,
+            i18n::style::AutoHide::Smart => front_covers(w, b),
+            i18n::style::AutoHide::Off => false,
+        };
+        let show = !covered.contains(&m) && (!hides || over || fly::any_open());
         if show != shown {
             if show {
                 SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -211,12 +216,30 @@ fn tray_x(s: f32, width: i32, n: usize, k: usize) -> i32 {
     width - clock_w(s) - (n as i32 + 1 - k as i32) * sv(s, TRAY_W)
 }
 
+fn tray_icon_bounds(s: f32, client: RECT, count: usize, slot: usize) -> RECT {
+    let size = sv(s, 16);
+    let left = tray_x(s, client.right, count, slot + 1) + (sv(s, TRAY_W) - size) / 2;
+    let top = client.bottom / 2 - size / 2;
+    RECT { left, top, right: left + size, bottom: top + size }
+}
+
+pub(super) unsafe fn tray_icon_rects(index: usize) -> Vec<(HWND, RECT)> {
+    bars().into_iter().filter_map(|(window, _)| {
+        if IsWindowVisible(window) == 0 { return None; }
+        let shown = icons(window);
+        let slot = shown.iter().position(|&i| i == index)?;
+        let mut client = RECT::default();
+        (GetClientRect(window, &mut client) != 0)
+            .then_some((window, tray_icon_bounds(mon_scale(window), client, shown.len(), slot)))
+    }).collect()
+}
+
 unsafe fn choose(hwnd: HWND) {
     let monitor = monitor_of(hwnd);
     let keys = kept(&kept_file(), monitor);
     let all: Vec<(String, String)> = TAPPS.with_borrow(|t| t.iter().filter(|x| !x.hidden).map(|x| (x.key.clone(), x.tip.lines().next().unwrap_or("").trim().to_string())).collect());
     let items = all.iter().map(|(key, tip)| fly::MItem::new(if tip.is_empty() { key.clone() } else { tip.clone() }).on(keys.contains(key))).collect();
-    let head = (null_mut(), "\u{E7F4}", t!("Значки на этом мониторе", "Icons on this monitor", ja: "このモニターのアイコン", pt: "Ícones neste monitor", zh: "此显示器上的图标").to_string(), t!("Нажмите, чтобы показать или убрать", "Click to show or hide", ja: "クリックで表示 / 非表示", pt: "Clique para mostrar ou ocultar", zh: "点击显示或隐藏").to_string());
+    let head = (null_mut(), "\u{E7F4}", t!("Значки на этом мониторе", "Icons on this monitor", ja: "このモニターのアイコン", pt: "Ícones neste monitor", zh: "此显示器上的图标", es: "Iconos en este monitor", de: "Symbole auf diesem Monitor", fr: "Icônes sur cet écran", tr: "Bu ekrandaki simgeler", tw: "此顯示器上的圖示").to_string(), t!("Нажмите, чтобы показать или убрать", "Click to show or hide", ja: "クリックで表示 / 非表示", pt: "Clique para mostrar ou ocultar", zh: "点击显示或隐藏", es: "Haz clic para mostrar u ocultar", de: "Klicken zum Ein- oder Ausblenden", fr: "Cliquez pour afficher ou masquer", tr: "Göstermek veya gizlemek için tıkla", tw: "按一下以顯示或隱藏").to_string());
     let mut b: RECT = zeroed();
     GetWindowRect(hwnd, &mut b);
     fly::menu((b.left + b.right) / 2, Some(head), items, move |i| {
@@ -250,6 +273,38 @@ unsafe fn geometry(s: f32, width: i32, n: i32, n_icons: usize) -> (i32, i32, i32
     (x0, bw, n)
 }
 
+unsafe fn slots(s: f32, width: i32, list: &[usize], n_icons: usize) -> Vec<(i32, i32)> {
+    let gap = sv(s, 4);
+    if !crate::uncombine() {
+        let (x0, bw, _) = geometry(s, width, list.len() as i32, n_icons);
+        return (0..list.len()).map(|slot| (x0 + slot as i32 * (bw + gap), bw)).collect();
+    }
+    let own = crate::opt(crate::Opt::OwnMonitor) != 0;
+    let labeled: Vec<bool> = BTNS.with_borrow(|btns| {
+        list.iter()
+            .map(|&i| i > 0 && btns.get(i).is_some_and(|b| !(own && b.mon == 0) && !b.wins.is_empty()))
+            .collect()
+    });
+    let tray = (n_icons + 1) as i32 * sv(s, TRAY_W);
+    let side = clock_w(s) + tray;
+    let labeled_n = labeled.iter().filter(|&&on| on).count() as i32;
+    let compact_n = labeled.len() as i32 - labeled_n;
+    let avail = (width - side - 2 * gap).max(1);
+    let (bw, lw) = crate::compute_widths(avail, gap, compact_n, labeled_n, sv(s, 15), sv(s, 44), sv(s, 160));
+    let row_w = compact_n * bw + labeled_n * lw + (labeled.len() as i32 - 1).max(0) * gap;
+    let right_limit = width - side - gap - row_w;
+    let mut cur = if i18n::style::align_left() { gap } else { ((width - row_w) / 2).min(right_limit).max(gap) };
+    labeled
+        .into_iter()
+        .map(|on| {
+            let w_i = if on { lw } else { bw };
+            let out = (cur, w_i);
+            cur += w_i + gap;
+            out
+        })
+        .collect()
+}
+
 /// CLOCK, CHEV, TAPP + the icon's place on this bar, a button index (0 = Start) or NONE.
 unsafe fn hit(w: HWND, x: i32) -> i32 {
     hit_with_cx(w, x).0
@@ -271,15 +326,7 @@ unsafe fn hit_with_cx(w: HWND, x: i32) -> (i32, i32) {
         return (id, tx0 + k as i32 * tw + tw / 2);
     }
     let list = shown(w);
-    let (x0, bw, n) = geometry(s, r.right, list.len() as i32, n_icons);
-    let gap = sv(s, 4);
-    let (d, step) = (x - x0, bw + gap);
-    if d < 0 || d % step >= bw || d / step >= n || x + bw > tx0 {
-        (NONE, x)
-    } else {
-        let slot = d / step;
-        (list[slot as usize] as i32, x0 + slot * step + bw / 2)
-    }
+    slots(s, r.right, &list, n_icons).iter().enumerate().find(|&(_, &(sx, sw))| x >= sx && x < sx + sw).map_or((NONE, x), |(idx, &(sx, sw))| (list[idx] as i32, sx + sw / 2))
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -288,7 +335,9 @@ unsafe fn paint(hwnd: HWND) {
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
     let s = mon_scale(hwnd);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
+    let alpha = bar_alpha();
+    let dc = CreateCompatibleDC(wdc);
+    let (bmp, bits) = back_buffer(wdc, cr.right, cr.bottom, alpha < 255);
     let old = SelectObject(dc, bmp);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, _, f_bold] = bar_fonts_for(s);
@@ -296,24 +345,22 @@ unsafe fn paint(hwnd: HWND) {
     fill(dc, cr, pal().bg, 0);
     let edge = if at_top() { cr.bottom - 1 } else { 0 };
     fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
+    let bg = background(bits, cr.right, cr.bottom);
 
     let (top, bot) = (sv(s, 4), cr.bottom - sv(s, 4));
     let mid = (top + bot) / 2;
     let hot = if HOT.get().0 == hwnd { HOT.get().1 } else { NONE };
     let fg = GetForegroundWindow();
     let kept = icons(hwnd);
-    let tx0 = tray_x(s, cr.right, kept.len(), 0);
     let list = shown(hwnd);
-    let (x0, bw, _) = geometry(s, cr.right, list.len() as i32, kept.len());
+    let slots = slots(s, cr.right, &list, kept.len());
     BTNS.with_borrow(|btns| {
         for (slot, &i) in list.iter().enumerate() {
             let Some(b) = btns.get(i) else { continue };
-            let x = x0 + slot as i32 * (bw + sv(s, 4));
-            if x + bw > tx0 {
-                break;
-            }
+            let (x, bw) = slots[slot];
             let r = RECT { left: x, top, right: x + bw, bottom: bot };
             let away = crate::opt(crate::Opt::OwnMonitor) != 0 && b.mon == 0;
+            let labeled = crate::uncombine() && i > 0 && !away && !b.wins.is_empty() && bw > sv(s, 60);
             let act = !away && b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w)));
             if att {
@@ -322,6 +369,8 @@ unsafe fn paint(hwnd: HWND) {
                 fill(dc, r, mix(pal().active, pal().accent, 0.12), sv(s, 8));
             } else if hot == i as i32 {
                 fill(dc, r, pal().hover, sv(s, 8));
+            } else if labeled {
+                fill(dc, r, mix(pal().bg, pal().text, 0.05), sv(s, 8));
             }
             if i == 0 {
                 let (t, g, cx) = (sv(s, 8), sv(s, 1).max(1), (r.left + r.right) / 2);
@@ -336,13 +385,27 @@ unsafe fn paint(hwnd: HWND) {
                 None => b.icon,
             };
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
-            let isz = sv(s, (24.0 * i18n::style::icon_size() as f32 / 100.0).round() as i32).max(1).min(bw - sv(s, 6));
-            if !ic.is_null() {
-                DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sv(s, 2), ic, isz, isz, 0, null_mut(), DI_NORMAL);
-            }
-            if !away && !b.wins.is_empty() {
-                let pw = if act { sv(s, 18) } else { sv(s, 6) };
-                fill(dc, RECT { left: x + (bw - pw) / 2, top: bot - sv(s, 4), right: x + (bw + pw) / 2, bottom: bot - sv(s, 1) }, if act || att { pal().accent } else { pal().dim }, sv(s, 3));
+            if labeled {
+                let isz = sv(s, icon_px().min(labeled_icon_cap()).max(1)).min((bot - top - sv(s, 8)).max(sv(s, 12)));
+                let ix = x + sv(s, 8);
+                if !ic.is_null() {
+                    DrawIconEx(dc, ix, mid - isz / 2 - sv(s, 1), ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                }
+                let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
+                let tc = if act || att { pal().text } else if min { mix(pal().dim, pal().text, 0.3) } else { mix(pal().text, pal().dim, 0.15) };
+                text(dc, &b.title, RECT { left: ix + isz + sv(s, 6), top, right: x + bw - sv(s, 8), bottom: bot - sv(s, 2) }, tc, DT_LEFT);
+                let pw = if act { sv(s, 24) } else { sv(s, 8) };
+                let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
+                fill(dc, RECT { left: x + (bw - pw) / 2, top: bot - sv(s, 4), right: x + (bw + pw) / 2, bottom: bot - sv(s, 1) }, col, sv(s, 3));
+            } else {
+                let isz = sv(s, (24.0 * i18n::style::icon_size() as f32 / 100.0).round() as i32).max(1).min(bw - sv(s, 6));
+                if !ic.is_null() {
+                    DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sv(s, 2), ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                }
+                if !away && !b.wins.is_empty() {
+                    let pw = if act { sv(s, 18) } else { sv(s, 6) };
+                    fill(dc, RECT { left: x + (bw - pw) / 2, top: bot - sv(s, 4), right: x + (bw + pw) / 2, bottom: bot - sv(s, 1) }, if act || att { pal().accent } else { pal().dim }, sv(s, 3));
+                }
             }
         }
     });
@@ -361,8 +424,9 @@ unsafe fn paint(hwnd: HWND) {
             if hot == TAPP + k as i32 {
                 fill(dc, r, pal().hover, sv(s, 8));
             }
-            let isz = sv(s, 16);
-            DrawIconEx(dc, r.left + (sv(s, TRAY_W) - isz) / 2, mid - isz / 2, t[i].icon, isz, isz, 0, null_mut(), DI_NORMAL);
+            let bounds = tray_icon_bounds(s, cr, kept.len(), k);
+            let size = bounds.right - bounds.left;
+            DrawIconEx(dc, bounds.left, bounds.top, t[i].icon, size, size, 0, null_mut(), DI_NORMAL);
         }
     });
 
@@ -376,7 +440,7 @@ unsafe fn paint(hwnd: HWND) {
     SelectObject(dc, f_small);
     text(dc, &dt, RECT { top: mid - sv(s, 1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
 
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+    present(hwnd, wdc, dc, bits, &bg, cr, alpha);
     SelectObject(dc, of);
     SelectObject(dc, old);
     DeleteObject(bmp);

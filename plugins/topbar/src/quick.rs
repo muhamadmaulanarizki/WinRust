@@ -78,7 +78,9 @@ pub fn set(air: bool, on: bool) {
                 }
             }
         }
+        BUSY.store(false, Relaxed);
         refresh();
+        if air { super::fly::wifi_changed(); }
     });
 }
 
@@ -95,6 +97,7 @@ pub fn set_wifi(on: bool, fallback: impl FnOnce() + Send + 'static) {
             fallback();
         }
         refresh();
+        super::fly::wifi_changed();
     });
 }
 // ---- energy saver ----
@@ -324,7 +327,7 @@ fn session() -> Option<windows::Media::Control::GlobalSystemMediaTransportContro
     M::RequestAsync().ok()?.join().ok()?.GetCurrentSession().ok()
 }
 
-fn read_media() {
+pub(crate) fn read_media() {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as S;
     let m = session().and_then(|s| {
         let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;

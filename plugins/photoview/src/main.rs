@@ -1,9 +1,9 @@
 #![windows_subsystem = "windows"]
 // photoview [picture]   Fast picture viewer (WIC decoder, GDI window). The other pictures of the folder are one key away.
 // Left/Right, Space, Backspace, PgUp/PgDn: previous / next    Home/End: first / last    wheel: zoom    drag: pan
-// double click, F: fit <-> 100%    1: 100%    Del: to the Recycle Bin    Esc: close
+// double click, F: fit <-> 100%    1: 100%    R / Shift+R: turn right / left    Del: to the Recycle Bin    Esc: close
 // shortcuts: files sorted by plain case-insensitive name (no "2 before 10" ordering), only the shown picture is decoded
-// (no preloading of neighbours), downscaling is GDI halftone; upgrade if browsing 40 MP photos feels slow.
+// (no preloading of neighbours). Shown smaller than it is, the picture is scaled by WIC's high-quality filter, once per size.
 mod decode;
 use std::{
     cell::RefCell,
@@ -40,6 +40,7 @@ struct App {
     drag: Option<(i32, i32)>,
     font: isize,
     dpi: i32,
+    small: Option<(i32, i32, Vec<u8>)>, // the picture scaled down to the size it is shown at, kept until that changes
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 
@@ -66,6 +67,7 @@ fn open(hwnd: HWND, path: &Path) {
 fn load(hwnd: HWND) {
     let Some(path) = APP.with_borrow_mut(|a| {
         (a.zoom, a.off) = (None, (0.0, 0.0));
+        a.small = None;
         let p = a.files.get(a.idx).cloned();
         a.note = if p.is_some() { "...".into() } else { String::new() };
         p
@@ -102,14 +104,18 @@ fn view(a: &App, cw: f64, ch: f64) -> Option<(f64, f64, f64)> {
     Some((z, (cw - i.w as f64 * z) / 2.0 + a.off.0, (ch - i.h as f64 * z) / 2.0 + a.off.1))
 }
 
+/// File, place in the folder, size and the zoom it is shown at.
 fn title(hwnd: HWND) {
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(hwnd, &mut rc) };
     let t = APP.with_borrow(|a| match (a.files.get(a.idx), &a.img) {
         (Some(p), img) => {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let size = img.as_ref().map_or(String::new(), |i| format!("  {}x{}", i.w, i.h));
-            format!("{name}  ({}/{}){size}  - {}", a.idx + 1, a.files.len(), winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器"))
+            let zoom = view(a, rc.right as f64, rc.bottom as f64).map_or(String::new(), |(z, _, _)| format!("  {} %", (z * 100.0).round()));
+            format!("{name}  ({}/{}){size}{zoom}  - {}", a.idx + 1, a.files.len(), winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器"))
         }
-        _ => winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器").into(),
+        _ => winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器").into(),
     });
     unsafe { SetWindowTextW(hwnd, wide(&t).as_ptr()) };
 }
@@ -127,19 +133,30 @@ unsafe fn paint(hwnd: HWND) {
         let b = CreateSolidBrush(BG[2] as u32 | (BG[1] as u32) << 8 | (BG[0] as u32) << 16);
         FillRect(mem, &rc, b);
         DeleteObject(b as _);
-        APP.with_borrow(|a| {
-            if let (Some(i), Some((z, x, y))) = (&a.img, view(a, cw as f64, ch as f64)) {
+        APP.with_borrow_mut(|a| {
+            if let Some((z, x, y)) = view(a, cw as f64, ch as f64) {
+                let (iw, ih) = a.img.as_ref().map_or((1, 1), |i| (i.w, i.h));
+                let (dw, dh) = ((iw as f64 * z).round() as i32, (ih as f64 * z).round() as i32);
+                // smaller than it is: the high-quality copy for this size (made once), drawn 1:1
+                if z < 1.0 && dw > 0 && dh > 0 && a.small.as_ref().is_none_or(|s| (s.0, s.1) != (dw, dh)) {
+                    a.small = a.img.as_ref().and_then(|i| decode::scaled(i, dw, dh)).map(|p| (dw, dh, p));
+                }
+                let Some(i) = a.img.as_ref() else { return };
+                let (sw, sh, px) = match &a.small {
+                    Some((w, h, p)) if z < 1.0 && (*w, *h) == (dw, dh) => (*w, *h, p.as_slice()),
+                    _ => (i.w, i.h, i.bgra.as_slice()),
+                };
                 let mut bi: BITMAPINFO = std::mem::zeroed();
-                bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: i.w, biHeight: -i.h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
+                bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: sw, biHeight: -sh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
                 SetStretchBltMode(mem, if z < 1.0 { HALFTONE } else { COLORONCOLOR } as _);
                 SetBrushOrgEx(mem, 0, 0, null_mut());
-                StretchDIBits(mem, x as i32, y as i32, (i.w as f64 * z).round() as i32, (i.h as f64 * z).round() as i32, 0, 0, i.w, i.h, i.bgra.as_ptr() as _, &bi, DIB_RGB_COLORS, SRCCOPY);
+                StretchDIBits(mem, x as i32, y as i32, dw, dh, 0, 0, sw, sh, px.as_ptr() as _, &bi, DIB_RGB_COLORS, SRCCOPY);
             } else {
                 SelectObject(mem, a.font as _);
                 SetBkMode(mem, TRANSPARENT as _);
                 SetTextColor(mem, 0x93_8e_8e);
                 let mut r = rc;
-                let t = wide(if a.files.is_empty() { winrust_common::t!("Откройте фото этой программой или перетащите его сюда", "Open a picture with this program, or drop one here", ja: "このプログラムで画像を開くか、ここにドロップしてください", pt: "Abra uma imagem com este programa ou solte uma aqui", zh: "用它打开一张图片，或把图片拖到这里") } else { &a.note });
+                let t = wide(if a.files.is_empty() { winrust_common::t!("Откройте фото этой программой или перетащите его сюда", "Open a picture with this program, or drop one here", ja: "このプログラムで画像を開くか、ここにドロップしてください", pt: "Abra uma imagem com este programa ou solte uma aqui", zh: "用它打开一张图片，或把图片拖到这里", es: "Abre una imagen con este programa o suéltala aquí", de: "Öffnen Sie ein Bild mit diesem Programm oder ziehen Sie eines hierher", fr: "Ouvrez une image avec ce programme ou déposez-la ici", tr: "Bu programla bir resim aç veya buraya sürükle", tw: "使用此程式開啟圖片，或將圖片拖曳至此") } else { &a.note });
                 DrawTextW(mem, t.as_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
         });
@@ -190,6 +207,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_ERASEBKGND => 1,
             WM_SIZE => {
                 InvalidateRect(hwnd, null(), 0);
+                title(hwnd); // a fitted picture changes its zoom with the window
                 0
             }
             WM_DROPFILES => {
@@ -207,7 +225,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if g == GEN.load(Relaxed) {
                     APP.with_borrow_mut(|a| match r {
                         Ok(i) => (a.img, a.note) = (Some(i), String::new()),
-                        Err(e) => (a.img, a.note) = (None, winrust_common::tf!("Не удалось открыть это изображение: {}", "Cannot open this picture: {}", ja: "この画像を開けません: {}", pt: "Não foi possível abrir esta imagem: {}", zh: "无法打开这张图片：{}", e)),
+                        Err(e) => (a.img, a.note) = (None, winrust_common::tf!("Не удалось открыть это изображение: {}", "Cannot open this picture: {}", ja: "この画像を開けません: {}", pt: "Não foi possível abrir esta imagem: {}", zh: "无法打开这张图片：{}", es: "No se puede abrir esta imagen: {}", de: "Dieses Bild kann nicht geöffnet werden: {}", fr: "Impossible d’ouvrir cette image : {}", tr: "Bu resim açılamadı: {}", tw: "無法開啟此圖片：{}", e)),
                     });
                     InvalidateRect(hwnd, null(), 0);
                     title(hwnd);
@@ -229,6 +247,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 });
                 InvalidateRect(hwnd, null(), 0);
+                title(hwnd);
                 0
             }
             WM_LBUTTONDOWN => {
@@ -261,6 +280,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_LBUTTONDBLCLK => {
                 APP.with_borrow_mut(|a| (a.zoom, a.off) = (a.zoom.is_none().then_some(1.0), (0.0, 0.0)));
                 InvalidateRect(hwnd, null(), 0);
+                title(hwnd);
                 0
             }
             WM_KEYDOWN => {
@@ -273,9 +293,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     VK_HOME => go(hwnd, |_, _| 0),
                     VK_END => go(hwnd, |_, n| n.saturating_sub(1)),
                     VK_DELETE => delete_current(hwnd),
+                    0x52 => {
+                        // R: a quarter turn right (Shift: left); the view fits again
+                        let cw = GetKeyState(VK_SHIFT as i32) >= 0;
+                        APP.with_borrow_mut(|a| {
+                            if let Some(i) = a.img.as_ref() {
+                                a.img = Some(decode::turned(i, cw));
+                                (a.zoom, a.off, a.small) = (None, (0.0, 0.0), None);
+                            }
+                        });
+                        InvalidateRect(hwnd, null(), 0);
+                        title(hwnd);
+                    }
                     k if k == b'1' as u16 || k == b'F' as u16 || k == b'0' as u16 => {
                         APP.with_borrow_mut(|a| (a.zoom, a.off) = (if k == b'1' as u16 { Some(1.0) } else { None }, (0.0, 0.0)));
                         InvalidateRect(hwnd, null(), 0);
+                        title(hwnd);
                     }
                     _ => {}
                 }
@@ -297,7 +330,7 @@ fn main() {
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustPhoto"));
         let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: null_mut(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, null_mut(), null_mut(), inst, null());
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, null_mut(), null_mut(), inst, null());
         if let Some(p) = std::env::args_os().nth(1) {
             open(hwnd, Path::new(&p));
         }

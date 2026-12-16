@@ -370,12 +370,19 @@ fn tail(drive: char, sh: &Mutex<Shared>) {
     }
 }
 
+fn next_backoff(cur_secs: u64, ran: Duration) -> u64 {
+    if ran >= Duration::from_secs(60) { 15 } else { (cur_secs * 2).min(120) }
+}
+
 /// Keeps the index current for as long as the process lives: follow the journal, and when that is no
 /// longer possible (journal wrapped past us, recreated, volume remounted) index from scratch and go on.
 fn maintain(drive: char, sh: Arc<Mutex<Shared>>) {
+    let mut backoff = 15u64;
     loop {
+        let t0 = Instant::now();
         tail(drive, &sh);
-        thread::sleep(Duration::from_secs(10)); // never spin if the failure is persistent
+        backoff = next_backoff(backoff, t0.elapsed());
+        thread::sleep(Duration::from_secs(backoff)); // never spin or hammer a resetting disk
         loop {
             match open_volume(drive).and_then(|h| {
                 // cursor first, then scan: nothing is missed
@@ -389,8 +396,9 @@ fn maintain(drive: char, sh: Arc<Mutex<Shared>>) {
                     break;
                 }
                 Err(e) => {
-                    eprintln!("rebuild failed: {e}; retrying in 30s");
-                    thread::sleep(Duration::from_secs(30));
+                    backoff = (backoff * 2).min(120);
+                    eprintln!("rebuild failed: {e}; retrying in {backoff}s");
+                    thread::sleep(Duration::from_secs(backoff));
                 }
             }
         }
@@ -618,7 +626,8 @@ fn render(idx: &Index, drive: char, terms: &[String]) -> String {
     out
 }
 
-/// Pipe security: only SYSTEM, Administrators and `allow` (a user SID) get access. None = default (admins only).
+/// Pipe security: only SYSTEM, Administrators and `allow` (a user SID) get access. None = Windows' default for a pipe
+/// (full control for SYSTEM, Administrators and the owner; others may read but cannot send a query).
 fn pipe_security(allow: Option<&str>) -> Result<Option<SECURITY_ATTRIBUTES>, String> {
     let Some(sid) = allow else { return Ok(None) };
     let sddl: Vec<u16> = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})").encode_utf16().chain([0]).collect();
@@ -667,8 +676,9 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     });
 
     let name: Vec<u16> = pipe_name(drive).encode_utf16().chain([0]).collect();
+    // the index names every file on the drive, other users' too: it is answered on this PC only, never over the network
     let pipe = unsafe {
-        CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 16, 1 << 16, 0, sa.as_ref().map_or(ptr::null(), |s| s as *const _))
+        CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0, sa.as_ref().map_or(ptr::null(), |s| s as *const _))
     };
     if pipe == INVALID_HANDLE_VALUE {
         return Err(format!("cannot create pipe (error {}); is a server already running?", unsafe { GetLastError() }));
@@ -1060,5 +1070,18 @@ mod tests {
         let (back, _, _) = Index::read_from(&snapshot(&idx)).unwrap();
         assert!(back.is_dir(6));
         assert!(!back.is_dir(8));
+    }
+
+    #[test]
+    fn rebuild_backoff_grows_and_resets_after_stable_run() {
+        let b = next_backoff(15, Duration::from_secs(2));
+        assert_eq!(b, 30);
+        let b = next_backoff(b, Duration::from_secs(5));
+        assert_eq!(b, 60);
+        let b = next_backoff(b, Duration::from_secs(5));
+        assert_eq!(b, 120);
+        let b = next_backoff(b, Duration::from_secs(5));
+        assert_eq!(b, 120);
+        assert_eq!(next_backoff(b, Duration::from_secs(60)), 15);
     }
 }

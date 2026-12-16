@@ -63,7 +63,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 struct Tr(&'static str, &'static str, &'static str, &'static str, &'static str);
 impl Tr {
     fn get(&self) -> &'static str {
-        t!(self.0, self.1, ja: self.2, pt: self.3, zh: self.4)
+        i18n::tables::extra(self.1, t!(self.0, self.1, ja: self.2, pt: self.3, zh: self.4))
     }
 }
 
@@ -122,7 +122,7 @@ const PLUGINS: &[Plugin] = &[
         name: "wiztree",
         desc: Tr("Анализ диска: карта занятого места (treemap) по MFT за секунды. Ярлык «WinRust Disk» в меню Пуск, запускается от администратора.", "Disk analysis: a treemap of used space from the MFT in seconds. A 'WinRust Disk' shortcut in the Start menu, runs as administrator.", "ディスク分析: MFT から使用領域のツリーマップを数秒で表示します。スタート メニューに「WinRust Disk」のショートカットが作られ、管理者として実行されます。", "Análise de disco: um treemap do espaço usado, a partir da MFT, em segundos. Um atalho 'WinRust Disk' no menu Iniciar, executado como administrador.", "磁盘分析：几秒内从 MFT 画出已用空间的矩形树图。开始菜单里有「WinRust Disk」快捷方式，以管理员身份运行。"),
         warn: Tr("Ничего системного не меняется: файл в Program Files и ярлык в меню Пуск.", "Nothing in the system is changed: a file in Program Files and a Start menu shortcut.", "システムは何も変更されません: Program Files 内のファイルとスタート メニューのショートカットのみです。", "Nada no sistema é alterado: um arquivo em Program Files e um atalho no menu Iniciar.", "不更改系统里的任何东西：只在 Program Files 里放一个文件，并建一个开始菜单快捷方式。"),
-        installed: || wz_dir().join("wiztree.exe").is_file(),
+        installed: || wz_dir().join("wiztree.exe").is_file() || wz_old_install(),
         actions: Some((wz_install, wz_uninstall)),
         settings: false,
         bulk: true,
@@ -157,6 +157,16 @@ const PLUGINS: &[Plugin] = &[
         settings: false,
         bulk: false, // an extra: never part of "express" or "install everything"
         glyph: "\u{E8B7}", // folder
+    },
+    Plugin {
+        name: "wintools",
+        desc: Tr("Свои Блокнот, Калькулятор, редактор реестра, Просмотр событий, Диспетчер устройств, Управление дисками, плеер и уведомления: ярлыки «WinRust …» в меню Пуск.", "Own Notepad, Calculator, Registry Editor, Event Viewer, Device Manager, Disk Management, media player and notifications: 'WinRust ...' Start menu shortcuts.", "独自のメモ帳、電卓、レジストリ エディター、イベント ビューアー、デバイス マネージャー、ディスクの管理、メディア プレーヤー、通知: スタート メニューの「WinRust …」ショートカットです。", "Bloco de Notas, Calculadora, Editor do Registro, Visualizador de Eventos, Gerenciador de Dispositivos, Gerenciamento de Disco, player e notificações próprios: atalhos 'WinRust ...' no menu Iniciar.", "自带的记事本、计算器、注册表编辑器、事件查看器、设备管理器、磁盘管理、媒体播放器和通知：开始菜单中的「WinRust …」快捷方式。"),
+        warn: Tr("Блокнот, Калькулятор, regedit, Просмотр событий, Диспетчер устройств, Управление дисками и Windows Media Player будут ЗАМЕНЕНЫ на программы WinRust (через реестр, системные файлы не меняются). Удаление wintools всё возвращает.", "Notepad, Calculator, regedit, Event Viewer, Device Manager, Disk Management and Windows Media Player will be REPLACED by the WinRust ones (through the registry, system files stay). Uninstalling wintools brings them back.", "メモ帳、電卓、regedit、イベント ビューアー、デバイス マネージャー、ディスクの管理、Windows Media Player は WinRust のものに置き換えられます (レジストリ経由、システム ファイルは変更しません)。wintools を削除すると元に戻ります。", "Bloco de Notas, Calculadora, regedit, Visualizador de Eventos, Gerenciador de Dispositivos, Gerenciamento de Disco e Windows Media Player serão SUBSTITUÍDOS pelos do WinRust (pelo registro, os arquivos do sistema não mudam). Desinstalar o wintools restaura tudo.", "记事本、计算器、regedit、事件查看器、设备管理器、磁盘管理和 Windows Media Player 将被 WinRust 版本替换（通过注册表，系统文件不变）。卸载 wintools 即可恢复。"),
+        installed: || wt_dir().join("wintools.exe").is_file(),
+        actions: Some((wt_install, wt_uninstall)),
+        settings: false,
+        bulk: false, // new and barely tried: only on request
+        glyph: "\u{E71D}", // apps
     },
     Plugin {
         name: "debloat",

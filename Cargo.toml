@@ -1,6 +1,6 @@
 [package]
 name = "plugin-launcher"
-version = "0.8.6"
+version = "0.9.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -12,6 +12,14 @@ test = false # the embedded manifest demands admin: a test exe could not start f
 [[test]]
 name = "install-selection"
 path = "src/selection.rs"
+
+[[test]]
+name = "shell-task-priority"
+path = "tests/shell_task_priority.rs"
+
+[[test]]
+name = "install-preview"
+path = "src/cli/preview.rs"
 
 [[test]]
 name = "update-manifest"
@@ -48,6 +56,7 @@ members = [
     "plugins/debloat",
     "plugins/purge",
     "plugins/rust-settings",
+    "plugins/wintools",
     "tools/winrust-sign",
 ]
 # Stay separate projects with their own target\ and Cargo.lock, because they need panic = "unwind" (the profile below is
