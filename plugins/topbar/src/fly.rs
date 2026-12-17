@@ -1721,43 +1721,113 @@ fn menu_rows() -> (Vec<(i32, i32)>, i32) {
     (rows, y + 6)
 }
 
+fn is_usb_storage(letter: char) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    #[repr(C)]
+    struct Query {
+        property_id: u32,
+        query_type: u32,
+        additional: [u8; 1],
+    }
+    #[repr(C)]
+    struct DescHeader {
+        version: u32,
+        size: u32,
+        _rest: [u8; 20],
+        bus_type: u8,
+    }
+    unsafe {
+        let h = CreateFileW(
+            wide(&format!(r"\\.\{letter}:")).as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null_mut(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let q = Query { property_id: 0, query_type: 0, additional: [0] };
+        let mut buf = [0u8; 64];
+        let mut got = 0u32;
+        let ok = DeviceIoControl(h, 0x002D_1400, &q as *const _ as _, size_of::<Query>() as u32, buf.as_mut_ptr().cast(), buf.len() as u32, &mut got, null_mut()) != 0;
+        CloseHandle(h);
+        ok && got as usize >= size_of::<DescHeader>() && (*(buf.as_ptr() as *const DescHeader)).bus_type == 7
+    }
+}
+
+fn has_removable_hardware() -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let dt = unsafe { GetDriveTypeW(wide(&format!(r"{letter}:\")).as_ptr()) };
+        if dt == 2 || (dt == 3 && is_usb_storage(letter)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Right-click menu of an empty spot of the bar.
 pub fn context_menu(x: i32) {
-    let pu = crate::purge_installed();
-    let mut items = vec![
-        MItem::new(t!("Параметры Windows", "Windows Settings", ja: "Windows の設定", pt: "Configurações do Windows", zh: "Windows 设置", es: "Configuración de Windows", de: "Windows-Einstellungen", fr: "Paramètres Windows", tr: "Windows Ayarları", tw: "Windows 設定")).hint("Win+I"),
-        MItem::new(t!("Персонализация", "Personalization", ja: "個人用設定", pt: "Personalização", zh: "个性化", es: "Personalización", de: "Personalisierung", fr: "Personnalisation", tr: "Kişiselleştirme", tw: "個人化", ko: "개인 설정")),
-        MItem::new(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員")).hint("Ctrl+Shift+Esc").sep(),
-        MItem::new(t!("Чистильщик диска", "Disk Cleaner", ja: "ディスク クリーナー", pt: "Limpador de Disco", zh: "磁盘清理", es: "Limpiador de disco", de: "Datenträgerbereinigung", fr: "Nettoyage de disque", tr: "Disk Temizleyici", tw: "磁碟清理工具")),
-        MItem::new(t!("Безопасное извлечение устройств", "Safely remove hardware", ja: "ハードウェアの安全な取り外し", pt: "Remover hardware com segurança", zh: "安全删除硬件", es: "Quitar hardware de forma segura", de: "Hardware sicher entfernen", fr: "Retirer le périphérique en toute sécurité", tr: "Donanımı güvenle kaldır", tw: "安全地移除硬體")),
-        MItem::new(t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置", es: "Configuración de la barra", de: "Leisteneinstellungen", fr: "Paramètres de la barre", tr: "Çubuk ayarları", tw: "工作列設定", ko: "작업 표시줄 설정")),
-        MItem::new(t!("Закрыть панель", "Close the bar", ja: "バーを閉じる", pt: "Fechar a barra", zh: "关闭任务栏", es: "Cerrar la barra", de: "Leiste schließen", fr: "Fermer la barre", tr: "Çubuğu kapat", tw: "關閉工作列")).danger().sep(),
-    ];
-    // one click steps the bar through 100 / 85 / 70 / 55 / 40 %, no need to open the settings
-    let op = i18n::style::bar_opacity();
-    items.insert(6, MItem::new(tf!("Прозрачность панели: {} % (сменить)", "Bar opacity: {} % (next)", ja: "バーの不透明度: {} % (次へ)", pt: "Opacidade da barra: {} % (próxima)", zh: "任务栏不透明度：{} %（切换）", id: "Opasitas bar: {} % (ganti)", op)));
-    if pu {
-        items.insert(7, MItem::new(t!("Удалить мусор Windows (необратимо)", "Remove Windows junk (irreversible)", ja: "Windows の不要なものを削除 (元に戻せません)", pt: "Remover lixo do Windows (irreversível)", zh: "删除 Windows 垃圾文件（不可恢复）", es: "Quitar la basura de Windows (irreversible)", de: "Windows-Ballast entfernen (nicht umkehrbar)", fr: "Supprimer les éléments superflus de Windows (irréversible)", tr: "Windows kalıntılarını sil (geri alınamaz)", tw: "清除 Windows 垃圾檔案（無法復原）")).danger());
+    #[derive(Clone, Copy)]
+    enum BarAct {
+        Settings,
+        Personalize,
+        TaskMgr,
+        Cleaner,
+        Eject,
+        BarSettings,
+        Opacity,
+        Purge,
+        Close,
     }
+    let pu = crate::purge_installed();
+    let op = i18n::style::bar_opacity();
+    let mut entries = vec![
+        (MItem::new(t!("Параметры Windows", "Windows Settings", ja: "Windows の設定", pt: "Configurações do Windows", zh: "Windows 设置", es: "Configuración de Windows", de: "Windows-Einstellungen", fr: "Paramètres Windows", tr: "Windows Ayarları", tw: "Windows 設定", id: "Pengaturan Windows")).hint("Win+I"), BarAct::Settings),
+        (MItem::new(t!("Персонализация", "Personalization", ja: "個人用設定", pt: "Personalização", zh: "个性化", es: "Personalización", de: "Personalisierung", fr: "Personnalisation", tr: "Kişiselleştirme", tw: "個人化", ko: "개인 설정", id: "Personalisasi")), BarAct::Personalize),
+        (MItem::new(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員", id: "Task Manager")).hint("Ctrl+Shift+Esc").sep(), BarAct::TaskMgr),
+        (MItem::new(t!("Чистильщик диска", "Disk Cleaner", ja: "ディスク クリーナー", pt: "Limpador de Disco", zh: "磁盘清理", es: "Limpiador de disco", de: "Datenträgerbereinigung", fr: "Nettoyage de disque", tr: "Disk Temizleyici", tw: "磁碟清理工具", id: "Pembersih Disk")), BarAct::Cleaner),
+    ];
+    if has_removable_hardware() {
+        entries.push((MItem::new(t!("Безопасное извлечение устройств", "Safely remove hardware", ja: "ハードウェアの安全な取り外し", pt: "Remover hardware com segurança", zh: "安全删除硬件", es: "Quitar hardware de forma segura", de: "Hardware sicher entfernen", fr: "Retirer le périphérique en toute sécurité", tr: "Donanımı güvenle kaldır", tw: "安全地移除硬體", id: "Cabut perangkat dengan aman")), BarAct::Eject));
+    }
+    entries.push((MItem::new(t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置", es: "Configuración de la barra", de: "Leisteneinstellungen", fr: "Paramètres de la barre", tr: "Çubuk ayarları", tw: "工作列設定", ko: "작업 표시줄 설정", id: "Pengaturan bar")), BarAct::BarSettings));
+    // one click steps the bar through 100 / 85 / 70 / 55 / 40 %, no need to open the settings
+    entries.push((MItem::new(tf!("Прозрачность панели: {} % (сменить)", "Bar opacity: {} % (next)", ja: "バーの不透明度: {} % (次へ)", pt: "Opacidade da barra: {} % (próxima)", zh: "任务栏不透明度：{} %（切换）", id: "Opasitas bar: {} % (ganti)", op)), BarAct::Opacity));
+    if pu {
+        entries.push((MItem::new(t!("Удалить мусор Windows (необратимо)", "Remove Windows junk (irreversible)", ja: "Windows の不要なものを削除 (元に戻せません)", pt: "Remover lixo do Windows (irreversível)", zh: "删除 Windows 垃圾文件（不可恢复）", es: "Quitar la basura de Windows (irreversible)", de: "Windows-Ballast entfernen (nicht umkehrbar)", fr: "Supprimer les éléments superflus de Windows (irréversible)", tr: "Windows kalıntılarını sil (geri alınamaz)", tw: "清除 Windows 垃圾檔案（無法復原）", id: "Hapus bloatware Windows (permanen)")).danger(), BarAct::Purge));
+    }
+    entries.push((MItem::new(t!("Закрыть панель", "Close the bar", ja: "バーを閉じる", pt: "Fechar a barra", zh: "关闭任务栏", es: "Cerrar la barra", de: "Leiste schließen", fr: "Fermer la barre", tr: "Çubuğu kapat", tw: "關閉工作列", id: "Tutup bar")).danger().sep(), BarAct::Close));
+
+    let (items, acts): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
     menu(x, None, items, move |i| unsafe {
-        let i = if pu && i == 7 { 99 } else { i };
-        match i {
-            6 => {
+        match acts.get(i).copied() {
+            Some(BarAct::Opacity) => {
                 let steps = [100u8, 85, 70, 55, 40];
                 let next = steps.iter().position(|&v| v == op).map_or(0, |k| (k + 1) % steps.len());
                 i18n::style::set_bar_opacity(steps[next]);
                 crate::settings::relook(false);
             }
-            0 => open(&wide("ms-settings:")),
-            1 => open(&wide("ms-settings:personalization")),
+            Some(BarAct::Settings) => open(&wide("ms-settings:")),
+            Some(BarAct::Personalize) => open(&wide("ms-settings:personalization")),
             // with rtaskmgr-win32 installed this is our task manager; a full path because explorer.exe does not search PATH
-            2 => open(&wide(&format!(r"{}\System32\taskmgr.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())))),
-            3 => open_cleaner(),
-            99 => crate::open_purge(),
+            Some(BarAct::TaskMgr) => open(&wide(&format!(r"{}\System32\taskmgr.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())))),
+            Some(BarAct::Cleaner) => open_cleaner(),
+            Some(BarAct::Purge) => crate::open_purge(),
             // Explorer's tray icon is gone with its taskbar; this is the dialog behind it (#303)
-            4 => _ = Command::new("rundll32.exe").args(["shell32.dll,Control_RunDLL", "hotplug.dll"]).spawn(),
-            5 => crate::bar_settings(),
-            _ => crate::close_bar(), // quits the bar, brings the Windows taskbar back
+            Some(BarAct::Eject) => _ = Command::new("rundll32.exe").args(["shell32.dll,Control_RunDLL", "hotplug.dll"]).spawn(),
+            Some(BarAct::BarSettings) => crate::bar_settings(),
+            Some(BarAct::Close) | None => crate::close_bar(), // quits the bar, brings the Windows taskbar back
         }
     });
 }
