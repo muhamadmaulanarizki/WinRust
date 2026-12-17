@@ -10,10 +10,20 @@ use windows_sys::Win32::{
 };
 
 const WM_IMAGE: u32 = WM_APP + 20; // worker -> list: wp = which hover asked, lp = HBITMAP
+const WM_QUICKLOOK: u32 = WM_APP + 21; // worker -> list: wp = ql seq, lp = Box<QuickData>
 const SIZE: i32 = 400;
+const QL_SIZE: i32 = 520;
 
 static LATEST: AtomicUsize = AtomicUsize::new(0);
+static QL_LATEST: AtomicUsize = AtomicUsize::new(0);
 static PREVIEW_TX: OnceLock<mpsc::Sender<(usize, usize, PathBuf)>> = OnceLock::new();
+
+struct QuickData {
+    title: String,
+    meta: String,
+    body: String,
+    bmp: isize,
+}
 
 fn should_decode(asked: usize, latest: &AtomicUsize) -> bool {
     asked == latest.load(Relaxed)
@@ -24,6 +34,262 @@ thread_local! {
     static ROW: Cell<isize> = const { Cell::new(-1) }; // the row being previewed
     static ASKED: Cell<usize> = const { Cell::new(0) }; // counts requests: a late picture of an earlier one is dropped
     static BMP: Cell<isize> = const { Cell::new(0) };
+    static QL_POPUP: Cell<isize> = const { Cell::new(0) };
+    static QL_ASKED: Cell<usize> = const { Cell::new(0) };
+    static QL_DATA: std::cell::RefCell<Option<QuickData>> = const { std::cell::RefCell::new(None) };
+}
+
+fn is_text_file(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        [
+            "txt", "md", "rs", "toml", "json", "yaml", "yml", "xml", "html", "htm", "css", "js", "ts", "tsx", "jsx",
+            "py", "c", "cpp", "h", "hpp", "java", "go", "php", "rb", "ini", "cfg", "conf", "log", "ps1", "bat", "cmd",
+            "sh", "rhai", "sql", "csv", "gitignore", "env",
+        ]
+        .contains(&e.to_ascii_lowercase().as_str())
+    })
+}
+
+fn read_text_preview(p: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut f = fs::File::open(p).ok()?;
+    let mut buf = [0u8; 16 * 1024];
+    let n = f.read(&mut buf).ok()?;
+    let slice = &buf[..n];
+    if slice.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(slice);
+    let mut lines = Vec::new();
+    for line in text.lines().take(32) {
+        let clipped: String = if line.chars().count() > 110 {
+            format!("{}…", line.chars().take(109).collect::<String>())
+        } else {
+            line.to_string()
+        };
+        lines.push(clipped);
+    }
+    if n == buf.len() {
+        lines.push("…".into());
+    }
+    Some(lines.join("\r\n"))
+}
+
+fn fmt_bytes(b: u64) -> String {
+    if b < 1024 {
+        format!("{b} B")
+    } else if b < 1024 * 1024 {
+        format!("{:.1} KB", b as f64 / 1024.0)
+    } else if b < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+unsafe fn ql_visible() -> bool {
+    let p = QL_POPUP.get() as HWND;
+    !p.is_null() && IsWindowVisible(p) != 0
+}
+
+unsafe fn ql_hide() {
+    let next = QL_ASKED.get().wrapping_add(1);
+    QL_ASKED.set(next);
+    QL_LATEST.store(next, Relaxed);
+    if QL_POPUP.get() != 0 {
+        ShowWindow(QL_POPUP.get() as HWND, SW_HIDE);
+    }
+    if let Some(old) = QL_DATA.take()
+        && old.bmp != 0
+    {
+        DeleteObject(old.bmp as _);
+    }
+}
+
+unsafe fn quick_look_toggle(list: HWND) {
+    if ql_visible() {
+        ql_hide();
+        return;
+    }
+    hide();
+    let idx = SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+    if idx < 0 {
+        return;
+    }
+    let path = super::ST.with(|c| {
+        c.try_borrow()
+            .ok()
+            .and_then(|st| st.rows.get(idx as usize).filter(|r| !r.hdr).map(|r| st.dir.join(&r.name)))
+    });
+    let Some(path) = path else { return };
+    let next = QL_ASKED.get().wrapping_add(1);
+    QL_ASKED.set(next);
+    QL_LATEST.store(next, Relaxed);
+    let to = list as usize;
+    std::thread::spawn(move || {
+        if !should_decode(next, &QL_LATEST) {
+            return;
+        }
+        let title = path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+        let meta = match fs::metadata(&path) {
+            Ok(m) if m.is_dir() => {
+                let count = fs::read_dir(&path).map(|d| d.count()).unwrap_or(0);
+                format!("Folder · {count} items")
+            }
+            Ok(m) => {
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("file").to_uppercase();
+                format!("{ext} · {}", fmt_bytes(m.len()))
+            }
+            Err(_) => String::new(),
+        };
+        let bmp = if is_media(&path) && local_file(&path) {
+            super::sh::image(&path, QL_SIZE).unwrap_or(0)
+        } else {
+            0
+        };
+        let body = if bmp != 0 {
+            String::new()
+        } else if path.is_dir() {
+            fs::read_dir(&path)
+                .ok()
+                .map(|rd| {
+                    rd.flatten()
+                        .take(20)
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("\r\n")
+                })
+                .unwrap_or_default()
+        } else if is_text_file(&path) && local_file(&path) {
+            read_text_preview(&path).unwrap_or_else(|| "Unable to preview text.".into())
+        } else {
+            format!("{}", path.display())
+        };
+        let data = Box::new(QuickData { title, meta, body, bmp });
+        if !should_decode(next, &QL_LATEST) || unsafe { PostMessageW(to as HWND, WM_QUICKLOOK, next, Box::into_raw(data) as isize) } == 0 {
+            if bmp != 0 {
+                unsafe { DeleteObject(bmp as _) };
+            }
+        }
+    });
+}
+
+unsafe fn ql_show(list: HWND, data: QuickData) {
+    let inst = GetModuleHandleW(ptr::null());
+    if QL_POPUP.get() == 0 {
+        let class = super::w("RxQuickLook");
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(ql_proc);
+        wc.hInstance = inst;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        let p = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            ptr::null(),
+            WS_POPUP | WS_BORDER,
+            0,
+            0,
+            1,
+            1,
+            GetAncestor(list, GA_ROOT),
+            ptr::null_mut(),
+            inst,
+            ptr::null(),
+        );
+        QL_POPUP.set(p as isize);
+    }
+    if let Some(old) = QL_DATA.replace(Some(data))
+        && old.bmp != 0
+    {
+        DeleteObject(old.bmp as _);
+    }
+    let (pw, ph) = QL_DATA.with_borrow(|d| {
+        if let Some(q) = d.as_ref()
+            && q.bmp != 0
+        {
+            let mut bm: BITMAP = std::mem::zeroed();
+            GetObjectW(q.bmp as _, size_of::<BITMAP>() as i32, &mut bm as *mut _ as _);
+            ((bm.bmWidth + 24).max(340), (bm.bmHeight + 56).max(240))
+        } else {
+            (580, 440)
+        }
+    });
+    let mut wr: RECT = std::mem::zeroed();
+    GetWindowRect(GetAncestor(list, GA_ROOT), &mut wr);
+    let x = wr.left + ((wr.right - wr.left) - pw) / 2;
+    let y = wr.top + ((wr.bottom - wr.top) - ph) / 2;
+    let popup = QL_POPUP.get() as HWND;
+    SetWindowPos(popup, HWND_TOP, x.max(0), y.max(0), pw, ph, SWP_NOACTIVATE);
+    ShowWindow(popup, SW_SHOWNOACTIVATE);
+    InvalidateRect(popup, ptr::null(), 1);
+}
+
+unsafe extern "system" fn ql_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN {
+        ql_hide();
+        return 0;
+    }
+    if m != WM_PAINT {
+        return DefWindowProcW(h, m, wp, lp);
+    }
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let dc = BeginPaint(h, &mut ps);
+    let mut r: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut r);
+    let pal = super::ui::pal();
+    let bg = CreateSolidBrush(pal.bg);
+    FillRect(dc, &r, bg);
+    DeleteObject(bg as _);
+    SetBkMode(dc, TRANSPARENT as i32);
+
+    QL_DATA.with_borrow(|d| {
+        let Some(q) = d.as_ref() else { return };
+        let hdr_f = CreateFontW(18, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, super::w("Segoe UI").as_ptr());
+        let sub_f = CreateFontW(14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, super::w("Segoe UI").as_ptr());
+        let mono_f = CreateFontW(15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 1, super::w("Consolas").as_ptr());
+
+        let old_f = SelectObject(dc, hdr_f as _);
+        SetTextColor(dc, pal.text);
+        let mut tr = RECT { left: 14, top: 10, right: r.right - 14, bottom: 34 };
+        let tw = super::w(&q.title);
+        DrawTextW(dc, tw.as_ptr(), (tw.len() - 1) as i32, &mut tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        SelectObject(dc, sub_f as _);
+        SetTextColor(dc, pal.dim);
+        let mut mr = RECT { left: 14, top: 34, right: r.right - 14, bottom: 52 };
+        let mw = super::w(&q.meta);
+        DrawTextW(dc, mw.as_ptr(), (mw.len() - 1) as i32, &mut mr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        let line = CreateSolidBrush(pal.line);
+        FillRect(dc, &RECT { left: 12, top: 54, right: r.right - 12, bottom: 55 }, line);
+        DeleteObject(line as _);
+
+        if q.bmp != 0 {
+            let mut bm: BITMAP = std::mem::zeroed();
+            GetObjectW(q.bmp as _, size_of::<BITMAP>() as i32, &mut bm as *mut _ as _);
+            let mem = CreateCompatibleDC(dc);
+            let ob = SelectObject(mem, q.bmp as _);
+            let bx = ((r.right - bm.bmWidth) / 2).max(12);
+            let by = 60 + (((r.bottom - 68) - bm.bmHeight) / 2).max(0);
+            BitBlt(dc, bx, by, bm.bmWidth, bm.bmHeight, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, ob);
+            DeleteDC(mem);
+        } else {
+            SelectObject(dc, mono_f as _);
+            SetTextColor(dc, pal.text);
+            let mut br = RECT { left: 14, top: 62, right: r.right - 14, bottom: r.bottom - 12 };
+            let bw = super::w(&q.body);
+            DrawTextW(dc, bw.as_ptr(), (bw.len() - 1) as i32, &mut br, DT_LEFT | DT_TOP | DT_NOPREFIX);
+        }
+
+        SelectObject(dc, old_f);
+        DeleteObject(hdr_f as _);
+        DeleteObject(sub_f as _);
+        DeleteObject(mono_f as _);
+    });
+    EndPaint(h, &ps);
+    0
 }
 
 /// The marker's presence turns the preview off.
@@ -181,8 +447,30 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id
             }
             return 0;
         }
+        WM_QUICKLOOK => {
+            let data = *Box::from_raw(lp as *mut QuickData);
+            if wp == QL_ASKED.get() {
+                ql_show(h, data);
+            } else if data.bmp != 0 {
+                DeleteObject(data.bmp as _);
+            }
+            return 0;
+        }
+        WM_KEYDOWN if wp == VK_SPACE as usize && SendMessageW(h, LVM_GETEDITCONTROL, 0, 0) == 0 => {
+            quick_look_toggle(h);
+            return 0;
+        }
+        WM_KEYDOWN if wp == VK_ESCAPE as usize && ql_visible() => {
+            ql_hide();
+            return 0;
+        }
         // anything that moves or replaces the rows under the pointer
-        WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_KEYDOWN | WM_KILLFOCUS | LVM_SETITEMCOUNT => hide(),
+        WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_KEYDOWN | WM_KILLFOCUS | LVM_SETITEMCOUNT => {
+            hide();
+            if matches!(m, WM_KILLFOCUS | LVM_SETITEMCOUNT) {
+                ql_hide();
+            }
+        }
         _ => {}
     }
     DefSubclassProc(h, m, wp, lp)
@@ -213,6 +501,22 @@ mod tests {
         assert!(!should_decode(4, &latest));
         latest.store(6, Relaxed);
         assert!(!should_decode(5, &latest));
+        latest.store(6, Relaxed);
         assert!(should_decode(6, &latest));
+    }
+
+    #[test]
+    fn text_preview_detects_text_and_rejects_binary() {
+        let dir = std::env::temp_dir().join(format!("winrust-ql-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let txt = dir.join("sample.rs");
+        fs::write(&txt, "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+        assert!(is_text_file(&txt));
+        let out = read_text_preview(&txt).unwrap();
+        assert!(out.contains("fn main()"));
+        let bin = dir.join("raw.txt");
+        fs::write(&bin, b"abc\x00def").unwrap();
+        assert_eq!(read_text_preview(&bin), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

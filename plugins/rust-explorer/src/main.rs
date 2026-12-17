@@ -218,9 +218,10 @@ impl Hist {
     fn forward(&mut self) -> Option<PathBuf> { if self.pos + 1 < self.v.len() { self.pos += 1; Some(self.v[self.pos].clone()) } else { None } }
 }
 
-struct State { list: HWND, tab: HWND, edit: HWND, dir: PathBuf, rows: Vec<Row>, thumbs: bool, himl: isize, tabs: Vec<PathBuf>, tab_views: Vec<(Option<String>, usize)>, active: usize, hist: Hist }
+struct Pane2 { list: HWND, dir: PathBuf, rows: Vec<Row>, hist: Hist }
+struct State { list: HWND, tab: HWND, edit: HWND, dir: PathBuf, rows: Vec<Row>, thumbs: bool, himl: isize, tabs: Vec<PathBuf>, tab_views: Vec<(Option<String>, usize)>, active: usize, hist: Hist, pane2: Option<Pane2>, pane2_right: bool }
 thread_local! {
-    static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], tab_views: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } });
+    static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], tab_views: vec![], active: 0, hist: Hist { v: vec![], pos: 0 }, pane2: None, pane2_right: false });
 }
 static SORT_COL: AtomicUsize = AtomicUsize::new(0); // 0 name, 1 size, 2 modified
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
@@ -249,6 +250,7 @@ const WM_TAB: u32 = WM_APP + 10; // wp = Box<String>: "folder\0file to select" f
 const TAB_MAGIC: usize = 0x5258_5441; // WM_COPYDATA's dwData for it
 const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<Option<String>> (the error, if any)
 const WM_SEARCH_DONE: u32 = WM_APP + 11; // search worker -> UI: wp = Box<(u32, String, Vec<Row>, String)>
+const WM_HASH_DONE: u32 = WM_APP + 12; // wp = Box<(String, String)> (filename, sha256 or err)
 
 fn row(name: String, m: Option<&fs::Metadata>) -> Row {
     Row { name, dir: m.is_some_and(|m| m.is_dir()), size: m.map_or(0, |m| m.len()), time: m.map_or(0, |m| m.last_write_time()), icon: -1, thumb: -2, hdr: false }
@@ -438,6 +440,180 @@ const MENU_TERM: u32 = 0x9006;
 const MENU_CODE: u32 = 0x9007;
 const MENU_CMD_ADMIN: u32 = 0x9008;
 const MENU_PS_ADMIN: u32 = 0x9009;
+const MENU_HASH: u32 = 0x900A;
+
+fn sha256_bytes(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (x, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *x = x.wrapping_add(v);
+        }
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let data = fs::read(path)?;
+    Ok(sha256_bytes(&data))
+}
+
+unsafe fn copy_clip_text(text: &str) {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    let wide_txt = w(text);
+    if OpenClipboard(ptr::null_mut()) == 0 {
+        return;
+    }
+    EmptyClipboard();
+    let g = GlobalAlloc(GMEM_MOVEABLE, wide_txt.len() * 2);
+    if !g.is_null() {
+        ptr::copy_nonoverlapping(wide_txt.as_ptr(), GlobalLock(g) as *mut u16, wide_txt.len());
+        GlobalUnlock(g);
+        if SetClipboardData(13, g as _).is_null() {
+            GlobalFree(g);
+        }
+    }
+    CloseClipboard();
+}
+
+unsafe fn switch_pane(h: HWND) {
+    let swapped = ST.with_borrow_mut(|st| {
+        let Some(p2) = st.pane2.as_mut() else { return false };
+        std::mem::swap(&mut st.list, &mut p2.list);
+        std::mem::swap(&mut st.dir, &mut p2.dir);
+        std::mem::swap(&mut st.rows, &mut p2.rows);
+        std::mem::swap(&mut st.hist, &mut p2.hist);
+        st.pane2_right = !st.pane2_right;
+        true
+    });
+    if !swapped {
+        return;
+    }
+    let (list, tab, edit, dir) = ST.with_borrow(|st| (st.list, st.tab, st.edit, st.dir.clone()));
+    SetWindowTextW(h, w(&address_text(&dir)).as_ptr());
+    SetWindowTextW(edit, w(&address_text(&dir)).as_ptr());
+    InvalidateRect(tab, ptr::null(), 0);
+    SetFocus(list);
+    InvalidateRect(h, ptr::null(), 0);
+}
+
+unsafe fn split_toggle(h: HWND) {
+    if desk() {
+        return;
+    }
+    let closing = ST.with_borrow(|st| st.pane2.is_some());
+    if closing {
+        let old = ST.with_borrow_mut(|st| {
+            st.pane2_right = false;
+            st.pane2.take().map(|p| p.list)
+        });
+        if let Some(l2) = old {
+            DestroyWindow(l2);
+        }
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(h, &mut cr);
+        ui::layout_children(cr.right, cr.bottom);
+        SetFocus(ST.with_borrow(|st| st.list));
+        InvalidateRect(h, ptr::null(), 0);
+        return;
+    }
+    let inst = GetModuleHandleW(ptr::null());
+    let list2 = CreateWindowExW(
+        0,
+        w("SysListView32").as_ptr(),
+        ptr::null(),
+        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
+        0,
+        0,
+        0,
+        0,
+        h,
+        0 as _,
+        inst,
+        ptr::null(),
+    );
+    put(list2, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
+    let mut fi: SHFILEINFOW = std::mem::zeroed();
+    let il = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    put(list2, LVM_SETIMAGELIST, LVSIL_SMALL as usize, il as isize);
+    col(list2, 0, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름", id: "Nama"), ui::sc(260), false);
+    col(list2, 1, t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期", id: "Tanggal diubah"), ui::sc(140), false);
+    col(list2, 2, t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형", id: "Tipe"), ui::sc(110), false);
+    col(list2, 3, t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기", id: "Ukuran"), ui::sc(84), true);
+    ui::style_browser_list(list2, ptr::null_mut());
+    if single_click() {
+        put(list2, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize);
+    }
+    preview::attach(list2);
+    let _ = sh::register_drop(list2 as _, h as isize);
+
+    let dir = cur_dir();
+    ST.with_borrow_mut(|st| {
+        st.pane2 = Some(Pane2 { list: list2, dir: dir.clone(), rows: vec![], hist: Hist { v: vec![dir.clone()], pos: 0 } });
+        st.pane2_right = false;
+    });
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut cr);
+    ui::layout_children(cr.right, cr.bottom);
+    switch_pane(h);
+    load(h, dir);
+    switch_pane(h);
+}
+
+unsafe fn pane_transfer(h: HWND, move_it: bool) {
+    let dest = ST.with_borrow(|st| st.pane2.as_ref().map(|p| p.dir.clone()));
+    let Some(dest) = dest else { return };
+    if this_pc(&dest) || zipx::split_zip(&dest).is_some() {
+        return;
+    }
+    let (_, _, paths) = selected();
+    if paths.is_empty() || in_zip() {
+        return;
+    }
+    let _ = jobs::copy(h as isize, paths, dest, move_it);
+}
 
 /// True while the window shows the inside of a .zip: read-only, its rows are no files on disk.
 fn in_zip() -> bool { zipx::split_zip(&cur_dir()).is_some() }
@@ -623,6 +799,7 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
     }
     // the shell menu has no Rename here (it needs the shell's own folder view to answer it): the same edit box as F2
     if paths.len() == 1 { extra.push((MENU_RENAME, t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기"))); }
+    if paths.len() == 1 && paths[0].is_file() { extra.push((MENU_HASH, t!("Скопировать SHA-256", "Copy SHA-256", id: "Salin SHA-256"))); }
     let pin = match paths { [path] => ui::pin_action(path), _ => None };
     if let Some(action) = pin { extra.push((MENU_PIN, action.label())); }
     let extra = if jobs::busy() || paths.iter().any(sh::is_portable) { &[][..] } else { &extra[..] };
@@ -648,6 +825,15 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
             jobs::zip(h as isize, paths.to_vec(), dest);
         }
         Ok(sh::MenuChoice::Custom(MENU_EXTRACT)) => _ = jobs::extract(h as isize, paths.to_vec(), dir.to_path_buf()),
+        Ok(sh::MenuChoice::Custom(MENU_HASH)) => {
+            let file = paths[0].clone();
+            let hw = h as usize;
+            std::thread::spawn(move || {
+                let name = file.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+                let res = sha256_file(&file).unwrap_or_else(|e| format!("ERR:{e}"));
+                unsafe { PostMessageW(hw as HWND, WM_HASH_DONE, Box::into_raw(Box::new((name, res))) as usize, 0) };
+            });
+        }
         Ok(sh::MenuChoice::Dismissed) | Err(_) if desk() => {}, // keep the desktop selection when no command ran
         Ok(sh::MenuChoice::Dismissed) | Err(_) if desk() => {} // keep the desktop selection when no command ran
         _ => reload(h),
@@ -3065,6 +3251,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_PAINT if !desk() => { ui::paint_status(h); 0 }
+            WM_HASH_DONE => {
+                let (name, res) = *Box::from_raw(wp as *mut (String, String));
+                if let Some(err) = res.strip_prefix("ERR:") {
+                    warn(h, err);
+                } else {
+                    copy_clip_text(&res);
+                    warn(h, &format!("{name}\nSHA-256 copied:\n{res}"));
+                }
+                0
+            }
             WM_COPYDATA if !desk() => {
                 let c = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
                 if c.dwData != TAB_MAGIC || c.lpData.is_null() { return 0; }
@@ -3161,11 +3357,20 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         });
                     }
                     LVN_GETDISPINFOW => {
+                        let nm_hwnd = (*(lp as *const NMHDR)).hwndFrom;
                         let it = &mut (*(lp as *mut NMLVDISPINFOW)).item;
                         // a request that arrives while ST is borrowed is skipped; the list repaints later
                         ST.with(|c| {
                             let Ok(mut st) = c.try_borrow_mut() else { return };
-                            let State { dir, rows, thumbs, .. } = &mut *st;
+                            let is_primary = nm_hwnd == st.list;
+                            let State { dir, rows, thumbs, pane2, .. } = &mut *st;
+                            let (dir, rows): (&PathBuf, &mut Vec<Row>) = if is_primary {
+                                (&*dir, rows)
+                            } else if let Some(p2) = pane2.as_mut().filter(|p| p.list == nm_hwnd) {
+                                (&p2.dir, &mut p2.rows)
+                            } else {
+                                return;
+                            };
                             let drives = this_pc(dir) && !ui::searching();
                             let Some(i) = usize::try_from(it.iItem).ok() else { return };
                             let Some(r) = rows.get_mut(i) else { return };
@@ -3178,7 +3383,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 *it.pszText.add(u.len()) = 0;
                             }
                             if r.hdr { if it.mask & LVIF_IMAGE != 0 { it.iImage = I_IMAGENONE; } return; }
-                            if it.mask & LVIF_IMAGE != 0 && *thumbs && !drives {
+                            if it.mask & LVIF_IMAGE != 0 && *thumbs && !drives && is_primary {
                                 if r.thumb == -2 {
                                     r.thumb = -1;
                                     if let Some(tx) = TX.get() { let _ = tx.send((GEN.load(std::sync::atomic::Ordering::Relaxed), i, dir.join(&r.name))); }
@@ -3189,6 +3394,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 it.iImage = if desk() { desktop_icon(r.icon) } else { r.icon };
                             }
                         });
+                    }
+                    NM_SETFOCUS if !desk() && ST.with_borrow(|st| st.pane2.as_ref().is_some_and(|p| p.list == nm.hwndFrom)) => {
+                        switch_pane(h);
                     }
                     LVN_ODFINDITEMW if nm.hwndFrom == list => {
                         // typing a name in the list selects the matching row (#130); -1 = no match, the selection stays
@@ -3623,6 +3831,27 @@ fn main() {
                 if msg.lParam & (1 << 30) == 0 { tab_close(browser); } // only the first key-down, never auto-repeat
                 continue;
             }
+            if msg.message == WM_KEYDOWN && !browser.is_null() && GetAncestor(msg.hwnd, GA_ROOT) == browser && IsWindowEnabled(browser) != 0 && msg.lParam & (1 << 30) == 0 {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_F3, VK_F5, VK_F6, VK_TAB};
+                let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+                let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                let alt = GetKeyState(VK_MENU as i32) < 0;
+                let editing = ST.with_borrow(|st| GetFocus() == st.edit || put(st.list, LVM_GETEDITCONTROL, 0, 0) != 0);
+                if (msg.wParam == VK_F3 as usize && !ctrl && !shift && !alt && !editing)
+                    || (msg.wParam == b'P' as usize && ctrl && shift && !alt)
+                {
+                    split_toggle(browser);
+                    continue;
+                }
+                if msg.wParam == VK_TAB as usize && !ctrl && !shift && !alt && !editing && ST.with_borrow(|st| st.pane2.is_some()) {
+                    switch_pane(browser);
+                    continue;
+                }
+                if (msg.wParam == VK_F5 as usize || msg.wParam == VK_F6 as usize) && !ctrl && !shift && !alt && !editing && ST.with_borrow(|st| st.pane2.is_some()) {
+                    pane_transfer(browser, msg.wParam == VK_F6 as usize);
+                    continue;
+                }
+            }
             if desk() && desk::context_key(&msg) { continue; }
             // Alt+Left / Right / Up / Enter arrive as WM_SYSKEYDOWN at the list, which never reports them: handle them here
             if msg.message == WM_SYSKEYDOWN && !desk() {
@@ -3638,6 +3867,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sha256_matches_standard_vector() {
+        assert_eq!(
+            super::sha256_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            super::sha256_bytes(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
     #[test]
     fn start_args_selects_files_and_folders_from_any_explorer_syntax() {
         let parse = |items: &[&str]| super::parse_start_target(items.iter().map(|s| s.to_string()));

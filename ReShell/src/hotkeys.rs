@@ -44,6 +44,12 @@ fn send(keys: &[INPUT]) {
 /// Null std handles: this process has no console (FreeConsole) and a child that inherits the invalid ones fails to start.
 fn open_files() {
     use std::{path::PathBuf, process::{Command, Stdio}};
+    if winrust_common::files::use_rustyfiles()
+        && let Some(rf) = winrust_common::files::rustyfiles_exe()
+    {
+        let _ = Command::new(rf).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        return;
+    }
     let mine = std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join(r"plugin-launcher\bin\rust-explorer.exe"));
     let beside = std::env::current_exe().ok().map(|e| e.with_file_name("rust-explorer.exe"));
     let installed = std::env::var_os("ProgramFiles").map(|b| PathBuf::from(b).join(r"rust-explorer\rust-explorer.exe"));

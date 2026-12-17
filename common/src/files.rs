@@ -1,5 +1,5 @@
 //! Only the file-system subset of Explorer's commands belongs to the replacement.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Target {
@@ -51,6 +51,39 @@ pub fn windows_explorer(exe: &str) -> bool {
         || std::env::var("windir").is_ok_and(|dir| exe.eq_ignore_ascii_case(&format!(r"{dir}\explorer.exe")))
 }
 
+fn rustyfiles_candidates(local: Option<&str>, pf: Option<&str>, profile: Option<&str>) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(b) = local {
+        let p = Path::new(b);
+        v.push(p.join(r"rustyfiles\current\rustyfiles.exe"));
+        v.push(p.join(r"rustyfiles\rustyfiles.exe"));
+        v.push(p.join(r"Programs\rustyfiles\rustyfiles.exe"));
+    }
+    if let Some(b) = pf {
+        v.push(Path::new(b).join(r"rustyfiles\rustyfiles.exe"));
+    }
+    if let Some(b) = profile {
+        v.push(Path::new(b).join(r"scoop\apps\rustyfiles\current\rustyfiles.exe"));
+    }
+    v
+}
+
+/// Locates `rustyfiles.exe` if installed in standard user, Program Files, or Scoop paths.
+pub fn rustyfiles_exe() -> Option<PathBuf> {
+    let local = std::env::var("LOCALAPPDATA").ok();
+    let pf = std::env::var("ProgramFiles").ok();
+    let profile = std::env::var("USERPROFILE").ok();
+    rustyfiles_candidates(local.as_deref(), pf.as_deref(), profile.as_deref())
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// Whether the user enabled RustyFiles as the preferred file manager launcher in topbar settings.
+pub fn use_rustyfiles() -> bool {
+    let p = Path::new(&std::env::var("APPDATA").unwrap_or_default()).join(r"WinRust\topbar-use-rustyfiles.txt");
+    std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0) != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::Target;
@@ -64,5 +97,13 @@ mod tests {
         for address in ["shell:MyComputerFolder", "shell:ControlPanelFolder", "ms-settings:", "/factory,{1234} -Embedding"] {
             assert_eq!(Target::explorer_args(address), None);
         }
+    }
+
+    #[test]
+    fn rustyfiles_candidates_cover_standard_install_dirs() {
+        let c = super::rustyfiles_candidates(Some(r"C:\Users\u\AppData\Local"), Some(r"C:\Program Files"), Some(r"C:\Users\u"));
+        assert!(c.iter().any(|p| p.ends_with(r"rustyfiles\current\rustyfiles.exe")));
+        assert!(c.iter().any(|p| p.ends_with(r"rustyfiles\rustyfiles.exe")));
+        assert!(c.iter().any(|p| p.ends_with(r"scoop\apps\rustyfiles\current\rustyfiles.exe")));
     }
 }

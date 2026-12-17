@@ -1055,15 +1055,31 @@ pub fn nav_dirty() {
 
 /// Chrome on top, the pane on the left (hidden when the window is narrow), the list takes the rest.
 pub unsafe fn layout_children(cw: i32, ch: i32) {
-    let (chrome, list) = ST.with(|c| c.try_borrow().map_or((ptr::null_mut(), ptr::null_mut()), |s| (s.tab, s.list)));
+    let (chrome, list, list2, right) = ST.with(|c| {
+        c.try_borrow().map_or((ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), false), |s| {
+            (s.tab, s.list, s.pane2.as_ref().map_or(ptr::null_mut(), |p| p.list), s.pane2_right)
+        })
+    });
     let nav = NAVWND.get() as HWND;
     let (top, status) = (sc(CHROME_H), sc(STATUS_H));
     let nw = if cw > sc(760) { sc(NAV_W) } else { 0 };
     let h = (ch - top - status).max(0);
     MoveWindow(chrome, 0, 0, cw, top, 1);
     MoveWindow(nav, 0, top, nw, h, 1);
-    MoveWindow(list, nw, top, cw - nw, h, 1);
-    fit_columns(list);
+    if list2.is_null() {
+        MoveWindow(list, nw, top, cw - nw, h, 1);
+        fit_columns(list);
+    } else {
+        let total_w = (cw - nw).max(0);
+        let left_w = (total_w / 2 - sc(2)).max(0);
+        let right_x = nw + left_w + sc(4);
+        let right_w = (cw - right_x).max(0);
+        let (left_hwnd, right_hwnd) = if right { (list2, list) } else { (list, list2) };
+        MoveWindow(left_hwnd, nw, top, left_w, h, 1);
+        MoveWindow(right_hwnd, right_x, top, right_w, h, 1);
+        fit_columns(left_hwnd);
+        fit_columns(right_hwnd);
+    }
 }
 
 /// The pane's scroll offset after moving by `by` px: never past the first or the last item.
