@@ -17,6 +17,7 @@ pub fn split(r: &str) -> Option<(&str, &str, &str, &str)> {
     Some((it.next()?, it.next()?, it.next()?, it.next()?))
 }
 
+#[allow(dead_code)]
 pub fn answers(q: &str, mods: &[Mod], procs: impl FnOnce() -> Vec<(u32, String)>) -> Vec<String> {
     answers_with(q, mods, procs, Vec::new, Vec::new)
 }

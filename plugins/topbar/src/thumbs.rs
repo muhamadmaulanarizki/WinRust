@@ -91,6 +91,7 @@ thread_local! {
     static CARD_EXE_ICONS: RefCell<HashMap<String, HICON>> = RefCell::new(HashMap::new());
 }
 
+#[allow(dead_code)]
 pub(crate) unsafe fn clear_cache() {
     CARD_EXE_ICONS.with_borrow_mut(|m| {
         for ic in m.values() {
