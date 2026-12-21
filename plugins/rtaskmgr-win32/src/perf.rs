@@ -135,7 +135,7 @@ impl Perf {
         let c = c.as_ref()?;
         unsafe {
             let mut v: PDH_FMT_COUNTERVALUE = std::mem::zeroed();
-            (PdhGetFormattedCounterValue(c.0, PDH_FMT_DOUBLE, null_mut(), &mut v) == 0 && v.CStatus == 0).then(|| v.Anonymous.doubleValue)
+            (PdhGetFormattedCounterValue(c.0, PDH_FMT_DOUBLE, null_mut(), &mut v) == 0 && v.CStatus == 0).then_some(v.Anonymous.doubleValue)
         }
     }
 

@@ -779,6 +779,7 @@ pub fn extract(h: isize, archives: Vec<PathBuf>, dir: PathBuf) -> bool {
 }
 
 /// Unpacks selected entries from a zip archive into `out` with status-line progress and cancel support.
+#[allow(dead_code)]
 pub fn unpack_some(h: isize, archive: PathBuf, names: Vec<String>, out: PathBuf) -> bool {
     let what = tf!("Распаковка {}", "Extracting {}", ja: "{} を展開中", pt: "Extraindo {}", zh: "正在解压 {}", archive.file_name().unwrap_or_default().to_string_lossy());
     spawn(h, what, move |p| {

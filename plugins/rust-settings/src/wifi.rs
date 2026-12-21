@@ -400,6 +400,7 @@ fn eap_tls_profile_xml(name: &str, raw: &[u8], auth: &str, hidden: bool) -> Stri
 }
 
 /// Saves an EAP-TLS certificate profile and starts connecting.
+#[allow(dead_code)]
 pub fn add_eap_tls_and_connect(ssid: &str, raw: &[u8], auth: &str, hidden: bool, iface: Option<&GUID>) -> Result<String, String> {
     let Some((c, guid)) = pick(iface) else { return Err(t!("Нет адаптера Wi-Fi", "No Wi-Fi adapter", ja: "Wi-Fi アダプターがありません", pt: "Sem adaptador Wi-Fi", zh: "没有 Wi-Fi 适配器", id: "Tidak ada adaptor Wi-Fi").into()) };
     let xml = wide(&eap_tls_profile_xml(ssid, raw, auth, hidden));

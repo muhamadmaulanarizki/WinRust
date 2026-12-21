@@ -284,27 +284,6 @@ fn btn_state_enabled(has_sel: bool, boost_st: Option<&crate::boost::State>, b: B
     }
 }
 
-fn perf_content_height(g: &G, it: &PerfItem, m: R) -> f64 {
-    let frac = match it.layout {
-        GLayout::Single => 0.50,
-        GLayout::Stack => 0.50,
-        GLayout::Grid => 0.56,
-        GLayout::Tiles => 0.62,
-    };
-    let block_h = ((m.h() as f64 * frac) as i32).max(g.px(180.0));
-    let mut y = m.t + g.px(56.0) + block_h + g.px(30.0);
-    if it.composition.is_some() {
-        y += g.px(22.0 + 28.0 + 18.0);
-    }
-    let colw = g.px(200.0);
-    let cols = it.stat_cols.max(1);
-    let rows = (it.stats.len() + cols - 1) / cols;
-    let by_end = y + (rows as i32 - 1) * g.px(66.0);
-    let stats_r = m.l + cols as i32 * (colw + g.px(20.0)) + g.px(40.0);
-    let ry = if m.r - stats_r >= g.px(380.0) { y } else { by_end + g.px(66.0) } + it.facts.len() as i32 * g.px(22.0);
-    (ry.max(by_end + g.px(52.0)) - m.t + g.px(16.0)).max(0) as f64
-}
-
 impl App {
     // ================= раскладка =================
     pub fn compute_layout(&self, g: &G, ui: &Ui, d: &Data, w: i32, h: i32) -> Lay {

@@ -195,10 +195,12 @@ pub fn apply(m: Mode, save: bool) -> bool {
     change(&d, save)
 }
 
+#[allow(dead_code)]
 pub fn has_pending_topology() -> bool {
     PREV_TOPO.get().is_some()
 }
 
+#[allow(dead_code)]
 pub fn confirm_topology() {
     PREV_TOPO.set(None);
 }

@@ -236,11 +236,11 @@ fn run(id: Id, on: bool, donors: &[u32]) -> Result<String, String> {
                     count += 1;
                 }
             }
-            return Ok(if on {
+            Ok(if on {
                 tf!("активировано модулей: {count}", "enabled {count} optimization(s)", id: "{count} optimasi diaktifkan")
             } else {
                 tf!("отключено модулей: {count}", "reverted {count} optimization(s)", id: "{count} optimasi dikembalikan")
-            });
+            })
         }
         Id::Game | Id::Work | Id::DevPause if on => profile_on(id, donors),
         Id::Game | Id::Work | Id::DevPause => profile_off(donors),
