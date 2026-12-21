@@ -8,6 +8,7 @@ mod draw;
 mod disks;
 mod events;
 mod gui;
+mod look_order;
 mod notepad;
 mod notify;
 mod player;
@@ -35,6 +36,7 @@ fn main() {
                 t.to_string()
             }
             redirect::To::Windows => return redirect::pass_through(&tool),
+            redirect::To::Exit => return,
         }
     } else {
         tool

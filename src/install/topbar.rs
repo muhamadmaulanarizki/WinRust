@@ -29,8 +29,12 @@ pub(crate) fn ps_strip() -> String {
 pub(crate) const PS_BLOCK: &str = include_str!("profile.ps1");
 pub(crate) const SHELLS: [&str; 2] = ["powershell", "pwsh"];
 
+// Where scripts are not allowed (the Windows default is Restricted) a profile only prints an error in every new window, so
+// there the block is not written and an earlier one is taken out. Process scope is ours, not the user's: skipped.
 pub(crate) fn profile_install() -> Result<(), String> {
-    shells_run(&format!("{}$b=@'\n{PS_BLOCK}'@; New-Item -Force -ItemType Directory (Split-Path $p) | Out-Null; Set-Content $p ($t.TrimEnd() + [Environment]::NewLine + $b) -Encoding utf8", ps_strip()))
+    let add = "New-Item -Force -ItemType Directory (Split-Path $p) | Out-Null; Set-Content $p ($t.TrimEnd() + [Environment]::NewLine + $b) -Encoding utf8";
+    let remove = "if($t.Trim()){Set-Content $p $t -Encoding utf8}else{Remove-Item $p}";
+    shells_run(&format!("{}$b=@'\n{PS_BLOCK}'@; $e=Get-ExecutionPolicy -List | Where-Object {{$_.Scope -ne 'Process' -and $_.ExecutionPolicy -ne 'Undefined'}} | Select-Object -First 1; if([string]$e.ExecutionPolicy -match '^(RemoteSigned|Unrestricted|Bypass)$'){{{add}}}elseif((Test-Path $p) -and ([string](Get-Content $p -Raw)).Contains('# >>> topbar >>>')){{{remove}}}", ps_strip()))
 }
 
 pub(crate) fn profile_uninstall() -> Result<(), String> {
@@ -46,10 +50,12 @@ pub(crate) fn shells_run(script: &str) -> Result<(), String> {
 }
 
 pub(crate) fn bar_install() -> Result<(), String> {
-    with_payload(&["topbar.exe", "rs-du.exe", "reshell.exe"], |d| {
+    with_payload(&["topbar.exe", "rs-du.exe", "reshell.exe", "oxid-settings.exe"], |d| {
+        fs::create_dir_all(bar_dir()).map_err(|e| e.to_string())?;
+        let _ = run("taskkill", &["/f", "/im", "oxid-settings.exe"]);
+        put(&d.join("oxid-settings.exe"), &bar_dir().join("oxid-settings.exe"))?;
         let dst = bar_dir().join("topbar.exe");
         let _ = run("taskkill", &["/f", "/im", "topbar.exe"]);
-        fs::create_dir_all(bar_dir()).map_err(|e| e.to_string())?;
         put(&d.join("topbar.exe"), &dst)?;
         fs::create_dir_all(tm_dir()).map_err(|e| e.to_string())?;
         put(&d.join("rs-du.exe"), &tm_dir().join("rs-du.exe"))?; // topbar menu "Чистильщик диска"
@@ -66,8 +72,7 @@ pub(crate) fn bar_install() -> Result<(), String> {
         // The bar runs elevated (a task with the highest run level starts it at logon without a UAC prompt): that lets it close
         // elevated windows and click elevated apps' tray icons. It starts everything else through explorer, i.e. unelevated.
         // Fallback when the task cannot be made: the plain Run key and a normal-rights bar.
-        let task = format!("{} Register-ScheduledTask -TaskName topbar -Force -Action (New-ScheduledTaskAction -Execute '{}') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4) | Out-Null", task_user(), dst.display());
-        if run("powershell", &["-NoProfile", "-Command", &task]).is_ok() && run("schtasks", &["/run", "/tn", "topbar"]).is_ok() {
+        if user_task("topbar", &dst, "", true, crate::task::When::Logon).is_ok() && crate::task::run("topbar").is_ok() {
             let _ = run("reg", &["delete", RUN_KEY, "/v", "topbar", "/f"]);
         } else {
             WARN.lock().unwrap().push(t!("задача topbar не создана: запуск через Run, без прав администратора", "topbar task was not created: it starts via Run, without administrator rights", ja: "topbar タスクを作成できませんでした: 管理者権限なしで Run 経由で起動します", pt: "a tarefa topbar não foi criada: ela inicia pelo Run, sem direitos de administrador", zh: "topbar 计划任务未创建：它将通过 Run 启动，没有管理员权限", es: "no se creó la tarea topbar: se inicia mediante Run, sin permisos de administrador", de: "Aufgabe topbar wurde nicht erstellt: Sie startet über Run, ohne Administratorrechte", fr: "la tâche topbar n’a pas été créée : elle démarre via Run, sans droits d’administrateur", tr: "topbar görevi oluşturulamadı: yönetici izni olmadan Çalıştır üzerinden başlayacak", tw: "未建立 topbar 排程工作：它將透過 Run 機碼啟動，且不具系統管理員權限").into());
@@ -81,11 +86,12 @@ pub(crate) fn bar_install() -> Result<(), String> {
 
 pub(crate) fn bar_uninstall() -> Result<(), String> {
     let _ = run("reg", &["delete", RUN_KEY, "/v", "topbar", "/f"]);
-    let _ = run("schtasks", &["/delete", "/tn", "topbar", "/f"]);
+    let _ = crate::task::delete("topbar");
     let _ = run("reg", &["delete", RUN_KEY, "/v", "reshell", "/f"]);
-    let _ = run("schtasks", &["/delete", "/tn", "reshell", "/f"]);
+    let _ = crate::task::delete("reshell");
     let _ = run("taskkill", &["/f", "/im", "reshell.exe"]);
     let _ = run("taskkill", &["/f", "/im", "topbar.exe"]);
+    let _ = run("taskkill", &["/f", "/im", "oxid-settings.exe"]);
     let _ = profile_uninstall();
     let r = run(bar_dir().join("topbar.exe").to_str().unwrap(), &["--restore"]); // a killed bar cannot restore the taskbar itself
     if !rx_dir().join("rust-explorer.exe").is_file() {

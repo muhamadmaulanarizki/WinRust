@@ -28,9 +28,24 @@ fn file() -> io::Result<PathBuf> {
 }
 
 fn normalize(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() || path.to_str()?.contains(['\r', '\n', '\0']) { return None; }
+    let text = path.to_str()?;
+    if text.contains(['\r', '\n', '\0']) { return None; }
+    if let Some(server) = unc_server_root(text) {
+        // `\\server` (a share server's root) is not "absolute" to std::path, but is a valid pin.
+        return Some(PathBuf::from(format!(r"\\{server}")));
+    }
+    if !path.is_absolute() { return None; }
     // Normalize without resolving the target, which may be a disconnected share.
     Some(std::path::absolute(path).ok()?.components().collect())
+}
+
+/// The server name of a bare `\\server` (or `//server`) path, if that is all the path is.
+fn unc_server_root(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(r"\\").or_else(|| text.strip_prefix("//"))?;
+    if rest.starts_with(['?', '.', '\\', '/']) { return None; }
+    let server = rest.trim_end_matches(['\\', '/']);
+    if server.is_empty() || server.contains(['\\', '/']) { return None; }
+    Some(server)
 }
 
 /// Compare paths that have already been normalized at input.
@@ -77,6 +92,32 @@ pub fn load(folders: &[KnownFolder]) -> Vec<PathBuf> {
     file().and_then(|f| read(&f, folders)).unwrap_or_else(|_| defaults(folders))
 }
 
+/// Fills a missing Quick access list from Windows Explorer's own pinned folders (#1109): Explorer's
+/// pins first, in Explorer's order, then the built-in folders not among them. Runs only while there
+/// is no list file yet, so a list the user already has (and every later edit) stays untouched.
+pub fn import_explorer_once(folders: &[KnownFolder]) {
+    let Ok(file) = file() else { return; };
+    if file.exists() { return; }
+    let _ = import_explorer(&file, folders);
+}
+
+fn import_explorer(file: &Path, folders: &[KnownFolder]) -> io::Result<()> {
+    // Another window may have started at the same time; only one of us writes the first list.
+    let _guard = EditLock::acquire()?;
+    if file.exists() { return Ok(()); }
+    let imported = crate::explorer_pins::pinned_folders();
+    let mut paths = Vec::<PathBuf>::new();
+    for path in imported {
+        let Some(path) = normalize(&path) else { continue };
+        if !paths.iter().any(|p| same_path(p, &path)) { paths.push(path); }
+    }
+    if paths.is_empty() { return Ok(()); } // nothing pinned in Explorer: keep the usual defaults
+    for folder in folders {
+        if !paths.iter().any(|p| same_path(p, &folder.path)) { paths.push(folder.path.clone()); }
+    }
+    write_list(file, &paths)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Action { Pin, Unpin }
 
@@ -118,16 +159,39 @@ impl Drop for EditLock {
 }
 
 pub fn edit(path: &Path, action: Action, folders: &[KnownFolder]) -> io::Result<()> {
-    let file = file()?;
     let path = normalize(path).ok_or(io::ErrorKind::InvalidInput)?;
-    // Two windows must not read the same old list and each overwrite the other's edit.
-    let _guard = EditLock::acquire()?;
-    let mut paths = read(&file, folders)?;
-    match (action, paths.iter().position(|p| same_path(p, &path))) {
-        (Action::Pin, None) => paths.push(path),
-        (Action::Unpin, Some(i)) => { paths.remove(i); }
-        _ => return Ok(()), // another window has already made this edit
-    }
+    update(folders, |paths| match (action, paths.iter().position(|p| same_path(p, &path))) {
+        (Action::Pin, None) => { paths.push(path); true }
+        (Action::Unpin, Some(i)) => { paths.remove(i); true }
+        _ => false, // another window has already made this edit
+    })
+}
+
+/// Moves the pinned folder `path` to place `to` of the list without it (dragged in the left pane).
+pub fn move_to(path: &Path, to: usize, folders: &[KnownFolder]) -> io::Result<()> {
+    let path = normalize(path).ok_or(io::ErrorKind::InvalidInput)?;
+    update(folders, |paths| match paths.iter().position(|p| same_path(p, &path)) {
+        Some(from) => reorder(paths, from, to),
+        None => false, // another window has unpinned it meanwhile
+    })
+}
+
+/// `paths` with the entry at `from` moved to place `to` of the list without it; false when nothing moved.
+fn reorder(paths: &mut Vec<PathBuf>, from: usize, to: usize) -> bool {
+    if from >= paths.len() { return false; }
+    let p = paths.remove(from);
+    let to = to.min(paths.len());
+    paths.insert(to, p);
+    to != from
+}
+
+/// Where a pin dragged from place `from` lands when dropped at gap `gap` (0 = above the first pin, n = below the last):
+/// its place in the list without it.
+pub fn drop_place(from: usize, gap: usize) -> usize {
+    if gap > from { gap - 1 } else { gap }
+}
+
+fn write_list(file: &Path, paths: &[PathBuf]) -> io::Result<()> {
     fs::create_dir_all(file.parent().expect("settings directory"))?;
     let temp = file.with_extension(format!("{}.tmp", std::process::id()));
     let result = (|| {
@@ -135,10 +199,20 @@ pub fn edit(path: &Path, action: Action, folders: &[KnownFolder]) -> io::Result<
         writeln!(out, "{HEADER}")?;
         for path in paths { writeln!(out, "{}", path.display())?; }
         drop(out);
-        fs::rename(&temp, &file) // readers see either the complete old list or the complete new one
+        fs::rename(&temp, file) // readers see either the complete old list or the complete new one
     })();
     if result.is_err() { let _ = fs::remove_file(temp); }
     result
+}
+
+/// Reads the list, lets `change` edit it and writes it back when it says it changed.
+fn update(folders: &[KnownFolder], change: impl FnOnce(&mut Vec<PathBuf>) -> bool) -> io::Result<()> {
+    let file = file()?;
+    // Two windows must not read the same old list and each overwrite the other's edit.
+    let _guard = EditLock::acquire()?;
+    let mut paths = read(&file, folders)?;
+    if !change(&mut paths) { return Ok(()); }
+    write_list(&file, &paths)
 }
 
 pub fn changed_msg() -> u32 {
@@ -167,5 +241,32 @@ mod tests {
         assert_eq!(paths, [PathBuf::from(r"\\server\share\文件夹"), r"D:\My Pictures".into()]);
         assert!(decode(&format!("{HEADER}\n"), &folders()).unwrap().is_empty());
         assert!(decode("# WinRust Quick access v2\n", &folders()).is_err());
+    }
+
+    #[test]
+    fn a_share_server_root_is_a_valid_pin() {
+        let paths = decode(&format!("{HEADER}\r\n\\\\server\r\n\\\\Server\\\r\n//server/share/Sub\r\n\\\\server\\share\r\n"), &folders()).unwrap();
+        assert_eq!(paths, [PathBuf::from(r"\\server"), PathBuf::from(r"\\server\share\Sub"), PathBuf::from(r"\\server\share\")]);
+        assert!(normalize(Path::new(r"\server")).is_none());
+        assert!(normalize(Path::new(r"\\")).is_none());
+    }
+
+    #[test]
+    fn a_dragged_pin_lands_in_the_gap_it_was_dropped_in() {
+        let list = || -> Vec<PathBuf> { ["a", "b", "c", "d"].map(PathBuf::from).into() };
+        let dropped = |from: usize, gap: usize| {
+            let mut v = list();
+            let moved = reorder(&mut v, from, drop_place(from, gap));
+            (v.iter().map(|p| p.to_string_lossy().into_owned()).collect::<String>(), moved)
+        };
+        assert_eq!(dropped(0, 4), ("bcda".into(), true)); // the first one below the last
+        assert_eq!(dropped(3, 0), ("dabc".into(), true)); // the last one above the first
+        assert_eq!(dropped(1, 3), ("acbd".into(), true)); // down past one
+        assert_eq!(dropped(2, 1), ("acbd".into(), true)); // up past one
+        assert_eq!(dropped(1, 1), ("abcd".into(), false)); // the gap above itself
+        assert_eq!(dropped(1, 2), ("abcd".into(), false)); // the gap below itself
+        let mut v = list();
+        assert!(!reorder(&mut v, 9, 0)); // gone meanwhile
+        assert!(reorder(&mut v, 0, 99) && v.last() == Some(&PathBuf::from("a"))); // past the end: last
     }
 }

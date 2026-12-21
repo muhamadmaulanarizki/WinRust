@@ -25,6 +25,8 @@ mod store_win;
 mod script_host;
 #[path = "../mods_rt.rs"]
 mod mods_rt;
+#[path = "../recent.rs"]
+mod recent;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -57,6 +59,7 @@ use windows_sys::Win32::{
 
 type Rgb = (u8, u8, u8);
 // Colours of the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
+use winrust_common::content;
 use winrust_common::style::{pal, style, ui_face};
 fn cr(c: u32) -> Rgb {
     (c as u8, (c >> 8) as u8, (c >> 16) as u8)
@@ -105,6 +108,7 @@ const RADIUS: i32 = 14;
 const T_DEBOUNCE: usize = 1;
 const T_ANIM: usize = 2;
 const T_CARET: usize = 3;
+const T_SHORTCUTS: usize = 5;
 
 const F_INPUT: usize = 0;
 const F_NAME: usize = 1;
@@ -118,7 +122,9 @@ struct St {
     round_with_region: bool, // DWM could not round the corners (Windows 10): clip with a region instead
     fonts: [isize; 5],
     text: Vec<u16>,
+    pending_input: Option<u16>,
     results: Vec<String>,
+    recent: bool, // `results` is the search history (empty query), not an answer to a query
     top: usize, // first visible result
     sel: usize,
     sel_f: f32, // animated selection row, relative to `top`
@@ -131,8 +137,7 @@ struct St {
     y: i32,
     last: Option<Instant>,
     caret: bool,
-    cursor: usize,         // UTF-16 code unit offset of the caret
-    anchor: Option<usize>, // selection anchor when Shift/Ctrl+A selects a span
+    all: bool, // Ctrl+A: the whole field is selected
     mouse: (i32, i32),
     icons: HashMap<String, isize>,
     rename: Option<String>, // full path being renamed in the input box
@@ -144,6 +149,7 @@ struct St {
     run_src: Vec<run::Src>, // where each row of `results` comes from, in Run mode
     programs: Vec<String>,  // what Run can start by name (PATH, App Paths): read when Run mode opens
     mods: Vec<winrust_common::mods::Mod>, // the user's mods, re-read on every open
+    pins: Vec<String>,      // results pinned to the top of search (right-click menu), re-read on every open
     mod_keys: Vec<String>,  // command of each registered mod hotkey (hotkey id = MOD_KEY0 + index)
     scripts: Vec<(std::path::PathBuf, std::time::SystemTime, Option<std::sync::Arc<script::Script>>)>, // loaded script mods (None: failed)
     ime: Option<(i32, i32, i32)>, // (caret x, composition y, candidate y) for the TSF fallback, see `place_ime`
@@ -177,16 +183,18 @@ fn is_app(path: &str) -> bool {
 
 /// (title, subtitle) for a result row.
 fn labels(path: &str) -> (String, String) {
-    use winrust_common::t;
+    use winrust_common::{apps, t};
     if let Some((a, b, ..)) = quick::split(path) {
         return (a.into(), b.into());
     }
+    let application = || t!("Приложение", "Application", ja: "アプリケーション", pt: "Aplicativo", zh: "应用", es: "Aplicación", de: "Anwendung", tr: "Uygulama", tw: "應用程式", ko: "앱").to_string();
+    // an app found by its name in the Apps folder (a Store app has no file to show)
+    if let Some(id) = apps::id_of(path) {
+        return (apps::name_of(path).unwrap_or_else(|| id.to_string()), application());
+    }
     let (dir, file) = path.rsplit_once('\\').unwrap_or(("", path));
     if is_app(path) {
-        (
-            file.trim_end_matches(".lnk").trim_end_matches(".LNK").to_string(),
-            t!("Приложение", "Application", ja: "アプリケーション", pt: "Aplicativo", zh: "应用", es: "Aplicación", de: "Anwendung", tr: "Uygulama", tw: "應用程式", ko: "앱").into(),
-        )
+        (file.trim_end_matches(".lnk").trim_end_matches(".LNK").to_string(), application())
     } else {
         (file.to_string(), dir.to_string())
     }
@@ -213,12 +221,12 @@ fn run_labels(line: &str, src: Option<run::Src>) -> (String, String) {
 
 fn target_height(s: &St) -> f32 {
     let p = |v: i32| v as f32 * s.scale;
-    let rows = s.results.len().min(MAX_ROWS).max(1) as i32;
+    let rows = s.results.len().clamp(1, MAX_ROWS) as i32;
     let base = if s.text.is_empty() && s.results.is_empty() { p(INPUT_H) } else { p(INPUT_H + PAD + rows * ROW_H + if s.results.is_empty() { PAD } else { FOOT_H }) };
     if s.purge.is_some() {
         p(INPUT_H + PAD + PANEL_H)
-    } else if s.menu.is_some() {
-        base.max(p(INPUT_H + PAD + MENU_PAD * 2 + menu_len() as i32 * MENU_ITEM_H + 6))
+    } else if let Some(m) = &s.menu {
+        base.max(p(INPUT_H + PAD + MENU_PAD * 2 + m.len as i32 * MENU_ITEM_H + 6))
     } else {
         base
     }
@@ -228,12 +236,26 @@ unsafe fn start_anim(h: HWND) {
     SetTimer(h, T_ANIM, 15, None);
 }
 
+const WM_PROGRAMS: u32 = WM_APP + 11;
+static PROGRAMS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+// A slow directory on PATH must never delay opening Run. Reuse the previous list
+// until the refresh finishes. At most one scan can be outstanding across reopens.
+fn refresh_programs(h: HWND) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Relaxed) { return; }
+    let hw = h as isize;
+    if std::thread::Builder::new().spawn(move || {
+        let names = run::programs();
+        *PROGRAMS.lock().unwrap() = Some(names);
+        BUSY.store(false, Relaxed);
+        unsafe { PostMessageW(hw as HWND, WM_PROGRAMS, 0, 0); }
+    }).is_err() { BUSY.store(false, Relaxed); }
+}
+
 unsafe fn show(h: HWND, run: bool) {
     load_mods(h);
-    if run {
-        let p = run::programs(); // a few thousand names, ~10 ms: fresh on every open, so new installs show up
-        st(|s| s.programs = p);
-    }
     let (x, y) = {
         let mut pt: POINT = zeroed();
         GetCursorPos(&mut pt);
@@ -244,13 +266,19 @@ unsafe fn show(h: HWND, run: bool) {
         let w = st(|s| (W as f32 * s.scale) as i32);
         (mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2, mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 5)
     };
+    let pins = if run { Vec::new() } else { winrust_common::search::pins() };
+    if !run {
+        winrust_common::apps::refresh_if_older(std::time::Duration::from_secs(30)); // apps installed or removed since
+    }
     st(|s| {
         s.text.clear();
-        s.cursor = 0;
-        s.anchor = None;
+        s.pending_input = None;
+        s.pins = pins;
+        s.all = false;
         s.run = run;
-        // Run mode opens on the recent history; search starts empty
-        (s.results, s.run_src) = if run { run::suggest("", &run::history(), &[]).into_iter().unzip() } else { (vec![], vec![]) };
+        // Run mode opens on the recent history; search opens on the recently opened files
+        (s.results, s.run_src) = if run { run::suggest("", &run::history(), &[]).into_iter().unzip() } else { (recent::paths(), vec![]) };
+        s.recent = !run && !s.results.is_empty();
         (s.rename, s.menu) = (None, None);
         if matches!(s.purge, Some(Purge::Confirm { .. })) {
             s.purge = None;
@@ -266,9 +294,12 @@ unsafe fn show(h: HWND, run: bool) {
     place_ime(h); // before the first keystroke: an IME turned on inside the card must not fall back to (0, 0)
     SetTimer(h, T_CARET, 530, None);
     start_anim(h);
+    if run { refresh_programs(h); }
 }
 
 unsafe fn hide(h: HWND) {
+    QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst); // stops a content search nobody waits for
+    content::release(); // the cache is hundreds of MB: not kept while the card is hidden
     st(|s| s.ta = 0.0);
     start_anim(h);
 }
@@ -325,15 +356,31 @@ unsafe fn refresh(h: HWND) {
     let q = st(|s| String::from_utf16_lossy(&s.text));
     let seq = QUERY_SEQ.fetch_add(1, SeqCst) + 1;
     if q.trim().is_empty() {
-        return apply_results(h, vec![]);
+        return apply_recent(h);
     }
     let hw = h as isize;
     let mods = st(|s| s.mods.clone());
     let scripts: Vec<_> = st(|s| s.scripts.iter().map(|x| x.2.clone()).collect());
+    if q.trim_start().starts_with(content::PREFIX) {
+        return search_text(h, seq, q);
+    }
     std::thread::spawn(move || {
-        let mut res = quick::answers_with(&q, &mods, winrust_common::proc::list, winrust_common::proc::listening_ports, clip_history);
+        // pinned matches lead ask()'s answer; they go above the calculator, command and mod rows too, so Enter opens them
+        let mut found = ask(&q);
+        let pins = winrust_common::search::pins();
+        let n = found.iter().take_while(|p| winrust_common::search::is_pinned(&pins, p)).count();
+        let mut res: Vec<String> = found.drain(..n).collect();
+        // apps next, Start Menu shortcuts and Apps folder entries ranked together: Store apps (the new Outlook, Settings,
+        // Calculator) have no file whose name is the app's, so only the Apps folder finds them. Among equally good
+        // matches the ones launched more often (here or from Start) lead. A pinned one leads them all.
+        let catalog = winrust_common::apps::catalog(); // read before the counts are held: the first read takes a second
+        let apps = winrust_common::usage::with(|used| winrust_common::apps::app_rows_by(&mut found, &catalog, &q, |n| used.get(n).copied().unwrap_or(0)));
+        let (pinned_apps, apps): (Vec<String>, Vec<String>) = apps.into_iter().partition(|p| winrust_common::search::is_pinned(&pins, p));
+        res.extend(pinned_apps);
+        res.extend(apps);
+        res.extend(quick::answers_with(&q, &mods, winrust_common::proc::list, winrust_common::proc::listening_ports, clip_history));
         res.extend(mods_rt::search_rows(&q, &scripts));
-        res.extend(ask(&q));
+        res.extend(found);
         if QUERY_SEQ.load(SeqCst) == seq {
             *ANSWER.lock().unwrap() = Some((seq, res));
             unsafe { PostMessageW(hw as HWND, WM_RESULTS, 0, 0) };
@@ -341,9 +388,52 @@ unsafe fn refresh(h: HWND) {
     });
 }
 
+/// `text:phrase`: reading files takes seconds, so the card says so at once and the files replace that row.
+unsafe fn search_text(h: HWND, seq: u64, q: String) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let hint = |title: &str| quick::row(title, r"text:phrase *.rs C:\folder", "\u{E721}", "");
+    let Some(query) = content::parse(&q) else {
+        return apply_results(h, vec![hint(winrust_common::t!("Введите текст для поиска в файлах", "Type the text to find inside files", ja: "ファイル内で探すテキストを入力", pt: "Digite o texto a procurar nos arquivos", zh: "输入要在文件中查找的文字", es: "Escribe el texto que buscar en los archivos", de: "Text eingeben, der in Dateien gesucht wird", fr: "Saisissez le texte à chercher dans les fichiers", tr: "Dosyaların içinde aranacak metni yazın", tw: "輸入要在檔案中尋找的文字", ko: "파일에서 찾을 텍스트를 입력하세요"))]);
+    };
+    apply_results(h, vec![hint(winrust_common::t!("Читаю файлы…", "Reading files…", ja: "ファイルを読み取り中…", pt: "Lendo arquivos…", zh: "正在读取文件…", es: "Leyendo archivos…", de: "Dateien werden gelesen…", fr: "Lecture des fichiers…", tr: "Dosyalar okunuyor…", tw: "正在讀取檔案…", ko: "파일을 읽는 중…"))]);
+    let hw = h as isize;
+    std::thread::spawn(move || {
+        let post = |res: Vec<String>| {
+            if QUERY_SEQ.load(SeqCst) == seq {
+                *ANSWER.lock().unwrap() = Some((seq, res));
+                unsafe { PostMessageW(hw as HWND, WM_RESULTS, 0, 0) };
+            }
+        };
+        // matches appear as they are found: a first search over cold files can take minutes
+        let res = match content::search(&query, || QUERY_SEQ.load(SeqCst) == seq, |sofar| post(sofar.to_vec())) {
+            Some(found) if !found.is_empty() => found,
+            Some(_) => vec![hint(winrust_common::t!("Ничего не найдено", "Nothing found", ja: "見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Hiçbir şey bulunamadı", tw: "找不到任何內容", ko: "결과 없음"))],
+            None => vec![hint(winrust_common::t!("Служба поиска не отвечает", "The search service does not answer", ja: "検索サービスが応答しません", pt: "O serviço de busca não responde", zh: "搜索服务无响应", es: "El servicio de búsqueda no responde", de: "Der Suchdienst antwortet nicht", fr: "Le service de recherche ne répond pas", tr: "Arama hizmeti yanıt vermiyor", tw: "搜尋服務沒有回應", ko: "검색 서비스가 응답하지 않습니다"))],
+        };
+        post(res);
+    });
+}
+
 unsafe fn apply_results(h: HWND, res: Vec<String>) {
     st(|s| {
+        // a content search adds rows under the old ones: the selection must not jump back
+        let grown = !s.results.is_empty() && res.starts_with(&s.results);
         s.results = res;
+        s.recent = false;
+        if !grown {
+            s.menu = None;
+            (s.top, s.sel, s.sel_f) = (0, 0, 0.0);
+        }
+        s.th = target_height(s);
+    });
+    start_anim(h);
+}
+
+/// Empty query: the files opened most recently, read again so the list is current.
+unsafe fn apply_recent(h: HWND) {
+    st(|s| {
+        s.results = recent::paths();
+        s.recent = !s.results.is_empty();
         s.menu = None;
         (s.top, s.sel, s.sel_f) = (0, 0, 0.0);
         s.th = target_height(s);
@@ -353,7 +443,8 @@ unsafe fn apply_results(h: HWND, res: Vec<String>) {
 
 unsafe fn open(h: HWND, reveal: bool) {
     if st(|s| s.run) {
-        return run_selected(h, reveal && GetKeyState(VK_SHIFT as i32) < 0); // Ctrl+Shift+Enter: as administrator
+        let Some(line) = st(|s| s.results.get(s.sel).cloned()) else { return };
+        return run_selected(h, &line, reveal && GetKeyState(VK_SHIFT as i32) < 0); // Ctrl+Shift+Enter
     }
     let Some(p) = st(|s| if s.rename.is_some() { None } else { s.results.get(s.sel).cloned() }) else { return };
     AllowSetForegroundWindow(u32::MAX); // while we are still in front: what opens may come to the front (#272)
@@ -361,11 +452,31 @@ unsafe fn open(h: HWND, reveal: bool) {
     if let Some((.., act)) = quick::split(&p) {
         return quick_act(h, act);
     }
+    if !reveal && let Some(name) = winrust_common::apps::usage_name(&p, winrust_common::apps::name_of) {
+        // an app started from here counts like one started from Start: both rank by it
+        std::thread::spawn(move || winrust_common::usage::bump(&name));
+    }
+    if let Some(id) = winrust_common::apps::id_of(&p) {
+        return open_app(id.to_string(), p); // no file: nothing to show in a folder, nothing for the recent files
+    }
+    recent::remember(&p); // history of opened files, shown while the search box is empty
     if reveal {
         winrust_common::reveal(&p);
     } else {
         open_path(p);
     }
+}
+
+/// Starts an Apps folder row off the UI thread: a Store app by its app id through the activation manager (handing
+/// `shell:AppsFolder\<id>` to the shell fails with "class not registered" when Explorer is not the shell), a desktop app
+/// by the program its id names, anything else through the shell.
+fn open_app(id: String, row: String) {
+    std::thread::spawn(move || {
+        if winrust_common::apps::activate(&id) {
+            return;
+        }
+        open_path(winrust_common::apps::program_path(&id).unwrap_or(row));
+    });
 }
 
 /// Opens a search result. Without Explorer as the shell its folder verb hung for 30 s and ended in "class not registered"
@@ -391,19 +502,23 @@ fn open_path(p: String) {
 
 /// Run mode: starts the selected row (the typed text unless another row was picked), from the user's folder
 /// like the Windows Run box. Only what started goes into the history.
-unsafe fn run_selected(h: HWND, admin: bool) {
-    let Some(line) = st(|s| s.results.get(s.sel).cloned()) else { return };
+unsafe fn run_selected(h: HWND, line: &str, admin: bool) {
+    let (file, args) = command_parts(line);
+    if admin && !run::can_admin(&file) { return; }
     AllowSetForegroundWindow(u32::MAX);
     hide(h);
-    if start_cmd(&line, admin) {
-        run::remember(&line);
+    if start_cmd(file, args, admin) {
+        run::remember(line);
     }
 }
 
+fn command_parts(line: &str) -> (String, String) {
+    run::split_cmd(&run::expand(line), |p| std::path::Path::new(p).exists())
+}
+
 /// Starts a command line from the user's folder like the Windows Run box; false (after telling why) if it did not start.
-unsafe fn start_cmd(line: &str, admin: bool) -> bool {
+unsafe fn start_cmd(file: String, args: String, admin: bool) -> bool {
     use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW};
-    let (file, args) = run::split_cmd(&run::expand(line), |p| std::path::Path::new(p).exists());
     if !admin && args.is_empty() && winrust_common::open_this_pc(&file) {
         return true;
     }
@@ -431,7 +546,10 @@ unsafe fn start_cmd(line: &str, admin: bool) -> bool {
     if ShellExecuteExW(&mut ei) != 0 {
         return true;
     }
-    if GetLastError() != ERROR_CANCELLED {
+    let error = GetLastError();
+    if error != ERROR_CANCELLED && admin {
+        note(&format!("{file}\n{}", std::io::Error::from_raw_os_error(error as i32)), MB_ICONERROR);
+    } else if error != ERROR_CANCELLED {
         note(&winrust_common::tf!("Не удалось найти «{}». Проверьте имя и попробуйте ещё раз.", "Windows cannot find '{}'. Make sure you typed the name correctly, and then try again.", ja: "Windows が '{}' を見つけられません。名前が正しいか確認して、もう一度お試しください。", pt: "O Windows não encontrou '{}'. Verifique se digitou o nome corretamente e tente novamente.", zh: "Windows 找不到“{}”。请检查名称拼写是否正确，然后重试。", es: "Windows no encuentra «{}». Asegúrate de que escribiste bien el nombre y vuelve a intentarlo.", de: "Windows kann „{}“ nicht finden. Stellen Sie sicher, dass Sie den Namen richtig eingegeben haben, und versuchen Sie es erneut.", fr: "Windows ne trouve pas « {} ». Vérifiez que le nom est correct, puis réessayez.", tr: "Windows '{}' öğesini bulamıyor. Adı doğru yazdığından emin olup tekrar dene.", tw: "Windows 找不到「{}」。請確定您輸入的名稱正確，然後再試一次。", file), MB_ICONERROR);
     }
     false
@@ -460,7 +578,8 @@ fn store_catalog() -> Option<Vec<(winrust_common::mods::Entry, bool)>> {
         }
     };
     let checked = CHECKED.lock().unwrap().clone().unwrap_or_default();
-    Some(list.into_iter().map(|e| { let ok = checked.contains_key(&e.file); (e, ok) }).collect())
+    let local = mods::local(&list); // mods put in the folder by hand: listed too, so they do not look uninstalled (#808)
+    Some(list.into_iter().map(|e| { let ok = checked.contains_key(&e.file); (e, ok) }).chain(local.into_iter().map(|e| (e, false))).collect())
 }
 
 // A mod file downloaded by a worker thread: lParam = Box<(file name, checked mark of its row, text or None)>.
@@ -528,7 +647,8 @@ unsafe fn run_startups(mods: &[winrust_common::mods::Mod]) {
 /// A mod's command: a script mod's closure (on a worker thread, so a slow script never freezes the card), else a command line.
 unsafe fn run_mod_cmd(cmd: &str) {
     let Some(rest) = cmd.strip_prefix(quick::SCRIPT) else {
-        start_cmd(cmd, false);
+        let (file, args) = command_parts(cmd);
+        start_cmd(file, args, false);
         return;
     };
     let Some((si, which)) = rest.split_once(':') else { return };
@@ -645,6 +765,56 @@ unsafe fn set_clip(text: &str) {
 
 // Mod hotkeys: ids from MOD_KEY0 up, re-registered on every open so an edited mod file takes effect without a restart.
 const MOD_KEY0: i32 = 100;
+
+static LAST_HOTKEY_SIG: std::sync::Mutex<Option<([u32; 3], bool)>> = std::sync::Mutex::new(None);
+
+fn launcher_hotkey_sig(table: &winrust_common::shortcuts::Table, bar: bool) -> ([u32; 3], bool) {
+    use winrust_common::shortcuts::Action;
+    ([table[Action::SearchOpen as usize].pack(), table[Action::SearchRun as usize].pack(), table[Action::SearchWinS as usize].pack()], bar)
+}
+
+/// (Re)registers the configurable hotkeys (winrust_common::shortcuts): 1 search, 2 Run, 4 search again. Win+key ones are
+/// left to topbar's keyboard hook while it runs (it posts the same WM_HOTKEY).
+/// Returns `None` when the relevant shortcuts and topbar state are unchanged (unless `force`), else `Some(search_open_ok)`.
+unsafe fn sync_hotkeys(h: HWND, force: bool) -> Option<bool> {
+    use winrust_common::shortcuts::{self as sc, Action};
+    let bar = !FindWindowW(wide("topbar").as_ptr(), null()).is_null();
+    let table = sc::snapshot();
+    let sig = launcher_hotkey_sig(&table, bar);
+    {
+        let mut last = LAST_HOTKEY_SIG.lock().unwrap();
+        if !force && *last == Some(sig) {
+            return None;
+        }
+        *last = Some(sig);
+    }
+    let mut ok = true;
+    for (id, a) in [(1, Action::SearchOpen), (2, Action::SearchRun), (4, Action::SearchWinS)] {
+        UnregisterHotKey(h, id);
+        let s = table[a as usize];
+        if s.is_none() || (id != 1 && bar && s.mods & sc::MOD_WIN != 0) {
+            continue;
+        }
+        if RegisterHotKey(h, id, s.mods | MOD_NOREPEAT, s.vk) == 0 && id == 1 {
+            ok = false;
+        }
+    }
+    Some(ok)
+}
+
+unsafe fn reload_hotkeys(h: HWND) {
+    winrust_common::shortcuts::reload();
+    if let Some(ok) = sync_hotkeys(h, false) {
+        if !ok {
+            let key = winrust_common::shortcuts::get(winrust_common::shortcuts::Action::SearchOpen).display();
+            std::thread::spawn(move || {
+                let text = winrust_common::tf!("Горячая клавиша {} занята другой программой", "Shortcut {} is already in use by another program", ja: "ショートカット {} は他のプログラムで使用中です", pt: "O atalho {} já está em uso por outro programa", zh: "快捷键 {} 已被其他程序占用", key);
+                MessageBoxW(null_mut(), wide(&text).as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
+            });
+        }
+        InvalidateRect(h, null(), 0);
+    }
+}
 unsafe fn load_mods(h: HWND) {
     use winrust_common::mods::Mod;
     // an elevated card would run a user-writable file as admin: mods only with normal rights
@@ -652,7 +822,7 @@ unsafe fn load_mods(h: HWND) {
         return;
     }
     let mut mods = winrust_common::mods::load();
-    let scripts_changed = load_scripts();
+    load_scripts();
     // a script's hotkeys and commands join the list as "rhai:<script>:<h|c><n>" commands
     let scripts = st(|s| s.scripts.iter().map(|x| x.2.clone()).collect::<Vec<_>>());
     for (si, sc) in scripts.iter().enumerate() {
@@ -679,30 +849,25 @@ unsafe fn load_mods(h: HWND) {
         }
     }
     st(|s| (s.mods, s.mod_keys) = (mods, keys));
-    static INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !INITIALIZED.swap(true, std::sync::atomic::Ordering::Relaxed) || scripts_changed {
-        mods_rt::reset(h);
-    }
+    mods_rt::reset(h);
 }
 
 /// The script mods, loaded again only when a file is new or changed (loading runs the script's top level). A script that
-/// fails to load says why once, and stays out until it is edited. Returns `true` if the set/timestamps changed.
-unsafe fn load_scripts() -> bool {
-    let Some(d) = winrust_common::mods::dir() else { return false };
+/// fails to load says why once, and stays out until it is edited.
+unsafe fn load_scripts() {
+    let Some(d) = winrust_common::mods::dir() else { return };
     let mut files: Vec<(std::path::PathBuf, std::time::SystemTime)> = fs::read_dir(&d).into_iter().flatten().flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("rhai")))
         .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?)))
         .collect();
     files.sort();
     let old = st(|s| std::mem::take(&mut s.scripts));
-    let mut changed = old.len() != files.len();
     let mut out = vec![];
     for (p, t) in files {
         if let Some(keep) = old.iter().find(|o| o.0 == p && o.1 == t) {
             out.push(keep.clone());
             continue;
         }
-        changed = true;
         let ctx = script::Ctx { name: p.file_stem().unwrap_or_default().to_string_lossy().into_owned(), dir: d.clone() };
         let loaded = fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|src| script::load(&src, std::sync::Arc::new(script_host::WinHost), ctx));
         match loaded {
@@ -714,7 +879,6 @@ unsafe fn load_scripts() -> bool {
         }
     }
     st(|s| s.scripts = out);
-    changed
 }
 
 fn move_sel(delta: isize) {
@@ -740,158 +904,65 @@ fn row_at(y: i32) -> Option<usize> {
     })
 }
 
-fn sel_range(len: usize, cursor: usize, anchor: Option<usize>) -> Option<(usize, usize)> {
-    let c = cursor.min(len);
-    let a = anchor?.min(len);
-    (a != c).then(|| (a.min(c), a.max(c)))
-}
-
-fn prev_boundary(t: &[u16], i: usize) -> usize {
-    let i = i.min(t.len());
-    if i == 0 {
-        return 0;
-    }
-    let j = i - 1;
-    if j > 0 && (0xDC00..0xE000).contains(&t[j]) && (0xD800..0xDC00).contains(&t[j - 1]) {
-        j - 1
-    } else {
-        j
-    }
-}
-
-fn next_boundary(t: &[u16], i: usize) -> usize {
-    let i = i.min(t.len());
-    if i >= t.len() {
-        return t.len();
-    }
-    if (0xD800..0xDC00).contains(&t[i]) && i + 1 < t.len() && (0xDC00..0xE000).contains(&t[i + 1]) {
-        i + 2
-    } else {
-        i + 1
-    }
-}
-
-fn word_left(t: &[u16], mut i: usize) -> usize {
-    i = i.min(t.len());
-    while i > 0 && t[prev_boundary(t, i)] == 0x20 {
-        i = prev_boundary(t, i);
-    }
-    while i > 0 && t[prev_boundary(t, i)] != 0x20 {
-        i = prev_boundary(t, i);
-    }
-    i
-}
-
-fn word_right(t: &[u16], mut i: usize) -> usize {
-    i = i.min(t.len());
-    while i < t.len() && t[i] != 0x20 {
-        i = next_boundary(t, i);
-    }
-    while i < t.len() && t[i] == 0x20 {
-        i = next_boundary(t, i);
-    }
-    i
-}
-
-fn take_sel(t: &mut Vec<u16>, cursor: &mut usize, anchor: &mut Option<usize>) -> bool {
-    let Some((l, r)) = sel_range(t.len(), *cursor, *anchor) else {
-        *anchor = None;
+/// Win32 delivers a supplementary character as two WM_CHAR UTF-16 units. Insert both or neither.
+fn append_input(s: &mut St, c: u16) -> bool {
+    const MAX_UNITS: usize = 200;
+    if (0xd800..0xdc00).contains(&c) {
+        s.pending_input = Some(c);
         return false;
+    }
+    let prior = s.pending_input.take();
+    let mut units = [c, 0];
+    let len = if (0xdc00..0xe000).contains(&c) {
+        let Some(high) = prior else { return false };
+        units = [high, c];
+        2
+    } else {
+        1
     };
-    t.drain(l..r);
-    *cursor = l;
-    *anchor = None;
+    let used = if s.all { 0 } else { s.text.len() };
+    if used + len > MAX_UNITS {
+        return false;
+    }
+    if std::mem::take(&mut s.all) {
+        s.text.clear();
+    }
+    s.text.extend_from_slice(&units[..len]);
     true
 }
 
-fn insert_utf16(t: &mut Vec<u16>, cursor: &mut usize, anchor: &mut Option<usize>, units: &[u16]) {
-    take_sel(t, cursor, anchor);
-    let mut pos = (*cursor).min(t.len());
-    for &c in units {
-        if t.len() >= 200 {
-            break;
-        }
-        t.insert(pos, c);
-        pos += 1;
-    }
-    *cursor = pos;
-}
-
-fn backspace_edit(t: &mut Vec<u16>, cursor: &mut usize, anchor: &mut Option<usize>, word: bool) {
-    if !take_sel(t, cursor, anchor) {
-        let cur = (*cursor).min(t.len());
-        let to = if word { word_left(t, cur) } else { prev_boundary(t, cur) };
-        if to < cur {
-            t.drain(to..cur);
-            *cursor = to;
-        }
-    }
-}
-
-fn delete_edit(t: &mut Vec<u16>, cursor: &mut usize, anchor: &mut Option<usize>, word: bool) {
-    if !take_sel(t, cursor, anchor) {
-        let cur = (*cursor).min(t.len());
-        let to = if word { word_right(t, cur) } else { next_boundary(t, cur) };
-        if to > cur {
-            t.drain(cur..to);
-        }
-        *cursor = cur;
-    }
-}
-
-fn move_caret(t: &[u16], cursor: &mut usize, anchor: &mut Option<usize>, target: usize, select: bool) {
-    let target = target.min(t.len());
-    if select {
-        if anchor.is_none() {
-            *anchor = Some((*cursor).min(t.len()));
-        }
-        *cursor = target;
-        if *anchor == Some(*cursor) {
-            *anchor = None;
-        }
-    } else {
-        *cursor = target;
-        *anchor = None;
-    }
-}
-
-fn step_lr(t: &[u16], cursor: &mut usize, anchor: &mut Option<usize>, right: bool, word: bool, select: bool) {
-    if !select && !word {
-        if let Some((l, r)) = sel_range(t.len(), *cursor, *anchor) {
-            *cursor = if right { r } else { l };
-            *anchor = None;
-            return;
-        }
-    }
-    let cur = (*cursor).min(t.len());
-    let to = match (right, word) {
-        (false, false) => prev_boundary(t, cur),
-        (false, true) => word_left(t, cur),
-        (true, false) => next_boundary(t, cur),
-        (true, true) => word_right(t, cur),
-    };
-    move_caret(t, cursor, anchor, to, select);
-}
-
 unsafe fn on_char(h: HWND, c: u16) {
-    if c >= 0x20 && c != 0x7f && st(|s| s.menu.is_none() && s.purge.is_none()) {
-        st(|s| {
-            insert_utf16(&mut s.text, &mut s.cursor, &mut s.anchor, &[c]);
-            s.caret = true;
-        });
+    if c >= 0x20 && c != 0x7f && st(|s| s.menu.is_none() && s.purge.is_none() && append_input(s, c)) {
         text_changed(h);
     }
 }
 
 unsafe fn backspace(h: HWND, word: bool) {
     st(|s| {
-        backspace_edit(&mut s.text, &mut s.cursor, &mut s.anchor, word);
+        let drop_one = |t: &mut Vec<u16>| {
+            if let Some(c) = t.pop() {
+                if (0xDC00..0xE000).contains(&c) {
+                    t.pop(); // second half of a surrogate pair
+                }
+            }
+        };
+        if std::mem::take(&mut s.all) {
+            s.text.clear();
+        } else {
+            drop_one(&mut s.text);
+        }
+        if word {
+            while s.text.last().is_some_and(|c| *c != 0x20) {
+                drop_one(&mut s.text);
+            }
+        }
         s.caret = true;
     });
     text_changed(h);
 }
 
 unsafe fn text_changed(h: HWND) {
+    st(|s| { s.all = false; s.pending_input = None; });
     QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst); // any answer still in flight is for older text
     if st(|s| s.rename.is_some()) {
         // editing a file name: the results must stay put
@@ -902,12 +973,7 @@ unsafe fn text_changed(h: HWND) {
         st(|s| s.run_src = src);
     } else if st(|s| s.text.is_empty()) {
         KillTimer(h, T_DEBOUNCE);
-        st(|s| {
-            s.results.clear();
-            (s.top, s.sel, s.sel_f) = (0, 0, 0.0);
-            s.th = target_height(s);
-        });
-        start_anim(h);
+        apply_recent(h);
     } else {
         SetTimer(h, T_DEBOUNCE, 70, None); // wait for a pause in typing before asking
     }
@@ -947,6 +1013,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         InvalidateRect(h, null(), 0);
         return 0;
     }
+    if m == winrust_common::shortcuts::msg() {
+        reload_hotkeys(h);
+        return 0;
+    }
     match m {
         WM_HOTKEY if wp >= MOD_KEY0 as usize => {
             if let Some(cmd) = st(|s| s.mod_keys.get(wp - MOD_KEY0 as usize).cloned()) {
@@ -959,7 +1029,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_HOTKEY => {
-            // id 1: our Alt+Space; 2: the topbar asks for Run mode (Win+R). The same key again closes, the other switches.
+            // id 1 / 4: our search (Alt+Space, Win+S); 2: the topbar asks for Run mode (Win+R). The same key again closes, the other switches.
             let run = wp == 2;
             if IsWindowVisible(h) != 0 && st(|s| s.ta > 0.0 && s.run == run) { hide(h) } else { show(h, run) }
             0
@@ -982,6 +1052,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                     st(|s| s.caret = !s.caret);
                     InvalidateRect(h, null(), 0);
                 }
+                T_SHORTCUTS => reload_hotkeys(h),
                 _ => {}
             }
             0
@@ -1010,6 +1081,8 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_KEYDOWN => {
+            // A held Enter must not open another prompt or retry a cancelled launch.
+            if wp == VK_RETURN as usize && lp & (1 << 30) != 0 && st(|s| s.run) { return 0; }
             if st(|s| s.purge.is_some()) {
                 let idle = st(|s| matches!(s.purge, Some(Purge::Confirm { .. } | Purge::Done { .. })));
                 match wp as u16 {
@@ -1035,11 +1108,14 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             if st(|s| s.menu.is_some()) {
                 match wp as u16 {
                     VK_ESCAPE => close_menu(h),
-                    VK_RETURN => run_menu(h, st(|s| s.menu.as_ref().map_or(0, |m| m.hot))),
+                    VK_RETURN => {
+                        let admin = st(|s| s.run) && GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_SHIFT as i32) < 0;
+                        run_menu(h, if admin { 1 } else { st(|s| s.menu.as_ref().map_or(0, |m| m.hot)) });
+                    }
                     k @ (VK_UP | VK_DOWN) => {
                         st(|s| {
                             if let Some(m) = s.menu.as_mut() {
-                                m.hot = if k == VK_DOWN { (m.hot + 1) % menu_len() } else { (m.hot + menu_len() - 1) % menu_len() };
+                                m.hot = if k == VK_DOWN { (m.hot + 1) % m.len } else { (m.hot + m.len - 1) % m.len };
                             }
                         });
                         InvalidateRect(h, null(), 0);
@@ -1049,7 +1125,6 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 return 0;
             }
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
-            let shift = GetKeyState(VK_SHIFT as i32) < 0;
             match wp as u16 {
                 VK_ESCAPE => {
                     if st(|s| s.rename.is_some()) { end_rename(h, None) } else { hide(h) }
@@ -1061,98 +1136,26 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 VK_UP => move_sel(-1),
                 VK_NEXT => move_sel(MAX_ROWS as isize),
                 VK_PRIOR => move_sel(-(MAX_ROWS as isize)),
-                VK_LEFT => {
-                    st(|s| {
-                        step_lr(&s.text, &mut s.cursor, &mut s.anchor, false, ctrl, shift);
-                        s.caret = true;
-                    });
-                    place_ime(h);
-                    InvalidateRect(h, null(), 0);
-                }
-                VK_RIGHT => {
-                    st(|s| {
-                        step_lr(&s.text, &mut s.cursor, &mut s.anchor, true, ctrl, shift);
-                        s.caret = true;
-                    });
-                    place_ime(h);
-                    InvalidateRect(h, null(), 0);
-                }
-                VK_HOME => {
-                    st(|s| {
-                        move_caret(&s.text, &mut s.cursor, &mut s.anchor, 0, shift);
-                        s.caret = true;
-                    });
-                    place_ime(h);
-                    InvalidateRect(h, null(), 0);
-                }
-                VK_END => {
-                    st(|s| {
-                        let len = s.text.len();
-                        move_caret(&s.text, &mut s.cursor, &mut s.anchor, len, shift);
-                        s.caret = true;
-                    });
-                    place_ime(h);
-                    InvalidateRect(h, null(), 0);
-                }
                 VK_BACK => backspace(h, ctrl),
-                VK_DELETE => {
-                    st(|s| {
-                        delete_edit(&mut s.text, &mut s.cursor, &mut s.anchor, ctrl);
-                        s.caret = true;
-                    });
-                    text_changed(h);
-                }
+                // shortcut: no partial selection: copy/cut take the whole field (#289)
                 0x41 if ctrl => {
-                    st(|s| if !s.text.is_empty() {
-                        s.anchor = Some(0);
-                        s.cursor = s.text.len();
-                        s.caret = true;
-                    });
-                    place_ime(h);
+                    st(|s| s.all = !s.text.is_empty());
                     InvalidateRect(h, null(), 0);
                 }
-                0x43 if ctrl => set_clip(&st(|s| match sel_range(s.text.len(), s.cursor, s.anchor) {
-                    Some((l, r)) => String::from_utf16_lossy(&s.text[l..r]),
-                    None => String::from_utf16_lossy(&s.text),
-                })),
+                VK_DELETE if st(|s| s.all) => backspace(h, false),
+                0x43 if ctrl => set_clip(&st(|s| String::from_utf16_lossy(&s.text))),
                 0x58 if ctrl => {
-                    let clip = st(|s| match sel_range(s.text.len(), s.cursor, s.anchor) {
-                        Some((l, r)) => {
-                            let cut = String::from_utf16_lossy(&s.text[l..r]);
-                            s.text.drain(l..r);
-                            s.cursor = l;
-                            s.anchor = None;
-                            s.caret = true;
-                            cut
-                        }
-                        None => {
-                            s.cursor = 0;
-                            s.anchor = None;
-                            s.caret = true;
-                            String::from_utf16_lossy(&std::mem::take(&mut s.text))
-                        }
-                    });
-                    set_clip(&clip);
+                    set_clip(&st(|s| String::from_utf16_lossy(&std::mem::take(&mut s.text))));
                     text_changed(h);
                 }
                 0x56 if ctrl => {
-                    let line = get_clip();
-                    let units: Vec<u16> = line.lines().next().unwrap_or("").encode_utf16().collect();
-                    st(|s| {
-                        insert_utf16(&mut s.text, &mut s.cursor, &mut s.anchor, &units);
-                        s.caret = true;
-                    });
-                    text_changed(h);
+                    st(|s| s.pending_input = None);
+                    get_clip().lines().next().unwrap_or("").encode_utf16().for_each(|c| on_char(h, c));
                 }
                 VK_TAB if st(|s| s.run) => {
                     // completes the input with the selected row (a folder row ends in \, so its entries show next)
                     if let Some(r) = st(|s| s.results.get(s.sel).cloned()) {
-                        st(|s| {
-                            s.text = r.encode_utf16().collect();
-                            s.cursor = s.text.len();
-                            s.anchor = None;
-                            s.caret = true;
-                        });
+                        st(|s| (s.text, s.caret) = (r.encode_utf16().collect(), true));
                         text_changed(h);
                     }
                 }
@@ -1229,8 +1232,20 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_RBUTTONUP => {
             let (x, y) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
             match row_at(y) {
-                Some(i) if st(|s| s.rename.is_none() && s.purge.is_none() && !s.run && s.results.get(i).is_some_and(|r| quick::split(r).is_none())) => open_menu(h, i, x, y),
+                Some(i) if st(|s| s.rename.is_none() && s.purge.is_none() && s.results.get(i).is_some_and(|r| s.run || quick::split(r).is_none())) => open_menu(h, i, x, y),
                 _ => close_menu(h),
+            }
+            0
+        }
+        WM_PROGRAMS => {
+            let names = PROGRAMS.lock().unwrap().take();
+            if let Some(names) = names {
+                let update = st(|s| {
+                    s.programs = names;
+                    // Never move a selection or change the command under an open menu.
+                    s.run && s.ta > 0.0 && s.menu.is_none() && s.sel == 0 && !s.all && !s.text.is_empty()
+                });
+                if update { text_changed(h); }
             }
             0
         }
@@ -1287,21 +1302,19 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 
 // ---------------------------------------------------------------- right-click actions
 
-// item 3 is "Add to Start" / "Remove from Start" (the label is picked when drawing)
-fn menu_labels() -> [&'static str; 7] {
+// item 4 is "Add to Start" / "Remove from Start", item 5 "Pin to top of search" / "Unpin from search" (labels picked when drawing)
+fn menu_labels() -> [&'static str; 9] {
     [
         winrust_common::t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기"),
         winrust_common::t!("Запуск от имени администратора", "Run as administrator", ja: "管理者として実行", pt: "Executar como administrador", zh: "以管理员身份运行", es: "Ejecutar como administrador", de: "Als Administrator ausführen", fr: "Exécuter en tant qu’administrateur", tr: "Yönetici olarak çalıştır", tw: "以系統管理員身分執行", ko: "관리자 권한으로 실행"),
         winrust_common::t!("Показать в папке", "Show in folder", ja: "フォルダーで表示", pt: "Mostrar na pasta", zh: "在文件夹中显示", es: "Mostrar en la carpeta", de: "Im Ordner anzeigen", fr: "Afficher dans le dossier", tr: "Klasörde göster", tw: "在資料夾中顯示", ko: "폴더에서 보기"),
+        winrust_common::t!("Копировать как путь", "Copy as path", ja: "パスとしてコピー", pt: "Copiar como caminho", zh: "复制文件地址", es: "Copiar como ruta", de: "Als Pfad kopieren", fr: "Copier en tant que chemin d’accès", tr: "Yol olarak kopyala", tw: "複製為路徑", ko: "경로로 복사"),
         winrust_common::t!("Добавить в Пуск", "Add to Start", ja: "スタートに追加", pt: "Adicionar ao Iniciar", zh: "添加到开始菜单", es: "Agregar a Inicio", de: "Zu Start hinzufügen", fr: "Ajouter à Démarrer", tr: "Başlat'a ekle", tw: "新增至開始功能表", ko: "시작 메뉴에 추가"),
+        winrust_common::t!("Закрепить вверху поиска", "Pin to top of search", ja: "検索の先頭にピン留め", pt: "Fixar no topo da busca", zh: "在搜索中置顶", es: "Fijar al principio de la búsqueda", de: "In der Suche oben anheften", fr: "Épingler en haut de la recherche", tr: "Aramada en üste sabitle", tw: "在搜尋中置頂", ko: "검색 결과 맨 위에 고정"),
         winrust_common::t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기"),
         winrust_common::t!("В корзину", "Move to Recycle Bin", ja: "ごみ箱に移動", pt: "Mover para a Lixeira", zh: "移动到回收站", es: "Mover a la Papelera de reciclaje", de: "In den Papierkorb verschieben", fr: "Déplacer vers la Corbeille", tr: "Geri Dönüşüm Kutusu'na taşı", tw: "移至資源回收筒", ko: "휴지통으로 이동"),
         winrust_common::t!("Удалить навсегда и очистить реестр", "Delete forever + clean registry", ja: "完全に削除してレジストリを整理", pt: "Excluir para sempre e limpar o registro", zh: "永久删除并清理注册表", es: "Eliminar para siempre + limpiar el registro", de: "Endgültig löschen + Registrierung bereinigen", fr: "Supprimer définitivement et nettoyer le registre", tr: "Kalıcı sil + kayıt defterini temizle", tw: "永久刪除並清理登錄檔", ko: "영구 삭제 및 레지스트리 정리"),
     ]
-}
-
-fn menu_len() -> usize {
-    7
 }
 
 /// topbar's Start list: one path per line (the same file topbar reads when its Start panel opens).
@@ -1331,6 +1344,8 @@ const MENU_PAD: i32 = 6;
 const DANGER: Rgb = (248, 113, 113);
 
 struct MenuSt {
+    len: usize,
+    items: Vec<usize>, // which of menu_labels() it offers, in order (an app has no file to rename, delete or show)
     x: i32,
     y: i32,
     hot: usize,
@@ -1365,7 +1380,7 @@ fn protected(p: &str) -> bool {
 // stalls the animation timers). x/y are client pixels of the click.
 fn menu_rect(s: &St, m: &MenuSt) -> (i32, i32, i32, i32) {
     let p = |v: i32| (v as f32 * s.scale).round() as i32;
-    let (w, h) = (p(MENU_W), p(MENU_PAD) * 2 + menu_len() as i32 * p(MENU_ITEM_H));
+    let (w, h) = (p(MENU_W), p(MENU_PAD) * 2 + m.len as i32 * p(MENU_ITEM_H));
     let l = m.x.min(p(W) - w - p(6)).max(p(6));
     let t = m.y.min(s.height.round() as i32 - h - p(6)).max(0);
     (l, t, l + w, t + h)
@@ -1377,7 +1392,7 @@ fn menu_hit(x: i32, y: i32) -> Option<Option<usize>> {
         let m = s.menu.as_ref()?;
         let (l, t, r, b) = menu_rect(s, m);
         let p = |v: i32| (v as f32 * s.scale).round() as i32;
-        Some((x >= l && x < r && y >= t && y < b).then(|| (((y - t - p(MENU_PAD)) / p(MENU_ITEM_H)).max(0) as usize).min(menu_len() - 1)))
+        Some((x >= l && x < r && y >= t && y < b).then(|| (((y - t - p(MENU_PAD)) / p(MENU_ITEM_H)).max(0) as usize).min(m.len - 1)))
     })
 }
 
@@ -1385,7 +1400,14 @@ unsafe fn open_menu(h: HWND, row: usize, x: i32, y: i32) {
     st(|s| {
         if let Some(path) = s.results.get(row).cloned() {
             s.sel = row;
-            s.menu = Some(MenuSt { x, y, hot: 0, path });
+            let items: Vec<usize> = if s.run {
+                (0..run::menu_len(&path)).collect()
+            } else if winrust_common::apps::id_of(&path).is_some() {
+                vec![0, 4, 5] // open, add to Start, pin in search
+            } else {
+                (0..menu_labels().len()).collect()
+            };
+            s.menu = Some(MenuSt { x, y, hot: 0, path, len: items.len(), items });
             s.th = target_height(s); // room for the menu even under a single result
         }
     });
@@ -1403,18 +1425,35 @@ unsafe fn close_menu(h: HWND) {
 }
 
 unsafe fn run_menu(h: HWND, i: usize) {
-    let Some(p) = st(|s| s.menu.as_ref().map(|m| m.path.clone())) else { return };
+    let Some((p, item)) = st(|s| s.menu.as_ref().and_then(|m| Some((m.path.clone(), *m.items.get(i)?)))) else { return };
     close_menu(h);
-    match i {
+    if st(|s| s.run) {
+        return run_selected(h, &p, item == 1);
+    }
+    match item {
         0 => open(h, false),
         1 => {
             hide(h);
+            if quick::split(&p).is_none() {
+                recent::remember(&p);
+            }
             ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
         }
         2 => open(h, true),
-        3 => start_toggle(&p),
-        4 => begin_rename(h, &p),
-        _ => remove(h, &p, i == 6),
+        3 => set_clip(&format!("\"{p}\"")), // quoted, as Explorer writes it (#847)
+        4 => start_toggle(&p),
+        5 => match winrust_common::search::toggle_pin(&p) {
+            Ok(_) => {
+                let pins = winrust_common::search::pins();
+                st(|s| s.pins = pins);
+                refresh(h); // re-rank now: the pinned row moves to the top (an unpinned one back to its place)
+            }
+            Err(e) => {
+                ask_box(h, &winrust_common::tf!("Не удалось сохранить закрепление:\n{}", "Cannot save the pin:\n{}", ja: "ピン留めを保存できません:\n{}", pt: "Não foi possível salvar o item fixado:\n{}", zh: "无法保存固定项：\n{}", es: "No se puede guardar el anclaje:\n{}", de: "Anheften kann nicht gespeichert werden:\n{}", fr: "Impossible d’enregistrer l’épingle :\n{}", tr: "Sabitleme kaydedilemedi:\n{}", tw: "無法儲存釘選項目：\n{}", e), MB_OK | MB_ICONERROR);
+            }
+        },
+        6 => begin_rename(h, &p),
+        _ => remove(h, &p, i == 8),
     }
 }
 
@@ -1429,8 +1468,8 @@ unsafe fn begin_rename(h: HWND, p: &str) {
         let name = p.rsplit('\\').next().unwrap_or(p);
         s.saved = std::mem::replace(&mut s.text, name.encode_utf16().collect());
         s.rename = Some(p.to_string());
-        s.cursor = s.text.len();
-        s.anchor = None;
+        s.pending_input = None;
+        s.all = false;
         s.caret = true;
     });
     InvalidateRect(h, null(), 0);
@@ -1444,8 +1483,8 @@ unsafe fn end_rename(h: HWND, renamed_to: Option<String>) {
             }
         }
         s.text = std::mem::take(&mut s.saved);
-        s.cursor = s.text.len();
-        s.anchor = None;
+        s.pending_input = None;
+        s.all = false;
     });
     InvalidateRect(h, null(), 0);
 }
@@ -1464,6 +1503,7 @@ unsafe fn finish_rename(h: HWND) {
             ask_box(h, &format!("Cannot rename:\n{e}"), MB_OK | MB_ICONERROR);
             return;
         }
+        recent::rename(&old, &dst);
     }
     end_rename(h, Some(dst));
 }
@@ -1477,7 +1517,7 @@ fn recycle(p: &str) -> Result<(), String> {
     op.fFlags = (FOF_ALLOWUNDO | FOF_SILENT | FOF_NOERRORUI) as u16;
     let rc = unsafe { SHFileOperationW(&mut op) };
     let aborted = op.fAnyOperationsAborted;
-    if rc != 0 || aborted != 0 { Err(format!("Recycle Bin refused it (code {rc})")) } else { Ok(()) }
+    if rc != 0 || aborted != 0 { Err(winrust_common::tf!("Корзина не приняла файл (код {})", "Recycle Bin refused it (code {})", ja: "ごみ箱が受け付けませんでした (コード {})", pt: "A Lixeira recusou (código {})", zh: "回收站拒绝了该项目（代码 {}）", es: "La Papelera lo rechazó (código {})", de: "Der Papierkorb hat es abgelehnt (Code {})", fr: "La Corbeille l’a refusé (code {})", tr: "Geri Dönüşüm Kutusu reddetti (kod {})", tw: "資源回收筒拒絕了（代碼 {}）", rc)) } else { Ok(()) }
 }
 
 fn note(text: &str, flags: u32) {
@@ -1494,6 +1534,7 @@ unsafe fn remove(h: HWND, p: &str, purge: bool) {
         return begin_purge(h, p);
     }
     hide(h);
+    recent::forget(p);
     let p = p.to_string();
     std::thread::spawn(move || {
         if let Err(e) = recycle(&p) {
@@ -1555,6 +1596,7 @@ fn wipe(p: &std::path::Path, failed: &mut Vec<String>) {
     }
     if !link && m.permissions().readonly() {
         let mut perm = m.permissions();
+        #[allow(clippy::permissions_set_readonly_false)] // Windows only: no Unix mode bits to widen
         perm.set_readonly(false);
         let _ = fs::set_permissions(p, perm);
     }
@@ -1564,6 +1606,7 @@ fn wipe(p: &std::path::Path, failed: &mut Vec<String>) {
 }
 
 fn size_text(b: u64) -> String {
+    #[allow(clippy::match_overlapping_arm)] // first match wins
     let (v, u) = match b {
         0..1024 => return format!("{b} B"),
         ..1_048_576 => (b as f64 / 1024.0, "KB"),
@@ -1574,7 +1617,7 @@ fn size_text(b: u64) -> String {
 }
 
 /// "3 файла", "3 files", "3 ファイル", "3 arquivos", "3 个文件": Russian needs three forms, the others one.
-fn count_text(n: usize, ru: (&str, &str, &str), en: &str, ja: &str, pt: &str, zh: &str, id: &str) -> String {
+fn count_text(n: usize, ru: (&str, &str, &str), en: &str, ja: &str, pt: &str, zh: &str) -> String {
     match winrust_common::lang!() {
         winrust_common::Lang::Ru => format!("{n} {}", match (n % 10, n % 100) {
             (1, x) if x != 11 => ru.0,
@@ -1640,25 +1683,25 @@ fn count_text(n: usize, ru: (&str, &str, &str), en: &str, ja: &str, pt: &str, zh
         winrust_common::Lang::Ja => format!("{n} {ja}"),
         winrust_common::Lang::Pt => format!("{n} {pt}"),
         winrust_common::Lang::Zh => format!("{n} {zh}"),
-        winrust_common::Lang::Id => format!("{n} {id}"),
         winrust_common::Lang::En | winrust_common::Lang::Cs => format!("{n} {en}{}", if n == 1 { "" } else { "s" }),
+        winrust_common::Lang::Id => format!("{n} {en}"),
     }
 }
 
 fn files_text(n: usize) -> String {
-    count_text(n, ("файл", "файла", "файлов"), "file", "ファイル", "arquivo", "个文件", "berkas")
+    count_text(n, ("файл", "файла", "файлов"), "file", "ファイル", "arquivo", "个文件")
 }
 
 fn items_text(n: usize) -> String {
-    count_text(n, ("элемент", "элемента", "элементов"), "item", "項目", "item", "个项目", "item")
+    count_text(n, ("элемент", "элемента", "элементов"), "item", "項目", "item", "个项目")
 }
 
 fn entries_text(n: usize) -> String {
-    count_text(n, ("запись", "записи", "записей"), "registry entry", "エントリ", "entrada", "个注册表项", "entri registri")
+    count_text(n, ("запись", "записи", "записей"), "registry entry", "エントリ", "entrada", "个注册表项")
 }
 
 fn results_text(n: usize) -> String {
-    count_text(n, ("результат", "результата", "результатов"), "result", "件", "resultado", "个结果", "hasil")
+    count_text(n, ("результат", "результата", "результатов"), "result", "件", "resultado", "个结果")
 }
 
 /// %LOCALAPPDATA%\rs-search\registry-backups\2026-11-15 10-42-07  name.reg
@@ -1807,13 +1850,15 @@ struct View {
     total: usize,
     sel_f: f32,
     caret: bool,
-    cursor: usize,
-    sel: Option<(usize, usize)>,
+    all: bool,
     renaming: bool,
-    menu: Option<(i32, i32, usize)>, // left, top, hot item
+    menu: Option<(i32, i32, usize, usize)>, // left, top, hot item, number of actions
+    menu_items: Vec<usize>, // the actions, as indexes into menu_labels()
     menu_pinned: bool, // the menu's file is already in Start: item 3 reads "Remove from Start"
+    menu_search_pinned: bool, // the menu's file is pinned in search: item 4 reads "Unpin from search"
     purge: Option<PView>,
     run: bool,
+    recent: bool, // rows are the search history (empty query)
 }
 
 /// What the purge panel shows, snapshotted for one paint.
@@ -1842,7 +1887,7 @@ fn purge_view(s: &St) -> Option<PView> {
             glyph: ("\u{E74D}", DANGER),
             title: (winrust_common::t!("Удаляю…", "Deleting\u{2026}", ja: "削除しています…", pt: "Excluindo…", zh: "正在删除…", es: "Eliminando\u{2026}", de: "Wird gelöscht …", fr: "Suppression…", tr: "Siliniyor…", tw: "正在刪除…").into(), c_text()),
             path: path.clone(),
-            lines: vec![(winrust_common::t!("Esc скроет карточку; результат появится при следующем Alt+Space.", "Esc hides this card; the result waits for the next Alt+Space.", ja: "Esc でこのカードを閉じます。結果は次回の Alt+Space で表示されます。", pt: "Esc oculta este cartão; o resultado aparece no próximo Alt+Space.", zh: "按 Esc 隐藏此卡片，结果会在下次 Alt+Space 时显示。", es: "Esc oculta esta tarjeta; el resultado espera al próximo Alt+Espacio.", de: "Esc blendet diese Karte aus; das Ergebnis wartet bis zum nächsten Alt+Space.", fr: "Échap masque cette fenêtre ; le résultat s’affichera au prochain Alt+Espace.", tr: "Esc bu kartı gizler; sonucu sonraki Alt+Space açılışında görürsün.", tw: "按 Esc 隱藏此卡片；結果將在下次按下 Alt+Space 時顯示。").into(), c_dim(), false)],
+            lines: vec![(purge_working_hint(winrust_common::shortcuts::get(winrust_common::shortcuts::Action::SearchOpen), winrust_common::shortcuts::get(winrust_common::shortcuts::Action::SearchWinS)), c_dim(), false)],
             note: String::new(),
             buttons: vec![],
         },
@@ -1975,7 +2020,7 @@ static ICONS_DONE: std::sync::Mutex<Vec<(String, isize)>> = std::sync::Mutex::ne
 /// (a switch drops the old one), so `ime_follow` is called from all of those places, not only at the start of a composition.
 unsafe fn place_ime(h: HWND) {
     use windows_sys::Win32::UI::Input::Ime::{CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow};
-    let (scale, font, text, cursor) = st(|s| (s.scale, s.fonts[F_INPUT], s.text.clone(), s.cursor.min(s.text.len())));
+    let (scale, font, text) = st(|s| (s.scale, s.fonts[F_INPUT], s.text.clone()));
     let p = |v: i32| (v as f32 * scale).round() as i32;
     let mut rc: RECT = zeroed();
     if GetClientRect(h, &mut rc) == 0 {
@@ -1983,19 +2028,12 @@ unsafe fn place_ime(h: HWND) {
     }
     let dc = GetDC(h);
     let old = SelectObject(dc, font as _);
-    let (mut total, mut caret_sz): (SIZE, SIZE) = (zeroed(), zeroed());
-    if !text.is_empty() {
-        GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut total);
-    }
-    if cursor > 0 {
-        GetTextExtentPoint32W(dc, text.as_ptr(), cursor as i32, &mut caret_sz);
-    }
+    let mut size: SIZE = zeroed();
+    GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size);
     SelectObject(dc, old);
     ReleaseDC(h, dc);
-    let box_w = (rc.right - p(24) - p(58) - p(4)).max(0);
-    let overflow = if total.cx <= box_w || caret_sz.cx <= box_w { 0 } else { (caret_sz.cx - box_w).min(total.cx - box_w) };
-    // the same spot draw() puts the caret, kept inside the input area
-    let x = (p(58) - overflow + caret_sz.cx + p(2)).clamp(p(58), (rc.right - p(24)).max(p(58)));
+    // the same spot draw() puts the caret: the end of the text, kept inside the input area
+    let x = (p(58) + size.cx + p(2)).min(rc.right - p(24)).max(p(24));
     // the composition runs at the input row's baseline; the candidate list opens just under the whole input row, so neither
     // the card nor the typed text hides it (it used to start inside the input box, which read as "jumping to the top")
     let (top, bottom) = (p(INPUT_H) / 2 - p(12), p(INPUT_H) + p(6));
@@ -2076,6 +2114,11 @@ unsafe fn ensure_icons(h: HWND) {
         use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         for p in need {
+            if winrust_common::apps::id_of(&p).is_some() {
+                ICONS_DONE.lock().unwrap().push((p.clone(), shell_item_icon(&p)));
+                PostMessageW(hw as HWND, WM_ICONS, 0, 0);
+                continue;
+            }
             let mut fi: SHFILEINFOW = zeroed();
             let path = wide(&icon_path(&p));
             SHGetFileInfoW(path.as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON);
@@ -2089,6 +2132,20 @@ unsafe fn ensure_icons(h: HWND) {
     });
 }
 
+/// The icon of a shell item that is no file ("shell:AppsFolder\<app id>"): the path form of SHGetFileInfoW does not
+/// parse it, its item id list does. 0 = none. Runs on the icon worker (COM is initialized there).
+unsafe fn shell_item_icon(name: &str) -> isize {
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::{SHGFI_PIDL, SHParseDisplayName}};
+    let mut pidl = null_mut();
+    if SHParseDisplayName(wide(name).as_ptr(), null_mut(), &mut pidl, 0, null_mut()) != 0 || pidl.is_null() {
+        return 0;
+    }
+    let mut fi: SHFILEINFOW = zeroed();
+    SHGetFileInfoW(pidl as *const u16, 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON);
+    CoTaskMemFree(pidl as *const _);
+    fi.hIcon as isize
+}
+
 unsafe fn paint(h: HWND) {
     ensure_icons(h);
     let v = st(|s| View {
@@ -2096,22 +2153,27 @@ unsafe fn paint(h: HWND) {
         fonts: s.fonts,
         text: s.text.clone(),
         rows: s.results.iter().enumerate().skip(s.top).take(MAX_ROWS).map(|(i, p)| {
-            let (a, b) = if s.run { run_labels(p, s.run_src.get(i).copied()) } else { labels(p) };
+            let (a, mut b) = if s.run { run_labels(p, s.run_src.get(i).copied()) } else { labels(p) };
+            if !s.run && winrust_common::search::is_pinned(&s.pins, p) {
+                b = format!("{}  \u{00B7}  {b}", winrust_common::t!("Закреплено", "Pinned", ja: "ピン留め済み", pt: "Fixado", zh: "已置顶", es: "Fijado", de: "Angeheftet", fr: "Épinglé", tr: "Sabitlendi", tw: "已置頂", ko: "고정됨"));
+            }
             (a, b, s.icons.get(p).copied().unwrap_or(0), quick::split(p).map_or(String::new(), |q| q.2.to_string()))
         }).collect(),
         total: s.results.len(),
         sel_f: s.sel_f,
         caret: s.caret,
-        cursor: s.cursor.min(s.text.len()),
-        sel: sel_range(s.text.len(), s.cursor, s.anchor),
+        all: s.all,
         renaming: s.rename.is_some(),
         menu: s.menu.as_ref().map(|m| {
             let (l, t, ..) = menu_rect(s, m);
-            (l, t, m.hot)
+            (l, t, m.hot, m.len)
         }),
-        menu_pinned: s.menu.as_ref().is_some_and(|m| start_pinned(&m.path)),
+        menu_items: s.menu.as_ref().map(|m| m.items.clone()).unwrap_or_default(),
+        menu_pinned: !s.run && s.menu.as_ref().is_some_and(|m| start_pinned(&m.path)),
+        menu_search_pinned: !s.run && s.menu.as_ref().is_some_and(|m| winrust_common::search::is_pinned(&s.pins, &m.path)),
         purge: purge_view(s),
         run: s.run,
+        recent: s.recent,
     });
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(h, &mut ps);
@@ -2190,29 +2252,19 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         let hint = if v.run { winrust_common::t!("Программа, папка, документ или сайт", "Type a program, folder, document or website", ja: "プログラム、フォルダー、ドキュメント、Web サイトを入力", pt: "Digite um programa, pasta, documento ou site", zh: "键入程序、文件夹、文档或网站", es: "Escribe un programa, carpeta, documento o sitio web", de: "Programm, Ordner, Dokument oder Website eingeben", fr: "Saisissez le nom d’un programme, dossier, document ou site web", tr: "Program, klasör, belge veya web sitesi yaz", tw: "輸入程式、資料夾、文件或網站", ko: "프로그램, 폴더, 문서 또는 웹사이트 입력") } else { winrust_common::t!("Файлы, приложения, команды  ·  mods — магазин модов", "Files, apps, commands  ·  mods opens the mod store", ja: "ファイル、アプリ、コマンド  ·  mods で MOD ストア", pt: "Arquivos, apps, comandos  ·  mods abre a loja de mods", zh: "文件、应用、命令  ·  输入 mods 打开模组商店", es: "Archivos, apps, comandos  ·  «mods» abre la tienda de mods", de: "Dateien, Apps, Befehle  ·  mods öffnet den Mod-Store", fr: "Fichiers, applications, commandes · « mods » ouvre la boutique de mods", tr: "Dosyalar, uygulamalar, komutlar · mod mağazası için mods yaz", tw: "檔案、應用程式、命令  ·  輸入 mods 開啟模組商店", ko: "파일, 앱, 명령어 · mods 입력 시 모드 스토어 열기") };
         text(dc, v.fonts[F_INPUT], c_faint(), area, hint, DT_SINGLELINE | DT_VCENTER);
     } else {
-        let extent = |n: usize| -> i32 {
-            let mut size: SIZE = zeroed();
-            if n > 0 {
-                GetTextExtentPoint32W(dc, v.text.as_ptr(), n.min(v.text.len()) as i32, &mut size);
-            }
-            size.cx
-        };
+        let mut size: SIZE = zeroed();
         let old = SelectObject(dc, v.fonts[F_INPUT] as _);
-        let total_w = extent(v.text.len());
-        let caret_x = extent(v.cursor);
-        let box_w = (area.right - area.left - p(4)).max(0);
-        let overflow = if total_w <= box_w || caret_x <= box_w { 0 } else { (caret_x - box_w).min(total_w - box_w) };
+        GetTextExtentPoint32W(dc, v.text.as_ptr(), v.text.len() as i32, &mut size);
+        SelectObject(dc, old);
+        let overflow = (size.cx - (area.right - area.left - p(4))).max(0); // keep the end (caret) in view
         let saved = SaveDC(dc);
         IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
-        if let Some((sl, sr)) = v.sel {
-            let (x0, x1) = (area.left - overflow + extent(sl), area.left - overflow + extent(sr));
-            fill(dc, x0, mid - p(13), x1, mid + p(13), c_border());
+        if v.all {
+            fill(dc, area.left - overflow, mid - p(13), area.left - overflow + size.cx, mid + p(13), c_border());
         }
-        SelectObject(dc, old);
         text(dc, v.fonts[F_INPUT], c_text(), RECT { left: area.left - overflow, ..area }, &shown, DT_SINGLELINE | DT_VCENTER | DT_NOCLIP);
         if v.caret {
-            let cx = area.left - overflow + caret_x;
-            fill(dc, cx + p(1), mid - p(13), cx + p(3), mid + p(13), c_accent());
+            fill(dc, area.left - overflow + size.cx + p(2), mid - p(13), area.left - overflow + size.cx + p(4), mid + p(13), c_accent());
         }
         RestoreDC(dc, saved);
     }
@@ -2246,25 +2298,30 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         text(dc, v.fonts[F_PATH], c_dim(), RECT { left, top: y0 + p(29), right, bottom: y0 + p(47) }, sub, DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     let foot_y = rows_top + (nrows as f32 * row_h) as i32;
-    let more = if v.total > nrows { format!("   \u{2022}   {}", results_text(v.total)) } else { String::new() };
+    let more = if v.total > nrows { format!("   \u{2022}   {}", if v.recent { items_text(v.total) } else { results_text(v.total) }) } else { String::new() };
     text(
         dc,
         v.fonts[F_HINT],
         c_faint(),
         RECT { left: p(PAD + 16), top: foot_y + p(4), right: w - p(PAD + 14), bottom: foot_y + p(FOOT_H) },
         &if v.run {
-            winrust_common::t!("\u{21B5} выполнить     Ctrl+Shift+\u{21B5} от администратора     Tab дополнить     Esc закрыть", "\u{21B5} run     Ctrl+Shift+\u{21B5} as administrator     Tab complete     Esc close", ja: "\u{21B5} 実行     Ctrl+Shift+\u{21B5} 管理者として実行     Tab 補完     Esc 閉じる", pt: "\u{21B5} executar     Ctrl+Shift+\u{21B5} como administrador     Tab completar     Esc fechar", zh: "↵ 运行     Ctrl+Shift+↵ 以管理员身份运行     Tab 补全     Esc 关闭", es: "\u{21B5} ejecutar     Ctrl+Shift+\u{21B5} como administrador     Tab completar     Esc cerrar", de: "↵ ausführen     Strg+Umschalt+↵ als Administrator     Tab vervollständigen     Esc schließen", fr: "↵ exécuter     Ctrl+Shift+↵ en tant qu’administrateur     Tab compléter     Esc fermer", tr: "↵ çalıştır     Ctrl+Shift+↵ yönetici olarak     Tab tamamla     Esc kapat", tw: "↵ 執行     Ctrl+Shift+↵ 以系統管理員身分執行     Tab 自動完成     Esc 關閉").to_string()
+            winrust_common::t!("{21B5} выполнить     Ctrl+Shift+{21B5} от администратора     Tab дополнить     Esc закрыть", "\u{21B5} run     Ctrl+Shift+\u{21B5} as administrator     Tab complete     Esc close", ja: "{21B5} 実行     Ctrl+Shift+{21B5} 管理者として実行     Tab 補完     Esc 閉じる", pt: "{21B5} executar     Ctrl+Shift+{21B5} como administrador     Tab completar     Esc fechar", zh: "↵ 运行     Ctrl+Shift+↵ 以管理员身份运行     Tab 补全     Esc 关闭", es: "\u{21B5} ejecutar     Ctrl+Shift+\u{21B5} como administrador     Tab completar     Esc cerrar", de: "↵ ausführen     Strg+Umschalt+↵ als Administrator     Tab vervollständigen     Esc schließen", fr: "↵ exécuter     Ctrl+Shift+↵ en tant qu’administrateur     Tab compléter     Esc fermer", tr: "↵ çalıştır     Ctrl+Shift+↵ yönetici olarak     Tab tamamla     Esc kapat", tw: "↵ 執行     Ctrl+Shift+↵ 以系統管理員身分執行     Tab 自動完成     Esc 關閉").to_string()
         } else if v.renaming {
             winrust_common::t!("Новое имя     ↵ переименовать     Esc отмена", "Type the new name     \u{21B5} rename     Esc cancel", ja: "新しい名前     ↵ 名前の変更     Esc キャンセル", pt: "Novo nome     ↵ renomear     Esc cancelar", zh: "新名称     ↵ 重命名     Esc 取消", es: "Escribe el nombre nuevo     \u{21B5} cambiar nombre     Esc cancelar", de: "Neuen Namen eingeben     ↵ umbenennen     Esc abbrechen", fr: "Saisissez le nouveau nom     ↵ renommer     Esc annuler", tr: "Yeni adı yaz     ↵ yeniden adlandır     Esc iptal", tw: "輸入新名稱     ↵ 重新命名     Esc 取消").to_string()
         } else {
-            winrust_common::tf!("\u{2191}\u{2193} выбор     \u{21B5} открыть     Ctrl+\u{21B5} папка     ПКМ меню     Esc закрыть{}", "\u{2191}\u{2193} select     \u{21B5} open     Ctrl+\u{21B5} folder     Right-click menu     Esc close{}", ja: "\u{2191}\u{2193} 選択     \u{21B5} 開く     Ctrl+\u{21B5} フォルダー     右クリック メニュー     Esc 閉じる{}", pt: "\u{2191}\u{2193} selecionar     \u{21B5} abrir     Ctrl+\u{21B5} pasta     Menu do botão direito     Esc fechar{}", zh: "\u{2191}\u{2193} 选择     \u{21B5} 打开     Ctrl+\u{21B5} 文件夹     右键菜单     Esc 关闭{}", es: "\u{2191}\u{2193} seleccionar     \u{21B5} abrir     Ctrl+\u{21B5} carpeta     Clic derecho: menú     Esc cerrar{}", de: "↑↓ auswählen     ↵ öffnen     Strg+↵ Ordner     Rechtsklick Menü     Esc schließen{}", fr: "↑↓ sélectionner     ↵ ouvrir     Ctrl+↵ dossier     menu clic droit     Esc fermer{}", tr: "↑↓ seç     ↵ aç     Ctrl+↵ klasör     Sağ tık menüsü     Esc kapat{}", tw: "\u{2191}\u{2193} 選擇     \u{21B5} 開啟     Ctrl+\u{21B5} 資料夾     右鍵選單     Esc 關閉{}", more)
+            let hint: String = winrust_common::tf!("\u{2191}\u{2193} выбор     \u{21B5} открыть     Ctrl+\u{21B5} папка     ПКМ меню     Esc закрыть{}", "\u{2191}\u{2193} select     \u{21B5} open     Ctrl+\u{21B5} folder     Right-click menu     Esc close{}", ja: "\u{2191}\u{2193} 選択     \u{21B5} 開く     Ctrl+\u{21B5} フォルダー     右クリック メニュー     Esc 閉じる{}", pt: "\u{2191}\u{2193} selecionar     \u{21B5} abrir     Ctrl+\u{21B5} pasta     Menu do botão direito     Esc fechar{}", zh: "\u{2191}\u{2193} 选择     \u{21B5} 打开     Ctrl+\u{21B5} 文件夹     右键菜单     Esc 关闭{}", es: "\u{2191}\u{2193} seleccionar     \u{21B5} abrir     Ctrl+\u{21B5} carpeta     Clic derecho: menú     Esc cerrar{}", de: "↑↓ auswählen     ↵ öffnen     Strg+↵ Ordner     Rechtsklick Menü     Esc schließen{}", fr: "↑↓ sélectionner     ↵ ouvrir     Ctrl+↵ dossier     menu clic droit     Esc fermer{}", tr: "↑↓ seç     ↵ aç     Ctrl+↵ klasör     Sağ tık menüsü     Esc kapat{}", tw: "\u{2191}\u{2193} 選擇     \u{21B5} 開啟     Ctrl+\u{21B5} 資料夾     右鍵選單     Esc 關閉{}", more);
+            if v.recent {
+                format!("{}   \u{00B7}   {hint}", winrust_common::t!("Недавние", "Recent", ja: "最近", pt: "Recentes", zh: "最近打开", es: "Recientes", de: "Zuletzt geöffnet", fr: "Récents", tr: "Son kullanılanlar", tw: "最近開啟", ko: "최근 항목"))
+            } else {
+                hint
+            }
         },
         DT_SINGLELINE | DT_VCENTER,
     );
 
-    if let Some((l, t, hot)) = v.menu {
+    if let Some((l, t, hot, len)) = v.menu {
         let (mw, pad, ih) = (p(MENU_W), p(MENU_PAD), p(MENU_ITEM_H));
-        let mh = pad * 2 + menu_len() as i32 * ih;
+        let mh = pad * 2 + len as i32 * ih;
         let mut g: *mut GpGraphics = null_mut();
         GdipCreateFromHDC(dc, &mut g);
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
@@ -2272,10 +2329,17 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         round_rect(g, (l + 1) as f32, (t + 1) as f32, (mw - 2) as f32, (mh - 2) as f32, 9.0 * s, c_menu_bg());
         round_rect(g, (l + pad) as f32, (t + pad + hot as i32 * ih) as f32, (mw - 2 * pad) as f32, ih as f32, 7.0 * s, c_menu_hot());
         GdipDeleteGraphics(g);
-        for (i, label) in menu_labels().iter().enumerate() {
-            let label = if i == 3 && v.menu_pinned { winrust_common::t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除", es: "Quitar de Inicio", de: "Aus Start entfernen", fr: "Retirer de Démarrer", tr: "Başlat'tan kaldır", tw: "從開始功能表移除") } else { label };
+        for (i, &item) in v.menu_items.iter().enumerate().take(len) {
+            let label = menu_labels()[item];
+            let label = if item == 4 && v.menu_pinned {
+                winrust_common::t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除", es: "Quitar de Inicio", de: "Aus Start entfernen", fr: "Retirer de Démarrer", tr: "Başlat'tan kaldır", tw: "從開始功能表移除")
+            } else if item == 5 && v.menu_search_pinned {
+                winrust_common::t!("Открепить в поиске", "Unpin from search", ja: "検索のピン留めを外す", pt: "Desafixar da busca", zh: "取消搜索置顶", es: "Dejar de fijar en la búsqueda", de: "In der Suche lösen", fr: "Désépingler de la recherche", tr: "Aramadaki sabitlemeyi kaldır", tw: "取消搜尋置頂", ko: "검색 고정 해제")
+            } else {
+                label
+            };
             let y0 = t + pad + i as i32 * ih;
-            let c = if i == menu_len() - 1 { DANGER } else { c_text() };
+            let c = if !v.run && item == menu_labels().len() - 1 { DANGER } else { c_text() };
             text(dc, v.fonts[F_PATH], c, RECT { left: l + pad + p(12), top: y0, right: l + mw - pad, bottom: y0 + ih }, label, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
     }
@@ -2314,6 +2378,9 @@ fn search_host_guard() {
 }
 
 fn main() {
+    if winrust_common::extract::serve_filter() {
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--check") {
         std::process::exit(mods_rt::check_cli(&std::env::args().nth(2).unwrap_or_default()));
     }
@@ -2357,11 +2424,16 @@ fn main() {
             return;
         }
 
+        winrust_common::shortcuts::allow_broadcast(main as _);
+        SetTimer(main, T_SHORTCUTS, 30_000, None);
         st(|s| s.scale = scale);
+        winrust_common::apps::refresh_if_older(std::time::Duration::ZERO); // read once now: the first search must not wait
         apply_style(main);
 
-        if RegisterHotKey(main, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) == 0 {
-            MessageBoxW(null_mut(), wide(winrust_common::t!("Alt+Space занят (запускатель уже работает?)", "Alt+Space is taken (is the launcher already running?)", ja: "Alt+Space は使用中です（ランチャーが既に実行中では？）", pt: "Alt+Space está em uso (o iniciador já está em execução?)", zh: "Alt+Space 已被占用（启动器是否已在运行？）", es: "Alt+Espacio ya está en uso (¿el buscador ya está abierto?)", de: "Alt+Space ist belegt (läuft der Launcher bereits?)", fr: "Alt+Espace est déjà utilisé (le lanceur est-il déjà en cours d’exécution ?)", tr: "Alt+Space kullanımda (başlatıcı zaten açık olabilir mi?)", tw: "Alt+Space 已被佔用（啟動器是否已在執行中？）")).as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
+        if sync_hotkeys(main, true) == Some(false) {
+            let key = winrust_common::shortcuts::get(winrust_common::shortcuts::Action::SearchOpen).display();
+            let text = winrust_common::tf!("{} занят (запускатель уже работает?)", "{} is taken (is the launcher already running?)", ja: "{} は使用中です（ランチャーが既に実行中では？）", pt: "{} está em uso (o iniciador já está em execução?)", zh: "{} 已被占用（启动器是否已在运行？）", key);
+            MessageBoxW(null_mut(), wide(&text).as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
             return;
         }
         load_mods(main);
@@ -2370,13 +2442,22 @@ fn main() {
         // Only when the installer's block is present (an uninstalled / unblocked setup must get its search back).
         let blocked = winrust_common::reg::exists(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe", Some("Debugger"));
         if blocked {
-            std::thread::spawn(|| search_host_guard());
+            std::thread::spawn(search_host_guard);
         }
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+fn purge_working_hint(open: winrust_common::shortcuts::Shortcut, alt: winrust_common::shortcuts::Shortcut) -> String {
+    let sc = if !open.is_none() { open } else { alt };
+    if sc.is_none() {
+        winrust_common::t!("Esc скроет карточку; результат появится при следующем открытии поиска.", "Esc hides this card; the result waits until you open search again.", ja: "Esc でこのカードを閉じます。結果は次回検索を開いたときに表示されます。", pt: "Esc oculta este cartão; o resultado aparece na próxima vez que abrir a pesquisa.", zh: "按 Esc 隐藏此卡片，结果会在下次打开搜索时显示。", es: "Esc oculta esta tarjeta; el resultado espera hasta la próxima vez que abras la búsqueda.", de: "Esc blendet diese Karte aus; das Ergebnis erscheint beim nächsten Öffnen der Suche.", fr: "Échap masque cette fenêtre\u{00A0}; le résultat s’affichera à la prochaine ouverture de la recherche.", tr: "Esc bu kartı gizler; sonuç aramayı bir sonraki açışında görünür.", tw: "按 Esc 隱藏此卡片；結果將在下次開啟搜尋時顯示。").into()
+    } else {
+        winrust_common::tf!("Esc скроет карточку; результат появится при следующем {}.", "Esc hides this card; the result waits for the next {}.", ja: "Esc でこのカードを閉じます。結果は次回の {} で表示されます。", pt: "Esc oculta este cartão; o resultado aparece no próximo {}.", zh: "按 Esc 隐藏此卡片，结果会在下次 {} 时显示。", es: "Esc oculta esta tarjeta; el resultado espera al próximo {}.", de: "Esc blendet diese Karte aus; das Ergebnis wartet bis zum nächsten {}.", fr: "Échap masque cette fenêtre\u{00A0}; le résultat s’affichera au prochain {}.", tr: "Esc bu kartı gizler; sonucu sonraki {} açılışında görürsün.", tw: "按 Esc 隱藏此卡片；結果將在下次按下 {} 時顯示。", sc.format())
     }
 }
 
@@ -2418,37 +2499,59 @@ mod tests {
     }
 
     #[test]
-    fn input_selection_and_caret_editing() {
-        let mut t: Vec<u16> = "hello world".encode_utf16().collect();
-        let mut cur = t.len();
-        let mut anc = None;
+    fn purge_working_hint_follows_search_shortcuts() {
+        use winrust_common::shortcuts::{Action, MOD_CONTROL, NONE, Shortcut};
+        assert!(purge_working_hint(Action::SearchOpen.default(), Action::SearchWinS.default()).contains("Alt+Space"));
+        assert!(purge_working_hint(Shortcut::new(MOD_CONTROL, 0x20), Action::SearchWinS.default()).contains("Ctrl+Space"));
+        assert!(purge_working_hint(NONE, Action::SearchWinS.default()).contains("Win+S"));
+        let off = purge_working_hint(NONE, NONE);
+        assert!(!off.contains("Alt+Space") && !off.contains("Win+S") && !off.contains("none"), "{off}");
+    }
 
-        // Shift+Ctrl+Left selects "world", typing replaces just "world"
-        step_lr(&t, &mut cur, &mut anc, false, true, true);
-        assert_eq!(sel_range(t.len(), cur, anc), Some((6, 11)));
-        insert_utf16(&mut t, &mut cur, &mut anc, &"rust".encode_utf16().collect::<Vec<_>>());
-        assert_eq!(String::from_utf16_lossy(&t), "hello rust");
-        assert_eq!((cur, anc), (10, None));
+    #[test]
+    fn launcher_hotkey_sig_tracks_only_search_hotkeys_and_bar() {
+        use winrust_common::shortcuts::{defaults, Action, MOD_CONTROL, Shortcut};
+        let t = defaults();
+        let mut other_tool = t;
+        other_tool[Action::ExplorerRefresh as usize] = Shortcut::new(MOD_CONTROL, 0x52);
+        assert_eq!(launcher_hotkey_sig(&t, false), launcher_hotkey_sig(&other_tool, false));
 
-        // Left without Shift moves inside, Shift+Home selects prefix, Delete removes prefix
-        step_lr(&t, &mut cur, &mut anc, false, true, false); // to start of "rust" (6)
-        assert_eq!(cur, 6);
-        move_caret(&t, &mut cur, &mut anc, 0, true);
-        assert_eq!(sel_range(t.len(), cur, anc), Some((0, 6)));
-        delete_edit(&mut t, &mut cur, &mut anc, false);
-        assert_eq!(String::from_utf16_lossy(&t), "rust");
-        assert_eq!((cur, anc), (0, None));
+        let mut search_changed = t;
+        search_changed[Action::SearchOpen as usize] = Shortcut::new(MOD_CONTROL, 0x20);
+        assert_ne!(launcher_hotkey_sig(&t, false), launcher_hotkey_sig(&search_changed, false));
+        assert_ne!(launcher_hotkey_sig(&t, false), launcher_hotkey_sig(&t, true));
+    }
+}
 
-        // Surrogate pairs move as a single unit
-        let mut surf: Vec<u16> = "a🦀b".encode_utf16().collect();
-        let mut sc = surf.len();
-        let mut sa = None;
-        step_lr(&surf, &mut sc, &mut sa, false, false, false); // before 'b'
-        assert_eq!(sc, 3);
-        step_lr(&surf, &mut sc, &mut sa, false, false, true); // select surrogate pair
-        assert_eq!(sel_range(surf.len(), sc, sa), Some((1, 3)));
-        backspace_edit(&mut surf, &mut sc, &mut sa, false);
-        assert_eq!(String::from_utf16_lossy(&surf), "ab");
-        assert_eq!((sc, sa), (1, None));
+#[cfg(test)]
+mod query_utf16_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_split_han_pair_at_limit_but_accepts_it_when_room_exists() {
+        let c = '\u{20000}';
+        let mut pair = [0u16; 2];
+        c.encode_utf16(&mut pair);
+        let mut state = St { text: vec![0x4e2d; 199], ..St::default() };
+        assert!(!append_input(&mut state, pair[0]));
+        assert_eq!(state.text.len(), 199);
+        assert!(!append_input(&mut state, pair[1]));
+        assert_eq!(String::from_utf16(&state.text).unwrap(), "\u{4e2d}".repeat(199));
+        state.text.pop();
+        assert!(!append_input(&mut state, pair[0]));
+        assert!(append_input(&mut state, pair[1]));
+        assert_eq!(String::from_utf16(&state.text).unwrap(), "\u{4e2d}".repeat(198) + "\u{20000}");
+    }
+
+    #[test]
+    fn waits_for_valid_input_before_replacing_selection() {
+        let mut state = St { text: vec![65, 66], all: true, ..St::default() };
+        assert!(!append_input(&mut state, 0xdc00));
+        assert!(!append_input(&mut state, 0xd840));
+        assert!(state.all);
+        assert_eq!(state.text, [65, 66]);
+        assert!(append_input(&mut state, 0xdc00));
+        assert!(!state.all);
+        assert_eq!(String::from_utf16(&state.text).unwrap(), "\u{20000}");
     }
 }

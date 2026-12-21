@@ -3,8 +3,10 @@
 // Left/Right, Space, Backspace, PgUp/PgDn: previous / next    Home/End: first / last    wheel: zoom    drag: pan
 // double click, F: fit <-> 100%    1: 100%    R / Shift+R: turn right / left    Del: to the Recycle Bin    Esc: close
 // shortcuts: files sorted by plain case-insensitive name (no "2 before 10" ordering), only the shown picture is decoded
-// (no preloading of neighbours). Shown smaller than it is, the picture is scaled by WIC's high-quality filter, once per size.
+// (no preloading of neighbours). Shown smaller than it is, the picture is scaled by WIC's high-quality filter, once per picture and size.
+mod cache;
 mod decode;
+mod frame;
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -40,7 +42,8 @@ struct App {
     drag: Option<(i32, i32)>,
     font: isize,
     dpi: i32,
-    small: Option<(i32, i32, Vec<u8>)>, // the picture scaled down to the size it is shown at, kept until that changes
+    small: cache::Scaled, // the picture scaled down to the size it is shown at, kept while it is still that picture there
+    img_gen: u32, // bumped whenever `img` is replaced: the scaled copy is of the old pixels even at the same size (#510)
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 
@@ -67,7 +70,7 @@ fn open(hwnd: HWND, path: &Path) {
 fn load(hwnd: HWND) {
     let Some(path) = APP.with_borrow_mut(|a| {
         (a.zoom, a.off) = (None, (0.0, 0.0));
-        a.small = None;
+        a.small.clear();
         let p = a.files.get(a.idx).cloned();
         a.note = if p.is_some() { "...".into() } else { String::new() };
         p
@@ -120,6 +123,48 @@ fn title(hwnd: HWND) {
     unsafe { SetWindowTextW(hwnd, wide(&t).as_ptr()) };
 }
 
+/// Source and destination rectangles for `StretchDIBits`, clipped to the visible client area.
+/// `src_y` is in GDI's bottom-up DIB coordinate space (required even when `biHeight < 0`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct BlitRect {
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+}
+
+/// Clips a `sw` x `sh` DIB drawn at `(x, y)` with scale `(sx, sy)` to the client area `cw` x `ch`.
+/// Keeps `StretchDIBits` near the window size so GDI's `COLORONCOLOR` 32,767 px stretch limit never blanks
+/// wide images or deeply zoomed views.
+fn clip_blit(cw: i32, ch: i32, sw: i32, sh: i32, x: f64, y: f64, sx: f64, sy: f64) -> Option<BlitRect> {
+    if cw <= 0 || ch <= 0 || sw <= 0 || sh <= 0 || sx <= 0.0 || sy <= 0.0 {
+        return None;
+    }
+    let axis = |c: i32, s: i32, origin: f64, scale: f64| -> Option<(i32, i32, i32, i32)> {
+        let s0 = ((-origin) / scale).floor().clamp(0.0, s as f64) as i32;
+        let s1 = ((c as f64 - origin) / scale).ceil().clamp(0.0, s as f64) as i32;
+        if s0 >= s1 {
+            return None;
+        }
+        let d0 = (origin + s0 as f64 * scale + 0.5).floor();
+        let d1 = (origin + s1 as f64 * scale + 0.5).floor();
+        let dw = (d1 - d0) as i32;
+        if dw <= 0 {
+            return None;
+        }
+        Some((d0 as i32, dw, s0, s1 - s0))
+    };
+    let (dst_x, dst_w, src_x, src_w) = axis(cw, sw, x, sx)?;
+    let (dst_y, dst_h, src_y_top, src_h) = axis(ch, sh, y, sy)?;
+    // StretchDIBits measures ySrc from the bottom of the DIB even when biHeight is negative (top-down).
+    let src_y = sh - (src_y_top + src_h);
+    Some(BlitRect { dst_x, dst_y, dst_w, dst_h, src_x, src_y, src_w, src_h })
+}
+
 unsafe fn paint(hwnd: HWND) {
     unsafe {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -136,21 +181,29 @@ unsafe fn paint(hwnd: HWND) {
         APP.with_borrow_mut(|a| {
             if let Some((z, x, y)) = view(a, cw as f64, ch as f64) {
                 let (iw, ih) = a.img.as_ref().map_or((1, 1), |i| (i.w, i.h));
-                let (dw, dh) = ((iw as f64 * z).round() as i32, (ih as f64 * z).round() as i32);
-                // smaller than it is: the high-quality copy for this size (made once), drawn 1:1
-                if z < 1.0 && dw > 0 && dh > 0 && a.small.as_ref().is_none_or(|s| (s.0, s.1) != (dw, dh)) {
-                    a.small = a.img.as_ref().and_then(|i| decode::scaled(i, dw, dh)).map(|p| (dw, dh, p));
+                let (dw, dh) = if z < 1.0 {
+                    ((iw as f64 * z).round() as i32, (ih as f64 * z).round() as i32)
+                } else {
+                    (0, 0)
+                };
+                // smaller than it is: the high-quality copy for this picture at this size (made once), drawn 1:1
+                if z < 1.0 && dw > 0 && dh > 0 && a.small.get(a.img_gen, dw, dh).is_none() {
+                    if let Some(p) = a.img.as_ref().and_then(|i| decode::scaled(i, dw, dh)) {
+                        a.small.set(a.img_gen, dw, dh, p);
+                    }
                 }
                 let Some(i) = a.img.as_ref() else { return };
-                let (sw, sh, px) = match &a.small {
-                    Some((w, h, p)) if z < 1.0 && (*w, *h) == (dw, dh) => (*w, *h, p.as_slice()),
-                    _ => (i.w, i.h, i.bgra.as_slice()),
+                let (sw, sh, px, sx, sy) = match a.small.get(a.img_gen, dw, dh) {
+                    Some(p) if z < 1.0 => (dw, dh, p, 1.0, 1.0),
+                    _ => (i.w, i.h, i.bgra.as_slice(), z, z),
                 };
-                let mut bi: BITMAPINFO = std::mem::zeroed();
-                bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: sw, biHeight: -sh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
-                SetStretchBltMode(mem, if z < 1.0 { HALFTONE } else { COLORONCOLOR } as _);
-                SetBrushOrgEx(mem, 0, 0, null_mut());
-                StretchDIBits(mem, x as i32, y as i32, dw, dh, 0, 0, sw, sh, px.as_ptr() as _, &bi, DIB_RGB_COLORS, SRCCOPY);
+                if let Some(r) = clip_blit(cw, ch, sw, sh, x, y, sx, sy) {
+                    let mut bi: BITMAPINFO = std::mem::zeroed();
+                    bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: sw, biHeight: -sh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
+                    SetStretchBltMode(mem, if z < 1.0 { HALFTONE } else { COLORONCOLOR } as _);
+                    SetBrushOrgEx(mem, 0, 0, null_mut());
+                    StretchDIBits(mem, r.dst_x, r.dst_y, r.dst_w, r.dst_h, r.src_x, r.src_y, r.src_w, r.src_h, px.as_ptr() as _, &bi, DIB_RGB_COLORS, SRCCOPY);
+                }
             } else {
                 SelectObject(mem, a.font as _);
                 SetBkMode(mem, TRANSPARENT as _);
@@ -187,6 +240,11 @@ fn delete_current(hwnd: HWND) {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if msg == winrust_common::style::msg() {
+            frame::refresh(hwnd);
+            winrust_common::icons::apply(hwnd, 1);
+            return 0;
+        }
         let client = || {
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
@@ -199,6 +257,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 APP.with_borrow_mut(|a| (a.dpi, a.font) = (dpi, f as isize));
                 DragAcceptFiles(hwnd, 1);
                 0
+            }
+            WM_THEMECHANGED | WM_SETTINGCHANGE => {
+                let result = DefWindowProcW(hwnd, msg, wp, lp);
+                frame::refresh(hwnd);
+                result
             }
             WM_PAINT => {
                 paint(hwnd);
@@ -224,7 +287,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let (g, r) = *Box::from_raw(lp as *mut (u32, Result<decode::Img, String>));
                 if g == GEN.load(Relaxed) {
                     APP.with_borrow_mut(|a| match r {
-                        Ok(i) => (a.img, a.note) = (Some(i), String::new()),
+                        Ok(i) => {
+                            a.img_gen = a.img_gen.wrapping_add(1); // new pixels: the scaled copy is stale even at the same size (#510)
+                            (a.img, a.note) = (Some(i), String::new())
+                        }
                         Err(e) => (a.img, a.note) = (None, winrust_common::tf!("Не удалось открыть это изображение: {}", "Cannot open this picture: {}", ja: "この画像を開けません: {}", pt: "Não foi possível abrir esta imagem: {}", zh: "无法打开这张图片：{}", es: "No se puede abrir esta imagen: {}", de: "Dieses Bild kann nicht geöffnet werden: {}", fr: "Impossible d’ouvrir cette image : {}", tr: "Bu resim açılamadı: {}", tw: "無法開啟此圖片：{}", e)),
                     });
                     InvalidateRect(hwnd, null(), 0);
@@ -283,34 +349,40 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 title(hwnd);
                 0
             }
-            WM_KEYDOWN => {
-                match wp as u16 {
-                    VK_ESCAPE => {
-                        DestroyWindow(hwnd);
+            m if m == winrust_common::shortcuts::msg() => {
+                winrust_common::shortcuts::reload();
+                0
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                use winrust_common::shortcuts::{current_mods, snapshot};
+                if let Some(act) = photo_key_action(&snapshot(), wp as u32, current_mods()) {
+                    match act {
+                        KeyAction::Close => { DestroyWindow(hwnd); }
+                        KeyAction::Next => go(hwnd, |i, n| (i + 1).min(n.saturating_sub(1))),
+                        KeyAction::Prev => go(hwnd, |i, _| i.saturating_sub(1)),
+                        KeyAction::First => go(hwnd, |_, _| 0),
+                        KeyAction::Last => go(hwnd, |_, n| n.saturating_sub(1)),
+                        KeyAction::Delete => delete_current(hwnd),
+                        KeyAction::ActualSize | KeyAction::Fit => {
+                            let one = act == KeyAction::ActualSize;
+                            APP.with_borrow_mut(|a| (a.zoom, a.off) = (if one { Some(1.0) } else { None }, (0.0, 0.0)));
+                            InvalidateRect(hwnd, null(), 0);
+                            title(hwnd);
+                        }
+                        KeyAction::Rotate(cw) => {
+                            // R: a quarter turn right (Shift: left); the view fits again
+                            APP.with_borrow_mut(|a| {
+                                if let Some(i) = a.img.as_ref() {
+                                    a.img = Some(decode::turned(i, cw));
+                                    a.img_gen = a.img_gen.wrapping_add(1);
+                                    (a.zoom, a.off) = (None, (0.0, 0.0));
+                                    a.small.clear();
+                                }
+                            });
+                            InvalidateRect(hwnd, null(), 0);
+                            title(hwnd);
+                        }
                     }
-                    VK_RIGHT | VK_SPACE | VK_NEXT => go(hwnd, |i, n| (i + 1).min(n.saturating_sub(1))),
-                    VK_LEFT | VK_BACK | VK_PRIOR => go(hwnd, |i, _| i.saturating_sub(1)),
-                    VK_HOME => go(hwnd, |_, _| 0),
-                    VK_END => go(hwnd, |_, n| n.saturating_sub(1)),
-                    VK_DELETE => delete_current(hwnd),
-                    0x52 => {
-                        // R: a quarter turn right (Shift: left); the view fits again
-                        let cw = GetKeyState(VK_SHIFT as i32) >= 0;
-                        APP.with_borrow_mut(|a| {
-                            if let Some(i) = a.img.as_ref() {
-                                a.img = Some(decode::turned(i, cw));
-                                (a.zoom, a.off, a.small) = (None, (0.0, 0.0), None);
-                            }
-                        });
-                        InvalidateRect(hwnd, null(), 0);
-                        title(hwnd);
-                    }
-                    k if k == b'1' as u16 || k == b'F' as u16 || k == b'0' as u16 => {
-                        APP.with_borrow_mut(|a| (a.zoom, a.off) = (if k == b'1' as u16 { Some(1.0) } else { None }, (0.0, 0.0)));
-                        InvalidateRect(hwnd, null(), 0);
-                        title(hwnd);
-                    }
-                    _ => {}
                 }
                 0
             }
@@ -330,7 +402,12 @@ fn main() {
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustPhoto"));
         let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: null_mut(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, null_mut(), null_mut(), inst, null());
+        let p = winrust_common::place::centered(1280, 800);
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器")).as_ptr(), WS_OVERLAPPEDWINDOW, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
+        if hwnd.is_null() { return; }
+        winrust_common::icons::apply(hwnd, 1);
+        frame::apply(hwnd);
+        ShowWindow(hwnd, SW_SHOW);
         if let Some(p) = std::env::args_os().nth(1) {
             open(hwnd, Path::new(&p));
         }
@@ -338,6 +415,210 @@ fn main() {
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             TranslateMessage(&m);
             DispatchMessageW(&m);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeyAction { Close, Next, Prev, First, Last, Delete, ActualSize, Fit, Rotate(bool) }
+
+/// Maps a key press in PhotoView to its action, keeping navigation alternatives free from other tools' shortcuts.
+fn photo_key_action(table: &winrust_common::shortcuts::Table, vk: u32, mods: u32) -> Option<KeyAction> {
+    use winrust_common::shortcuts::{ALL, Action, Tool};
+    let is = |a: Action| table[a as usize].matches(mods, vk);
+    if vk == VK_ESCAPE as u32 && mods == 0 {
+        return Some(KeyAction::Close);
+    }
+    if is(Action::PhotoNext) { return Some(KeyAction::Next); }
+    if is(Action::PhotoPrev) { return Some(KeyAction::Prev); }
+    if is(Action::PhotoFirst) { return Some(KeyAction::First); }
+    if is(Action::PhotoLast) { return Some(KeyAction::Last); }
+    if is(Action::PhotoDelete) { return Some(KeyAction::Delete); }
+    if is(Action::PhotoActualSize) { return Some(KeyAction::ActualSize); }
+    if is(Action::PhotoFit) { return Some(KeyAction::Fit); }
+    if is(Action::PhotoRotateCw) { return Some(KeyAction::Rotate(true)); }
+    if is(Action::PhotoRotateCcw) { return Some(KeyAction::Rotate(false)); }
+    let taken = |m: u32, k: u32| ALL.iter().any(|&a| a.tool() == Tool::PhotoView && table[a as usize].matches(m, k));
+    if mods == 0 {
+        return match vk as u16 {
+            VK_SPACE | VK_NEXT if !taken(0, vk) => Some(KeyAction::Next),
+            VK_BACK | VK_PRIOR if !taken(0, vk) => Some(KeyAction::Prev),
+            k if k == b'0' as u16 && !taken(0, vk) => Some(KeyAction::Fit),
+            _ => None,
+        };
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winrust_common::shortcuts::{defaults, Action, Shortcut};
+
+    #[test]
+    fn navigation_alternatives_ignore_other_tools_shortcuts() {
+        let t = defaults();
+        // Explorer uses Space and Backspace, WizTree uses Backspace — PhotoView alternatives still work
+        assert_eq!(photo_key_action(&t, VK_SPACE as u32, 0), Some(KeyAction::Next));
+        assert_eq!(photo_key_action(&t, VK_NEXT as u32, 0), Some(KeyAction::Next));
+        assert_eq!(photo_key_action(&t, VK_BACK as u32, 0), Some(KeyAction::Prev));
+        assert_eq!(photo_key_action(&t, VK_PRIOR as u32, 0), Some(KeyAction::Prev));
+        assert_eq!(photo_key_action(&t, b'0' as u32, 0), Some(KeyAction::Fit));
+
+        // Rebinding another tool to PgDn / PgUp / 0 does not disable PhotoView's keys
+        let mut other = t;
+        other[Action::ExplorerRefresh as usize] = Shortcut::new(0, VK_NEXT as u32);
+        other[Action::DiskRefresh as usize] = Shortcut::new(0, VK_PRIOR as u32);
+        other[Action::TaskmgrRefresh as usize] = Shortcut::new(0, b'0' as u32);
+        assert_eq!(photo_key_action(&other, VK_NEXT as u32, 0), Some(KeyAction::Next));
+        assert_eq!(photo_key_action(&other, VK_PRIOR as u32, 0), Some(KeyAction::Prev));
+        assert_eq!(photo_key_action(&other, b'0' as u32, 0), Some(KeyAction::Fit));
+    }
+
+    #[test]
+    fn photo_view_shortcuts_override_navigation_alternatives() {
+        let mut t = defaults();
+        t[Action::PhotoFit as usize] = Shortcut::new(0, VK_SPACE as u32);
+        t[Action::PhotoDelete as usize] = Shortcut::new(0, VK_BACK as u32);
+        assert_eq!(photo_key_action(&t, VK_SPACE as u32, 0), Some(KeyAction::Fit));
+        assert_eq!(photo_key_action(&t, VK_BACK as u32, 0), Some(KeyAction::Delete));
+    }
+
+    #[test]
+    fn r_and_shift_r_rotate_and_first_last_are_configurable() {
+        let mut t = defaults();
+        assert_eq!(photo_key_action(&t, 0x52, 0), Some(KeyAction::Rotate(true)));
+        assert_eq!(photo_key_action(&t, 0x52, winrust_common::shortcuts::MOD_SHIFT), Some(KeyAction::Rotate(false)));
+        assert_eq!(photo_key_action(&t, VK_HOME as u32, 0), Some(KeyAction::First));
+        assert_eq!(photo_key_action(&t, VK_END as u32, 0), Some(KeyAction::Last));
+
+        t[Action::PhotoRotateCw as usize] = Shortcut::new(0, b'E' as u32);
+        t[Action::PhotoRotateCcw as usize] = Shortcut::new(0, b'Q' as u32);
+        t[Action::PhotoFirst as usize] = Shortcut::new(winrust_common::shortcuts::MOD_CONTROL, VK_HOME as u32);
+        t[Action::PhotoLast as usize] = Shortcut::new(winrust_common::shortcuts::MOD_CONTROL, VK_END as u32);
+        assert_eq!(photo_key_action(&t, b'E' as u32, 0), Some(KeyAction::Rotate(true)));
+        assert_eq!(photo_key_action(&t, b'Q' as u32, 0), Some(KeyAction::Rotate(false)));
+        assert_eq!(photo_key_action(&t, 0x52, 0), None);
+        assert_eq!(photo_key_action(&t, VK_HOME as u32, winrust_common::shortcuts::MOD_CONTROL), Some(KeyAction::First));
+        assert_eq!(photo_key_action(&t, VK_END as u32, winrust_common::shortcuts::MOD_CONTROL), Some(KeyAction::Last));
+    }
+
+    #[test]
+    fn clip_blit_keeps_wide_image_and_high_zoom_within_gdi_stretch_limit() {
+        let r = clip_blit(948, 572, 37535, 797, -20000.0, -150.0, 1.0925, 1.0925).expect("visible slice");
+        assert!(r.dst_w < 32768 && r.dst_h < 32768 && r.src_w < 32768 && r.src_h < 32768);
+        assert!(r.dst_x <= 0 && r.dst_x + r.dst_w >= 948);
+        assert!(r.dst_y <= 0 && r.dst_y + r.dst_h >= 572);
+        assert_eq!((r.src_x, r.src_w), (18306, 869));
+        assert_eq!((r.src_y, r.src_h), (797 - (137 + 524), 524));
+
+        // 4000x3000 at max zoom (32x) would be 128000x96000 unclipped
+        let hi = clip_blit(1920, 1080, 4000, 3000, -60000.0, -40000.0, 32.0, 32.0).expect("visible slice");
+        assert!(hi.dst_w < 32768 && hi.dst_h < 32768);
+        assert!(hi.src_w <= 62 && hi.src_h <= 36);
+
+        // panned completely outside the viewport
+        assert_eq!(clip_blit(948, 572, 100, 100, -100.0, 0.0, 1.0, 1.0), None);
+        assert_eq!(clip_blit(948, 572, 100, 100, 948.0, 0.0, 1.0, 1.0), None);
+        assert_eq!(clip_blit(948, 572, 100, 100, 0.0, -100.0, 1.0, 1.0), None);
+        assert_eq!(clip_blit(948, 572, 100, 100, 0.0, 572.0, 1.0, 1.0), None);
+    }
+
+    #[test]
+    fn clip_blit_keeps_exact_one_to_one_size_across_zero() {
+        let r = clip_blit(200, 200, 100, 100, -0.5, -0.5, 1.0, 1.0).expect("visible slice");
+        assert_eq!(r.dst_w, r.src_w);
+        assert_eq!(r.dst_h, r.src_h);
+    }
+
+    #[test]
+    fn stretch_dibits_draws_clipped_wide_image_above_100_percent_and_keeps_top_down_order() {
+        let make_target = |w: i32, h: i32| unsafe {
+            let mem = CreateCompatibleDC(null_mut());
+            assert!(!mem.is_null());
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut bits: *mut core::ffi::c_void = null_mut();
+            let bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bmp.is_null() && !bits.is_null());
+            let old = SelectObject(mem, bmp);
+            let buf = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+            (mem, bmp, old, buf)
+        };
+        let fill = |buf: &mut [u8], px: [u8; 4]| {
+            for p in buf.chunks_exact_mut(4) {
+                p.copy_from_slice(&px);
+            }
+        };
+        let pixel = |buf: &[u8], w: i32, x: i32, y: i32| -> [u8; 3] {
+            let o = ((y * w + x) * 4) as usize;
+            [buf[o], buf[o + 1], buf[o + 2]]
+        };
+        let blit = |mem: HDC, cw: i32, ch: i32, sw: i32, sh: i32, px: &[u8], x: f64, y: f64, z: f64| unsafe {
+            let r = clip_blit(cw, ch, sw, sh, x, y, z, z).expect("visible slice");
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: sw,
+                biHeight: -sh,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            SetStretchBltMode(mem, COLORONCOLOR as _);
+            SetBrushOrgEx(mem, 0, 0, null_mut());
+            StretchDIBits(mem, r.dst_x, r.dst_y, r.dst_w, r.dst_h, r.src_x, r.src_y, r.src_w, r.src_h, px.as_ptr() as _, &bi, DIB_RGB_COLORS, SRCCOPY);
+        };
+
+        // 37535x16 solid green at 109.25% (COLORONCOLOR blanks this unclipped)
+        let (cw, ch) = (948, 572);
+        let (mem, bmp, old, buf) = make_target(cw, ch);
+        let wide_green = [0u8, 200, 0, 255].repeat(37535 * 16);
+        for x in [-20000.0, -40000.0] {
+            fill(buf, [0x33, 0x22, 0x11, 0xFF]);
+            blit(mem, cw, ch, 37535, 16, &wide_green, x, 0.0, 1.0925);
+            assert_eq!(pixel(buf, cw, 100, 8), [0, 200, 0], "green must draw at x={x}");
+        }
+        unsafe {
+            SelectObject(mem, old);
+            DeleteObject(bmp as _);
+            DeleteDC(mem);
+        }
+
+        // 4-band top-down image (Red, Green, Blue, White) panned to y=-50 at 2x
+        let (tw, th) = (200, 200);
+        let (mem, bmp, old, buf) = make_target(tw, th);
+        let mut bands = vec![0u8; 100 * 200 * 4];
+        for yy in 0..200 {
+            let color = match yy / 50 {
+                0 => [0, 0, 255, 255],       // red
+                1 => [0, 255, 0, 255],       // green
+                2 => [255, 0, 0, 255],       // blue
+                _ => [255, 255, 255, 255],   // white
+            };
+            for xx in 0..100 {
+                let o = (yy * 100 + xx) * 4;
+                bands[o..o + 4].copy_from_slice(&color);
+            }
+        }
+        fill(buf, [0x33, 0x22, 0x11, 0xFF]);
+        blit(mem, tw, th, 100, 200, &bands, 0.0, -50.0, 2.0);
+        assert_eq!(pixel(buf, tw, 50, 25), [0, 0, 255], "top band should be red");
+        assert_eq!(pixel(buf, tw, 50, 100), [0, 255, 0], "middle band should be green");
+        assert_eq!(pixel(buf, tw, 50, 175), [255, 0, 0], "lower band should be blue");
+        unsafe {
+            SelectObject(mem, old);
+            DeleteObject(bmp as _);
+            DeleteDC(mem);
         }
     }
 }

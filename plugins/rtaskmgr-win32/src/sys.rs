@@ -128,6 +128,26 @@ pub fn priority_name(pid: u32) -> String {
     PRIORITIES.iter().find(|p| p.1 == c).map_or("—".into(), |p| p.0.into())
 }
 
+/// Return true only when a running process's priority was successfully changed.
+/// Verify the image name and query/set through one handle: a process can exit
+/// and its PID can be reused between collecting the process list and this call.
+pub fn ensure_priority(pid: u32, expected_name: &str, class: u32) -> bool {
+    with_proc(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, |h| unsafe {
+        let mut path = vec![0u16; 32768];
+        let mut len = path.len() as u32;
+        if winapi::um::winbase::QueryFullProcessImageNameW(h, 0, path.as_mut_ptr(), &mut len) == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&path[..len as usize]);
+        let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+        if name.to_lowercase() != expected_name.to_lowercase() {
+            return false;
+        }
+        let current = GetPriorityClass(h);
+        current != 0 && current != class && SetPriorityClass(h, class) != 0
+    }).unwrap_or(false)
+}
+
 /// `half = true` — только первая половина логических ядер, иначе все.
 pub fn set_affinity(pid: u32, half: bool) -> bool {
     with_proc(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
@@ -271,9 +291,15 @@ unsafe extern "system" {
 
 
 /// Тёмная/светлая рамка и заголовок окна.
-pub fn set_dark_titlebar(h: winapi::shared::windef::HWND, dark: bool) {
-    let v = dark as i32;
-    unsafe { DwmSetWindowAttribute(h, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &v as *const i32 as *const _, 4) };
+pub fn set_titlebar(h: winapi::shared::windef::HWND, th: crate::ui::Theme) {
+    // Windows 10 keeps the dark/light fallback when the Windows 11 colour attributes are unsupported.
+    for (attr, value) in [
+        (20, th.dark as u32), // DWMWA_USE_IMMERSIVE_DARK_MODE
+        (35, th.bg.c()),      // DWMWA_CAPTION_COLOR
+        (36, th.text.c()),    // DWMWA_TEXT_COLOR
+    ] {
+        unsafe { DwmSetWindowAttribute(h, attr, std::ptr::from_ref(&value).cast(), 4) };
+    }
 }
 
 /// Заголовки видимых окон верхнего уровня по PID (без окон-владельцев и без пустых заголовков).
@@ -407,29 +433,70 @@ pub fn process_user(pid: u32) -> Option<String> {
 /// Сумма по всем ядрам: (время ЦП всего, DPC, прерывания), в 100-нс единицах.
 pub type CpuTimes = (i64, i64, i64);
 
-pub fn cpu_times() -> Option<CpuTimes> {
+/// Счётчики одного логического процессора, в 100-нс единицах, как их отдаёт ядро.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Spi {
+    pub idle: i64,
+    pub kernel: i64, // включает idle
+    pub user: i64,
+    pub dpc: i64,
+    pub interrupt: i64,
+    pub count: u32,
+}
+
+/// Счётчики по каждому логическому процессору (их порядок — порядок номеров ЦП), в `buf`, который переиспользуется
+/// между тактами; false — ядро не ответило.
+///
+/// Класс 8 (SystemProcessorPerformanceInformation) отдаёт только группу процессоров вызывающего потока, то есть не больше
+/// 64 логических процессоров: на машинах с несколькими группами плитки и общая загрузка видят только её. Для всех групп
+/// нужен SystemProcessorPerformanceInformationEx (класс 100) по каждой группе.
+pub fn cpu_times_each(buf: &mut Vec<Spi>) -> bool {
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtQuerySystemInformation(class: u32, info: *mut std::ffi::c_void, len: u32, ret: *mut u32) -> i32;
     }
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct Spi {
-        idle: i64,
-        kernel: i64, // включает idle
-        user: i64,
-        dpc: i64,
-        interrupt: i64,
-        count: u32,
-    }
-    let mut buf = vec![Spi::default(); 1024];
+    const GROUP_MAX: usize = 64; // больше одна группа не вмещает
+    buf.clear();
+    buf.resize(GROUP_MAX, Spi::default());
     let mut ret = 0u32;
     let st = unsafe { NtQuerySystemInformation(8 /*SystemProcessorPerformanceInformation*/, buf.as_mut_ptr() as *mut _, (buf.len() * size_of::<Spi>()) as u32, &mut ret) };
     if st < 0 {
-        return None;
+        return false;
     }
-    let n = ret as usize / size_of::<Spi>();
-    Some(buf[..n].iter().fold((0, 0, 0), |a, c| (a.0 + c.kernel + c.user, a.1 + c.dpc, a.2 + c.interrupt)))
+    buf.truncate(ret as usize / size_of::<Spi>());
+    true
+}
+
+/// Счётчики всех процессоров, сложенные в один: так же считается загрузка системы целиком.
+pub fn fold_cpu_times(v: &[Spi]) -> Spi {
+    v.iter().fold(Spi::default(), |mut a, c| {
+        (a.idle, a.kernel, a.user, a.dpc, a.interrupt) = (a.idle + c.idle, a.kernel + c.kernel, a.user + c.user, a.dpc + c.dpc, a.interrupt + c.interrupt);
+        a
+    })
+}
+
+pub fn totals(s: &Spi) -> CpuTimes {
+    (s.kernel + s.user, s.dpc, s.interrupt)
+}
+
+#[cfg(test)]
+pub fn cpu_times() -> Option<CpuTimes> {
+    let mut buf = vec![];
+    cpu_times_each(&mut buf).then(|| totals(&fold_cpu_times(&buf)))
+}
+
+/// Загрузка одного ядра между двумя замерами: (всего %, из них в режиме ядра %).
+/// `kernel` счётчика включает простой, поэтому занятость — это (kernel + user) − idle, а «время ядра» — kernel − idle.
+pub fn core_load(a: &Spi, b: &Spi) -> (f32, f32) {
+    let span = (b.kernel + b.user - a.kernel - a.user) as f64;
+    if span <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let idle = (b.idle - a.idle) as f64;
+    let busy = (span - idle).clamp(0.0, span);
+    let krnl = ((b.kernel - a.kernel) as f64 - idle).clamp(0.0, busy);
+    ((busy / span * 100.0) as f32, (krnl / span * 100.0) as f32)
 }
 
 /// (DPC %, прерывания %) между двумя замерами.
@@ -469,18 +536,20 @@ pub fn hung_windows() -> Vec<(u32, String)> {
 
 /// Диалог выбора файла (тот же, что у кнопки «Обзор…» в «Выполнить»). None — отменили.
 pub fn pick_file(owner: HWND, initial: &str) -> Option<String> {
+    let spec = format!("{}|*.exe;*.bat;*.cmd;*.com;*.lnk|{}|*.*|",
+        t!("Программы", "Programs", ja: "プログラム", pt: "Programas", zh: "程序"),
+        t!("Все файлы", "All files", ja: "すべてのファイル", pt: "Todos os arquivos", zh: "所有文件"));
+    if !initial.trim().is_empty() { return native_pick_file(owner, initial, &spec); }
+    winrust_picker::choose(owner as _, &spec, || native_pick_file(owner, initial, &spec).map(Into::into))
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn native_pick_file(owner: HWND, initial: &str, spec: &str) -> Option<String> {
     use winapi::um::commdlg::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
     let mut buf = [0u16; 1024];
     let start: Vec<u16> = initial.trim().trim_matches('"').encode_utf16().take(1023).collect();
     buf[..start.len()].copy_from_slice(&start);
-    let filter: Vec<u16> = format!(
-        "{}\0*.exe;*.bat;*.cmd;*.com;*.lnk\0{}\0*.*\0",
-        t!("Программы", "Programs", ja: "プログラム", pt: "Programas", zh: "程序"),
-        t!("Все файлы", "All files", ja: "すべてのファイル", pt: "Todos os arquivos", zh: "所有文件")
-    )
-    .encode_utf16()
-    .chain(Some(0))
-    .collect();
+    let filter = wide(&spec.replace('|', "\0"));
     let title = wide(t!("Обзор", "Browse", ja: "参照", pt: "Procurar", zh: "浏览"));
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
@@ -576,6 +645,23 @@ pub fn run_unelevated(donors: &[u32], cmdline: &str) -> bool {
 #[cfg(test)]
 mod diag_tests {
     use super::*;
+
+    #[test]
+    fn core_load_splits_busy_time_into_kernel_and_user() {
+        let z = Spi::default();
+        // счётчик kernel включает простой: занято 500 из 1000, из них 200 в режиме ядра
+        let b = Spi { idle: 500, kernel: 700, user: 300, ..z };
+        assert_eq!(core_load(&z, &b), (50.0, 20.0));
+        // ядро простаивало весь интервал
+        assert_eq!(core_load(&z, &Spi { idle: 1000, kernel: 1000, user: 0, ..z }), (0.0, 0.0));
+        // всё время в режиме ядра
+        assert_eq!(core_load(&z, &Spi { idle: 0, kernel: 800, user: 200, ..z }), (100.0, 80.0));
+        // два одинаковых замера (счётчики не сдвинулись) не делят на ноль
+        assert_eq!(core_load(&b, &b), (0.0, 0.0));
+        // время ядра никогда не больше занятости: при рассинхроне счётчиков его обрезает
+        let (total, kernel) = core_load(&z, &Spi { idle: 900, kernel: 950, user: 50, ..z });
+        assert!(kernel <= total, "kernel {kernel} > total {total}");
+    }
 
     #[test]
     fn dpc_share_and_times() {

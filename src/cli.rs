@@ -169,7 +169,20 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             Some(i) if !(PLUGINS[i].installed)() => return { say(&tf!("{n} не установлен", "{n} is not installed", ja: "{n} はインストールされていません", pt: "{n} não está instalado", zh: "{n} 未安装", es: "{n} no está instalado", de: "{n} ist nicht installiert", fr: "{n} n’est pas installé", tr: "{n} inik değil", tw: "{n} 尚未安裝")); 0 },
             Some(i) => uninstall_plugin(i),
         },
-        ["autoupdate"] => autoupdate(),
+        ["autoupdate"] => autoupdate(false),
+        ["autoupdate", "apply"] => autoupdate_apply(),
+        // Settings > About > Check for updates: the answer in a box, the caller has no console
+        ["autoupdate", "now"] => {
+            let r = autoupdate(true);
+            let text = match &r {
+                Ok(m) if m.is_empty() => t!("Всё актуально", "Up to date", ja: "最新です", pt: "Atualizado", zh: "已是最新", es: "Al día", de: "Auf dem neuesten Stand", fr: "À jour", tr: "Güncel", tw: "已是最新版本", ko: "최신 상태입니다").to_string(),
+                Ok(m) | Err(m) => m.clone(),
+            };
+            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            let icon = if r.is_ok() { MB_ICONINFORMATION } else { MB_ICONWARNING };
+            unsafe { MessageBoxW(std::ptr::null_mut(), wide(&text).as_ptr(), wide("WinRust").as_ptr(), icon) };
+            r
+        }
         ["autoupdate", "on"] => set_autoupdate(true),
         ["autoupdate", "off"] => set_autoupdate(false),
         ["try", rest @ ..] if rest.len() <= 1 => match minutes(rest.first().copied()) {
@@ -177,7 +190,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             None => return { say(usage); 2 },
         },
         ["rollback"] if yes => rollback(),
-        ["rollback"] => return { say(t!("Удаляет все установленные плагины. Повторите с --yes.", "Removes every installed plugin. Repeat with --yes.", ja: "インストール済みのプラグインをすべて削除します。--yes を付けてやり直してください。", pt: "Remove todos os plugins instalados. Repita com --yes.", zh: "会移除所有已安装的插件。请加上 --yes 重新执行。", es: "Quita todos los plugins instalados. Repite con --yes.", de: "Entfernt jedes installierte Plugin. Mit --yes wiederholen.", fr: "Supprime tous les composants installés. Relancez avec --yes.", tr: "Bütün pluginler yok olacak emin misin?. Eminsen --yes yaz", tw: "將移除所有已安裝的外掛程式。請加上 --yes 重新執行。")); 2 },
+        ["rollback"] => return { say(t!("Удаляет все установленные плагины. Повторите с --yes.", "Removes every installed plugin. Repeat with --yes.", ja: "インストール済みのプラグインをすべて削除します。--yes を付けてやり直してください。", pt: "Remove todos os plugins instalados. Repita com --yes.", zh: "会移除所有已安装的插件。请加上 --yes 重新执行。", es: "Quita todos los plugins instalados. Repite con --yes para instalar.", de: "Entfernt jedes installierte Plugin. Mit --yes wiederholen.", fr: "Supprime tous les composants installés. Relancez avec --yes.", tr: "Bütün pluginler yok olacak emin misin?. Eminsen --yes yaz", tw: "將移除所有已安裝的外掛程式。請加上 --yes 重新執行。")); 2 },
         _ => return { say(usage); say(PREVIEW_USAGE); 2 },
     };
     match result {

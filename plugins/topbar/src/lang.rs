@@ -1,10 +1,38 @@
 //! topbar: lang (split out of main.rs; shares its items through `super::*`).
 use super::*;
+mod profile;
+pub(crate) use profile::{current_name, has_icon, paint_language};
+
+type Choice = (HKL, Option<profile::Profile>);
+
+unsafe fn choices(own: bool) -> (Vec<Choice>, Choice) {
+    let (layouts, app) = layouts();
+    let current = if own { GetKeyboardLayout(0) } else { app };
+    let active = profile::active(current);
+    let mut list = Vec::new();
+    for &k in &layouts {
+        // Expand only a shared Chinese layout. Preserve distinct legacy HKLs.
+        if k as usize & 0x3ff == LANG_CHINESE as usize
+            && layouts.iter().filter(|&&h| h as u16 == k as u16).count() == 1
+        {
+            let tips = profile::enabled(k as u16);
+            if !tips.is_empty() && (k != current || active.is_some_and(|a| tips.contains(&a))) {
+                list.extend(tips.into_iter().map(|tip| (k, Some(tip))));
+                continue;
+            }
+        }
+        list.push((k, None));
+    }
+    let selected = if list.contains(&(current, active)) { active } else { None };
+    (list, (current, selected))
+}
+
+thread_local! {
+    pub(super) static LANG_TRY: Cell<(u32, usize, usize)> = const { Cell::new((0, 0, 0)) }; // (thread, layout before, layout asked for) of the last switch, checked by timer 7
+}
 use std::sync::mpsc;
 use windows_sys::Win32::{System::{SystemServices::LANG_CHINESE, Threading::GetCurrentThreadId}, UI::Input::Ime::{IME_CMODE_NATIVE, ImmGetDefaultIMEWnd}};
 
-/// Next keyboard layout for the app window. Posted to its focused control (that is where Chrome, Office... look for it);
-/// timer 7 checks it took and otherwise presses Win+Space, the system switcher (games, terminals ignore the message).
 /// The installed keyboard layouts and the one the app in front uses.
 pub(crate) unsafe fn layouts() -> (Vec<HKL>, HKL) {
     let mut l: [HKL; 32] = [null_mut(); 32];
@@ -130,17 +158,103 @@ pub(crate) unsafe fn layout_names(k: HKL) -> (String, String) {
     }
 }
 
+const MENU_PICK_TIMER: usize = 11;
+const MENU_PICK_TIMEOUT_MS: u64 = 750;
+
+#[derive(Clone, Copy)]
+struct MenuTarget {
+    app: HWND,
+    thread: u32,
+    process: u32,
+}
+
+impl MenuTarget {
+    unsafe fn capture() -> Self {
+        let app = app_window();
+        let mut process = 0;
+        let thread = GetWindowThreadProcessId(app, &mut process);
+        Self { app, thread, process }
+    }
+
+    unsafe fn is_live(self) -> bool {
+        let mut process = 0;
+        self.thread != 0 && GetWindowThreadProcessId(self.app, &mut process) == self.thread && process == self.process
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MenuPick {
+    target: MenuTarget,
+    layout: Choice,
+    popup: HWND,
+    start: u64,
+}
+
+thread_local! {
+    static MENU_PICK: Cell<Option<MenuPick>> = const { Cell::new(None) };
+}
+
+unsafe fn stop_menu_pick(bar: HWND) {
+    KillTimer(bar, MENU_PICK_TIMER);
+    MENU_PICK.set(None);
+}
+
+/// The fading picker owns foreground until it is destroyed. An input-language request sent before the
+/// original app regains its keyboard focus can briefly change its layout, then be undone on activation.
+unsafe fn queue_menu_pick(bar: HWND, target: MenuTarget, layout: Choice) {
+    stop_menu_pick(bar);
+    let foreground = GetForegroundWindow();
+    if !target.is_live() || (foreground != target.app && !own_foreground()) {
+        return;
+    }
+    KillTimer(bar, 7); // an exact selection replaces any older right-click cycle fallback
+    MENU_PICK.set(Some(MenuPick { target, layout, popup: foreground, start: now_ms() }));
+    if SetTimer(bar, MENU_PICK_TIMER, 15, Some(menu_pick_tick)) == 0 {
+        MENU_PICK.set(None);
+    }
+}
+
+unsafe extern "system" fn menu_pick_tick(bar: HWND, _: u32, _: usize, _: u32) {
+    let Some(pick) = MENU_PICK.get() else {
+        stop_menu_pick(bar);
+        return;
+    };
+    let fg = GetForegroundWindow();
+    if now_ms().saturating_sub(pick.start) >= MENU_PICK_TIMEOUT_MS || !pick.target.is_live()
+        || (!fg.is_null() && fg != pick.target.app && fg != pick.popup)
+    {
+        stop_menu_pick(bar);
+        return;
+    }
+    if fg != pick.target.app {
+        return;
+    }
+    let focus = focused_window(pick.target.thread, null_mut());
+    if focus.is_null() || GetAncestor(focus, GA_ROOT) != pick.target.app {
+        return; // Windows has not restored the editor's actual focus yet
+    }
+    stop_menu_pick(bar);
+    // Unlike right click, an arbitrary Win+Space fallback would select the wrong row.
+    if let Some(tip) = pick.layout.1 {
+        tip.activate();
+    } else {
+        PostMessageW(focus, WM_INPUTLANGCHANGEREQUEST, 0, pick.layout.0 as isize);
+    }
+    refresh_lang();
+}
+
 /// The input language picker above the language button.
 pub(crate) unsafe fn lang_menu(bar: HWND) {
-    let (list, cur) = layouts();
+    let target = MenuTarget::capture();
+    let (list, cur) = choices(false);
     let mut items: Vec<fly::MItem> = list.iter().map(|&k| {
-        let (name, short) = layout_names(k);
+        let (name, short) = k.1.map_or_else(|| layout_names(k.0), |tip| (tip.name(), String::new()));
         fly::MItem::new(name).on(k == cur).hint(short)
     }).collect();
     items.push(fly::MItem::new(t!("Параметры клавиатуры", "Keyboard settings", ja: "キーボード設定", pt: "Configurações do teclado", zh: "键盘设置", es: "Configuración del teclado", fr: "Paramètres du clavier")).sep());
     let head = (null_mut(), "\u{E775}", t!("Язык ввода", "Input language", ja: "入力言語", pt: "Idioma de entrada", zh: "输入语言", es: "Idioma de entrada", de: "Eingabesprache", fr: "Langue de saisie", tr: "Giriş dili", tw: "輸入語言").to_string(), t!("Win+Пробел — следующий", "Win+Space — next one", ja: "Win+Space — 次の言語", pt: "Win+Espaço — o próximo", zh: "Win+Space — 下一个", es: "Win+Espacio — el siguiente", de: "Win+Leertaste — nächste", fr: "Win+Espace — suivante", tr: "Win+Space - sonraki dil", tw: "Win+Space — 下一個").to_string());
     fly::menu(tip_cx(&bar_layout(bar), LANG), Some(head), items, move |i| match list.get(i) {
-        Some(&k) => set_lang(bar, k),
+        Some(&k) => queue_menu_pick(bar, target, k),
         None if winrust_common::settings::explorer_shell() => open(&wide("ms-settings:keyboard-advanced")),
         // without Explorer the page needs the shell borrowed and could open a file window instead (#328): the classic
         // input languages dialog needs no shell
@@ -158,14 +272,18 @@ pub(crate) unsafe fn own_foreground() -> bool {
 /// The next layout (or the previous one with `back`, Win+Shift+Space) for the app in front.
 pub(crate) unsafe fn next_lang(bar: HWND, back: bool) {
     let own = own_foreground(); // our Start in front: switch this thread (app_window() is the app behind it)
-    let (l, cur) = if own { (layouts().0, GetKeyboardLayout(0)) } else { layouts() };
+    let (l, cur) = choices(own);
     if l.len() < 2 {
         return; // one layout: nothing to switch to
     }
     let i = l.iter().position(|&k| k == cur);
     let n = l.len();
-    let next = l[match (i, back) { (Some(i), false) => (i + 1) % n, (Some(i), true) => (i + n - 1) % n, (None, _) => 0 }];
-    if own {
+    let (next, tip) = l[match (i, back) { (Some(i), false) => (i + 1) % n, (Some(i), true) => (i + n - 1) % n, (None, _) => 0 }];
+    if let Some(tip) = tip {
+        KillTimer(bar, 7);
+        tip.activate();
+        refresh_lang();
+    } else if own {
         ActivateKeyboardLayout(next, 0);
         refresh_lang();
     } else {
@@ -294,7 +412,9 @@ pub(crate) unsafe fn lang_ready(bar: HWND) {
         refresh_lang();
         return;
     }
-    if update_language_label(&result) {
+    let changed = profile::update(layout);
+    if changed { LANG_SOURCE.set(None); }
+    if update_language_label(&result) || changed {
         InvalidateRect(bar, null(), 0);
     }
 }

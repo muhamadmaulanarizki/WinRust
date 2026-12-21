@@ -25,7 +25,7 @@ fn wipe(p: &Path) {
                 Ok(t) if t.is_symlink() => fs::remove_dir(&q).or_else(|_| fs::remove_file(&q)),
                 Ok(t) if t.is_dir() => fs::remove_dir_all(&q),
                 _ => fs::remove_file(&q),
-            };
+            }; // locked/in-use: skipped
         }
     }
 }
@@ -79,7 +79,7 @@ mod tests {
         let mut o = 0x38;
         // $FILE_NAME resident: parent=5, name "ab", Win32
         b[o..o + 4].copy_from_slice(&0x30u32.to_le_bytes());
-        b[o + 4] = 0x70; b[o + 0x14] = 0x18;
+        b[o + 4] = 0x70; b[o + 0x10..o + 0x14].copy_from_slice(&(0x42u32 + 2 * 2).to_le_bytes()); b[o + 0x14] = 0x18;
         let c = o + 0x18;
         b[c] = 5; b[c + 0x40] = 2; b[c + 0x41] = 1;
         b[c + 0x42..c + 0x46].copy_from_slice(&[b'a', 0, b'b', 0]);

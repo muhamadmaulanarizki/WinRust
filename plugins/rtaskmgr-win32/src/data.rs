@@ -9,7 +9,9 @@ use store::{Rule, RuleAct};
 use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub const CAP: usize = 60; // точек на графиках (≈ минута)
-const EMA: f32 = 2.0 / 31.0; // сглаживание ≈ среднее за 30 замеров
+/// Постоянная времени сглаживания нагрузки процессов, с: при такте в 1 с это прежнее «среднее за 30 замеров» (2/31).
+/// Считается по времени, а не по замерам, чтобы частота обновления не меняла окно усреднения.
+const EMA_SECS: f64 = 15.0;
 pub const CRITICAL: [&str; 8] = ["system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe"];
 
 #[derive(Clone)]
@@ -34,6 +36,7 @@ pub struct Proc {
 pub struct Series {
     pub cpu: VecDeque<f32>,
     pub mem: VecDeque<f32>,
+    pub kernel: VecDeque<f32>, // из загрузки ЦП — доля в режиме ядра
     pub disk: VecDeque<f32>, // активность, %
     pub rd: VecDeque<f32>,   // МБ/с
     pub wr: VecDeque<f32>,
@@ -41,6 +44,8 @@ pub struct Series {
     pub tx: VecDeque<f32>,
     pub gpu: VecDeque<f32>, // общая загрузка (максимум по адаптерам)
     pub cores: Vec<VecDeque<f32>>,
+    /// То же по каждому логическому процессору, но только время в режиме ядра.
+    pub core_kernel: Vec<VecDeque<f32>>,
 }
 
 pub fn push(q: &mut VecDeque<f32>, v: f32) {
@@ -131,8 +136,17 @@ pub struct Data {
     pub meminfo: perf::MemInfo,
     pub res: ResCache,
     pub cpu_total: f32,
+    /// Доля загрузки ЦП, пришедшаяся на режим ядра (счётчики ядра), % за такт.
+    pub cpu_kernel: f32,
     pub mem_pct: f32,
     pub ticks: u32,
+    /// Целые секунды с запуска, накопленные из длительности тактов: по ним идут периодические задачи, а не по номеру
+    /// такта, иначе частота обновления ускоряла бы или замедляла их. `prev_secs` — значение до текущего такта.
+    pub secs: u32,
+    prev_secs: u32,
+    sec_carry: f64,
+    /// Период такта, мс (из частоты обновления): по нему подписан отрезок времени на графиках.
+    pub tick_ms: u32,
     prev: Instant,
     pub is_admin: bool,
     pub efficiency: std::collections::HashSet<u32>, // процессы, которым мы включили режим эффективности
@@ -148,7 +162,13 @@ pub struct Data {
     /// Температуру GPU читаем, пока открыта страница GPU (или всегда, если включено в параметрах):
     /// опрос драйвера может будить дискретную видеокарту ноутбука.
     pub want_gpu_temp: bool,
-    cpu_times: Option<sys::CpuTimes>,
+    /// Счётчики процессоров прошлого и текущего такта: два буфера, которые меняются местами, без выделения памяти на такт.
+    cpu_prev: Vec<sys::Spi>,
+    cpu_now: Vec<sys::Spi>,
+    /// Счётчики прошлого такта, сложенные по всем процессорам (None — прошлого замера нет).
+    cpu_prev_fold: Option<sys::Spi>,
+    /// Загрузка каждого логического процессора за такт: (всего %, из них в режиме ядра %).
+    pub core_load: Vec<(f32, f32)>,
     /// Доля времени ЦП в DPC и прерываниях (работа драйверов), % за последний такт
     pub dpc_pct: f32,
     pub intr_pct: f32,
@@ -166,6 +186,11 @@ pub fn group_key(name: &str) -> String {
 }
 
 impl Data {
+    /// Rule counters are indexed by rule position; edits must invalidate them.
+    pub fn reset_rule_timers(&mut self) {
+        self.rule_cnt.clear();
+    }
+
     pub fn new(cfg: store::Settings) -> Data {
         let is_admin = sys::is_admin();
         let mut d = Data::new_inner(cfg, is_admin);
@@ -202,8 +227,13 @@ impl Data {
             meminfo: perf::MemInfo::default(),
             res: ResCache::new(),
             cpu_total: 0.0,
+            cpu_kernel: 0.0,
             mem_pct: 0.0,
             ticks: 0,
+            secs: 0,
+            prev_secs: 0,
+            sec_carry: 0.0,
+            tick_ms: 1000,
             prev: Instant::now(),
             is_admin,
             efficiency: Default::default(),
@@ -217,7 +247,10 @@ impl Data {
             nvml_tried: false,
             user_cache: HashMap::new(),
             want_gpu_temp: false,
-            cpu_times: None,
+            cpu_prev: vec![],
+            cpu_now: vec![],
+            cpu_prev_fold: None,
+            core_load: vec![],
             dpc_pct: 0.0,
             intr_pct: 0.0,
             hung: vec![],
@@ -232,12 +265,22 @@ impl Data {
         self.hist = store::read_history(3000);
     }
 
+    /// Задача «раз в `period` секунд» пришлась на этот такт: на первом такте, и когда счёт секунд перешёл кратное `period`.
+    pub fn every(&self, period: u32) -> bool {
+        self.ticks == 1 || self.prev_secs / period != self.secs / period
+    }
+
     /// Один такт обновления. Возвращает сообщения от правил (их показывает интерфейс).
     pub fn refresh(&mut self) -> Vec<String> {
         let dt = self.prev.elapsed().as_secs_f64().clamp(0.3, 5.0);
         self.prev = Instant::now();
-        // seconds this tick stands for: 1 while the window is shown, ~5 in the tray (rules and history count seconds, not ticks)
-        let step = dt.round().max(1.0) as u32;
+        // whole seconds this tick stands for (rules and history count seconds, not ticks); the remainder carries over, so
+        // 0.5 s ticks count one second every other tick rather than one per tick
+        self.sec_carry += dt;
+        let step = self.sec_carry.floor() as u32;
+        self.sec_carry -= step as f64;
+        self.prev_secs = self.secs;
+        self.secs += step;
         self.ticks += 1;
         let first = self.ticks == 1; // первый замер у sysinfo неточный — не рисуем его
         self.sys.refresh_cpu_usage();
@@ -251,26 +294,34 @@ impl Data {
         self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
         self.nets.refresh(true);
 
-        self.cpu_total = if first { 0.0 } else { self.sys.global_cpu_usage() };
         let (used, total) = (self.sys.used_memory(), self.sys.total_memory().max(1));
         self.mem_pct = (100.0 * used as f64 / total as f64) as f32;
         let cores = self.sys.cpus().len().max(1) as f32;
         let cur: HashMap<u32, f32> = self.sys.processes().values().map(|p| (p.pid().as_u32(), p.cpu_usage() / cores)).collect();
         self.ema.retain(|k, _| cur.contains_key(k));
+        let ema = (1.0 - (-dt / EMA_SECS).exp()) as f32;
         for (k, v) in &cur {
             let e = self.ema.entry(*k).or_insert(*v);
-            *e += EMA * (*v - *e);
+            *e += ema * (*v - *e);
         }
         if self.etw.is_some() {
             self.net = net::drain().into_iter().map(|(pid, (rx, tx))| (pid, (rx + tx) as f64 / dt)).collect();
         }
         self.sample = self.perf.as_mut().map(|p| p.sample()).unwrap_or_default();
         self.meminfo = perf::mem_info();
-        let now = sys::cpu_times();
-        if let (Some(a), Some(b)) = (self.cpu_times, now) {
-            (self.dpc_pct, self.intr_pct) = sys::dpc_share(a, b);
+        // один запрос к ядру на такт: из него и доля драйверов, и загрузка каждого процессора с временем ядра
+        // общая загрузка берётся из тех же счётчиков, что и по процессорам и время ядра: иначе общий график и плитки
+        // расходились бы; sysinfo остаётся запасным путём, если ядро не ответило
+        let now = sys::cpu_times_each(&mut self.cpu_now).then(|| sys::fold_cpu_times(&self.cpu_now));
+        self.cpu_total = if first { 0.0 } else { self.sys.global_cpu_usage() };
+        self.core_load.clear();
+        if let (Some(fa), Some(fb)) = (self.cpu_prev_fold, now) {
+            (self.dpc_pct, self.intr_pct) = sys::dpc_share(sys::totals(&fa), sys::totals(&fb));
+            (self.cpu_total, self.cpu_kernel) = sys::core_load(&fa, &fb);
+            self.core_load.extend(self.cpu_prev.iter().zip(&self.cpu_now).map(|(x, y)| sys::core_load(x, y)));
         }
-        self.cpu_times = now;
+        self.cpu_prev_fold = now;
+        std::mem::swap(&mut self.cpu_prev, &mut self.cpu_now);
         self.hung = sys::hung_windows();
         if self.want_gpu_temp || self.cfg.gpu_temp_always {
             for g in self.gpus.iter_mut() {
@@ -292,23 +343,23 @@ impl Data {
                 g.temp = None;
             }
         }
-        if self.ticks % 30 == 1 {
+        if self.every(30) {
             self.disk_total = disk_capacity();
         }
-        if self.ticks % 5 == 1 {
+        if self.every(5) {
             self.svcs = sys::services();
             self.svc_pids.clear();
             for s in self.svcs.iter().filter(|s| s.pid != 0) {
                 self.svc_pids.entry(s.pid).or_default().push(s.name.clone());
             }
         }
-        if self.ticks % 2 == 1 {
+        if self.every(2) {
             self.ports.clear();
             for e in winrust_common::proc::listening_ports() {
                 self.ports.entry(e.pid).or_default().push(e);
             }
         }
-        let titles = if self.ticks % 2 == 1 { Some(sys::window_titles()) } else { None };
+        let titles = if self.every(2) { Some(sys::window_titles()) } else { None };
 
         // ---- подозрительность ----
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
@@ -319,11 +370,11 @@ impl Data {
             let exe = p.exe().map(|e| e.display().to_string()).filter(|e| !e.is_empty());
             let parent = p.parent().and_then(|pp| self.sys.process(pp)).map(|x| x.name().to_string_lossy().into_owned());
             let entry = self.susp_info.entry(pid).or_insert((0, 0));
-            if self.ticks >= entry.1 {
-                // «файла нет» подтверждаем двумя проверками подряд (через 3 такта), иначе проверяем раз в минуту
+            if self.secs >= entry.1 {
+                // «файла нет» подтверждаем двумя проверками подряд (через 3 с), иначе проверяем раз в минуту
                 let missing = exe.as_deref().is_some_and(suspect::file_missing);
                 entry.0 = if missing { entry.0.saturating_add(1) } else { 0 };
-                entry.1 = self.ticks + if entry.0 == 1 { 3 } else { 60 };
+                entry.1 = self.secs + if entry.0 == 1 { 3 } else { 60 };
             }
             let exists = entry.0 < 2;
             let sig = match exe.as_deref() {
@@ -382,10 +433,13 @@ impl Data {
             },
             |n| (n.rx, n.tx),
         );
-        let per_core: Vec<f32> = self.sys.cpus().iter().map(|c| c.usage()).collect();
+        // счётчики ядра точнее и дают время в режиме ядра; без них остаётся sysinfo, но тогда и слоя ядра нет
+        let per_core: Vec<f32> = if self.core_load.is_empty() { self.sys.cpus().iter().map(|c| c.usage()).collect() } else { self.core_load.iter().map(|c| c.0).collect() };
+        let per_core_kernel: Vec<f32> = self.core_load.iter().map(|c| c.1).collect();
         if !first {
             let s = &mut self.series;
             push(&mut s.cpu, self.cpu_total);
+            push(&mut s.kernel, self.cpu_kernel);
             push(&mut s.mem, self.mem_pct);
             push(&mut s.disk, self.sample.disk_active);
             push(&mut s.rd, (self.sample.disk_read / 1_048_576.0) as f32);
@@ -396,6 +450,10 @@ impl Data {
             let _ = &s;
             s.cores.resize_with(per_core.len(), VecDeque::new);
             for (q, v) in s.cores.iter_mut().zip(per_core) {
+                push(q, v);
+            }
+            s.core_kernel.resize_with(per_core_kernel.len(), VecDeque::new);
+            for (q, v) in s.core_kernel.iter_mut().zip(per_core_kernel) {
                 push(q, v);
             }
         }
@@ -465,16 +523,48 @@ impl Data {
         }
 
         // ---- правила ----
+        let notes = self.apply_rules(step);
+        self.rule_cnt.retain(|(_, pid), _| cur.contains_key(pid));
+
+        // ---- история: одна запись в минуту ----
+        if !first {
+            let io = ((self.sample.disk_read + self.sample.disk_write) / 1024.0) as f32;
+            let top = if self.acc.n + step >= 60 { self.top_consumer() } else { String::new() };
+            let a = &mut self.acc;
+            let w = step as f32; // weighted by the seconds the sample covers: the averages stay per second
+            (a.n, a.cpu, a.mem, a.disk, a.net) = (a.n + step, a.cpu + self.cpu_total * w, a.mem + self.mem_pct * w, a.disk + io * w, a.net + ((rx + tx) / 1024.0) as f32 * w);
+            if a.n >= 60 {
+                let n = a.n as f32;
+                store::append_history(&format!("{};{:.0};{:.0};{:.0};{:.0};{}", timestamp(), a.cpu / n, a.mem / n, a.disk / n, a.net / n, top));
+                self.acc = HistAcc::default();
+            }
+        }
+        notes
+    }
+
+    fn apply_rules(&mut self, step: u32) -> Vec<String> {
         let mut notes: Vec<String> = vec![];
         for ri in 0..self.rules.len() {
             let rule = self.rules[ri].clone();
-            for p in self.procs.iter().filter(|p| rule.proc == "*" || p.name.to_lowercase() == rule.proc) {
+            for p in self.procs.iter().filter(|p| rule.matches(&p.name)) {
+                if let RuleAct::Priority(class) = rule.act {
+                    if !CRITICAL.contains(&p.name.to_lowercase().as_str()) && sys::ensure_priority(p.pid, &p.name, class) {
+                        self.rules[ri].hits += 1;
+                    }
+                    continue;
+                }
+                // An explicit priority takes precedence over the CPU-threshold lowering rule.
+                if rule.act == RuleAct::Lower && self.rules.iter().any(|r| matches!(r.act, RuleAct::Priority(_)) && r.matches(&p.name)) {
+                    self.rule_cnt.remove(&(ri, p.pid));
+                    continue;
+                }
                 if p.cpu > rule.cpu && !CRITICAL.contains(&p.name.to_lowercase().as_str()) {
                     let c = self.rule_cnt.entry((ri, p.pid)).or_insert(0);
                     *c += step;
                     if *c >= rule.secs {
                         *c = 0;
                         match rule.act {
+                            RuleAct::Priority(_) => unreachable!(),
                             RuleAct::Lower => {
                                 if sys::priority_name(p.pid) != sys::PRIORITIES[1].0 && sys::set_priority(p.pid, sys::PRIORITIES[1].1) {
                                     notes.push(tf!("Правило: «{}» (PID {}) грузил ЦП > {:.0}% — приоритет понижен", "Rule: '{}' (PID {}) used CPU > {:.0}% - priority lowered", ja: "ルール: '{}' (PID {}) が CPU {:.0}% 超を使用 - 優先度を下げました", pt: "Regra: '{}' (PID {}) usou CPU > {:.0}% - prioridade reduzida", zh: "规则：「{}」（PID {}）CPU 占用超过 {:.0}%——已降低优先级", es: "Regla: «{}» (PID {}) usó CPU > {:.0}%; prioridad reducida", de: "Regel: „{}“ (PID {}) hat CPU > {:.0} % genutzt - Priorität gesenkt", fr: "Règle : la priorité de '{}' (PID {}) a été réduite après une utilisation du processeur > { :.0} %", tr: "Kural: '{}' (PID {}) CPU'yu %{:.0} kullandı; önceliği düşürüldü", tw: "規則：「{}」（PID {}）的 CPU 使用率超過 {:.0}%——已降低優先順序", p.name, p.pid, rule.cpu));
@@ -490,21 +580,6 @@ impl Data {
                 } else {
                     self.rule_cnt.remove(&(ri, p.pid));
                 }
-            }
-        }
-        self.rule_cnt.retain(|(_, pid), _| cur.contains_key(pid));
-
-        // ---- история: одна запись в минуту ----
-        if !first {
-            let io = ((self.sample.disk_read + self.sample.disk_write) / 1024.0) as f32;
-            let top = if self.acc.n + step >= 60 { self.top_consumer() } else { String::new() };
-            let a = &mut self.acc;
-            let w = step as f32; // weighted by the seconds the sample covers: the averages stay per second
-            (a.n, a.cpu, a.mem, a.disk, a.net) = (a.n + step, a.cpu + self.cpu_total * w, a.mem + self.mem_pct * w, a.disk + io * w, a.net + ((rx + tx) / 1024.0) as f32 * w);
-            if a.n >= 60 {
-                let n = a.n as f32;
-                store::append_history(&format!("{};{:.0};{:.0};{:.0};{:.0};{}", timestamp(), a.cpu / n, a.mem / n, a.disk / n, a.net / n, top));
-                self.acc = HistAcc::default();
             }
         }
         notes
@@ -596,7 +671,7 @@ impl Data {
         if out.is_empty() {
             out.push(t!("Всё в порядке: ни один процесс не потребляет заметно больше обычного.", "All good: no process uses noticeably more than usual.", ja: "問題なし: 通常より大幅に多く使用しているプロセスはありません。", pt: "Tudo certo: nenhum processo usa visivelmente mais que o normal.", zh: "一切正常：没有进程的占用明显高于平时。", es: "Todo bien: ningún proceso usa bastante más de lo normal.", de: "Alles in Ordnung: Kein Prozess verbraucht spürbar mehr als üblich.", fr: "Tout va bien : aucun processus n’utilise sensiblement plus de ressources que d’habitude.", tr: "Her şey yolunda: hiçbir işlem normalden belirgin biçimde fazla kaynak kullanmıyor.", tw: "一切正常：沒有任何處理程序的資源佔用明顯高於平時。").into());
         }
-        if self.cpu_times.is_some() && drv < 5.0 {
+        if self.cpu_prev_fold.is_some() && drv < 5.0 {
             out.push(tf!("Драйверы в норме: DPC {:.1}%, прерывания {:.1}% времени ЦП.", "Drivers are fine: DPC {:.1}%, interrupts {:.1}% of CPU time.", ja: "ドライバーは正常: DPC {:.1}%、割り込み {:.1}% (CPU 時間に対して)。", pt: "Drivers em ordem: DPC {:.1}%, interrupções {:.1}% do tempo da CPU.", zh: "驱动程序正常：DPC 占 {:.1}%，中断占 CPU 时间的 {:.1}%。", es: "Los controladores están bien: DPC {:.1}%, interrupciones {:.1}% del tiempo de CPU.", de: "Treiber sind in Ordnung: DPC {:.1} %, Interrupts {:.1} % der CPU-Zeit.", fr: "Les pilotes fonctionnent normalement : DPC { :.1} %, interruptions { :.1} % du temps processeur.", tr: "Sürücüler iyi durumda: DPC %{:.1}, kesmeler CPU süresinin %{:.1} kadarı.", tw: "驅動程式正常：DPC 佔 {:.1}%，中斷佔 CPU 時間的 {:.1}%。", self.dpc_pct, self.intr_pct));
         }
         if self.is_admin {
@@ -650,6 +725,99 @@ pub fn process_cmd(d: &Data, pid: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Only a child started by the test below runs this helper. It exits when its
+    // parent's pipe closes; no existing user process is targeted by the test.
+    #[test]
+    #[ignore = "helper process for persistent_priority_rules_follow_processes"]
+    fn priority_rule_child() {
+        use std::io::Read;
+        // `cargo test -- --ignored` must not leave a developer waiting on stdin.
+        if std::env::var_os("WINRUST_PRIORITY_RULE_TEST_CHILD").is_none() {
+            return;
+        }
+        let mut byte = [0];
+        let _ = std::io::stdin().read(&mut byte);
+    }
+
+    #[test]
+    fn persistent_priority_rules_follow_processes() {
+        use std::{os::windows::process::CommandExt, process::{Child, Command, Stdio}};
+        use winapi::um::winbase::{BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS};
+        struct TestChild(Child);
+        impl Drop for TestChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let spawn = || TestChild(Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "data::tests::priority_rule_child", "--test-threads=1"])
+            .env("WINRUST_PRIORITY_RULE_TEST_CHILD", "1")
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        let image = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_string();
+        let snapshot = |pid| Proc {
+            pid, ppid: 0, name: image.to_uppercase(), exe: None,
+            cpu: 0.0, avg: 0.0, mem: 0, commit: 0, disk: 0.0, net: 0.0,
+            gpu: 0.0, reasons: vec![], title: None, user: String::new(),
+        };
+        let child = spawn();
+        assert!(sys::set_priority(child.0.id(), NORMAL_PRIORITY_CLASS));
+        assert!(!sys::ensure_priority(child.0.id(), "different-image.exe", BELOW_NORMAL_PRIORITY_CLASS));
+        assert_eq!(sys::priority_name(child.0.id()), sys::PRIORITIES[2].0);
+        let mut d = Data::new(store::Settings::default());
+        store::set_priority_rule(&mut d.rules, &image, BELOW_NORMAL_PRIORITY_CLASS);
+        // Exercise persistence, then enforce at zero CPU usage (no threshold).
+        let mut cfg = store::Settings::default();
+        cfg.rules = d.rules.clone();
+        d.rules = store::parse(&store::render(&cfg)).rules;
+        d.procs = vec![snapshot(child.0.id())];
+        d.apply_rules(1);
+        assert_eq!(sys::priority_name(child.0.id()), sys::PRIORITIES[1].0);
+        assert_eq!(d.rules[0].hits, 1);
+        d.apply_rules(5); // minimized/tray cadence, already correct: no extra hit
+        assert_eq!(d.rules[0].hits, 1);
+        assert!(sys::set_priority(child.0.id(), NORMAL_PRIORITY_CLASS));
+        d.apply_rules(5);
+        assert_eq!(d.rules[0].hits, 2); // priority drift is corrected
+        d.rules[0].enabled = false;
+        assert!(sys::set_priority(child.0.id(), NORMAL_PRIORITY_CLASS));
+        d.apply_rules(1);
+        assert_eq!(sys::priority_name(child.0.id()), sys::PRIORITIES[2].0);
+        assert_eq!(d.rules[0].hits, 2);
+        d.rules[0].enabled = true;
+        d.procs[0].name = "lsass.exe".into();
+        d.rules[0].proc = "lsass.exe".into();
+        d.apply_rules(1); // protected names are excluded even in a saved rule
+        assert_eq!(sys::priority_name(child.0.id()), sys::PRIORITIES[2].0);
+        d.rules[0].proc = image.to_lowercase();
+        let second = spawn();
+        assert!(sys::set_priority(second.0.id(), NORMAL_PRIORITY_CLASS));
+        d.procs = vec![snapshot(child.0.id()), snapshot(second.0.id())];
+        d.apply_rules(1);
+        assert_eq!(d.rules[0].hits, 4); // every matching instance, including a new PID
+        assert_eq!(sys::priority_name(second.0.id()), sys::PRIORITIES[1].0);
+        d.procs = vec![snapshot(u32::MAX)];
+        d.apply_rules(1);
+        assert_eq!(d.rules[0].hits, 4); // inaccessible/vanished process is not a success
+        d.rules.clear();
+        assert!(sys::set_priority(second.0.id(), NORMAL_PRIORITY_CLASS));
+        d.procs = vec![snapshot(second.0.id())];
+        d.apply_rules(1);
+        assert_eq!(sys::priority_name(second.0.id()), sys::PRIORITIES[2].0);
+
+        // Keep an explicit Normal rule from fighting a legacy lowering rule,
+        // even when that legacy rule's CPU threshold is exceeded.
+        d.rules = store::parse(&format!("rule={image}|-1|0|lower|0")).rules;
+        store::set_priority_rule(&mut d.rules, &image, NORMAL_PRIORITY_CLASS);
+        d.apply_rules(1);
+        assert_eq!(d.rules[0].hits, 0);
+        assert_eq!(sys::priority_name(second.0.id()), sys::PRIORITIES[2].0);
+        d.rule_cnt.insert((0, second.0.id()), 59);
+        d.reset_rule_timers();
+        assert!(d.rule_cnt.is_empty());
+    }
 
     #[test]
     fn series_keeps_only_cap_points() {

@@ -16,6 +16,7 @@ mod startup;
 mod store;
 mod suspect;
 mod sys;
+mod typeahead;
 mod ui;
 
 use app::*;
@@ -62,6 +63,16 @@ fn net_selftest(out: &str) {
         Ok(tf!("pid={me} принято={rx} отправлено={tx} процессов_в_данных={}", "pid={me} received={rx} sent={tx} processes_in_data={}", ja: "pid={me} 受信={rx} 送信={tx} データ内のプロセス={}", pt: "pid={me} recebido={rx} enviado={tx} processos_nos_dados={}", zh: "pid={me} received={rx} sent={tx} processes_in_data={}", es: "pid={me} recibido={rx} enviado={tx} procesos_en_datos={}", de: "pid={me} empfangen={rx} gesendet={tx} Prozesse_in_Daten={}", tr: "pid={me} alınan={rx} gönderilen={tx} veri_işlemleri={}", all.len()))
     })();
     let _ = std::fs::write(out, report.unwrap_or_else(|e| tf!("ОШИБКА: {e}", "ERROR: {e}", ja: "エラー: {e}", pt: "ERRO: {e}", zh: "错误：{e}", de: "FEHLER: {e}", fr: "ERREUR : {e}", tr: "HATA: {e}", tw: "錯誤：{e}")));
+}
+
+/// (Re)registers the global "show the task manager" hotkey from the shortcut settings (none = off).
+fn sync_hotkey(hwnd: winapi::shared::windef::HWND) {
+    use winrust_common::shortcuts::{get, Action};
+    unsafe { UnregisterHotKey(hwnd, 1) };
+    let s = get(Action::TaskmgrToggle);
+    if !s.is_none() {
+        unsafe { RegisterHotKey(hwnd, 1, s.mods | 0x4000 /* MOD_NOREPEAT */, s.vk) };
+    }
 }
 
 fn xy(l: isize) -> (i32, i32) {
@@ -130,7 +141,7 @@ fn main() {
     let title = t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器", es: "Administrador de tareas", de: "Task-Manager", fr: "Gestionnaire des tâches", tr: "Görev Yöneticisi", tw: "工作管理員");
     if !single::claim() {
         if !args.iter().any(|a| a == "--tray") && !tray_flag.exists() {
-            single::activate_existing(&title);
+            single::activate_existing(title);
         }
         return;
     }
@@ -179,7 +190,7 @@ fn main() {
         .icon(Some(&icon_big))
         .size((cfg.size.0 as i32, cfg.size.1 as i32))
         .position(cfg.pos)
-        .title(&title)
+        .title(title)
         .build(&mut win)
         .unwrap();
     // метка окна: по ней второй запуск находит это окно, не открывая доступ к процессу (UAC-граница)
@@ -218,6 +229,8 @@ fn main() {
         th: theme(true),
         rows: vec![],
         sel: None,
+        hold: None,
+        hover_list: false,
         expanded: HashSet::new(),
         sorts: HashMap::from([(Page::Processes, (cfg.sort.min(7), cfg.desc))]),
         search: String::new(),
@@ -260,10 +273,12 @@ fn main() {
         }
     }
     app.tick();
+    app.apply_speed(); // сохранённая частота обновления (в том числе «Приостановлено»)
 
-    // горячая клавиша Ctrl+Alt+T
+    // global hotkey (default Ctrl+Alt+T), changeable in rust-shortcuts
     let hwnd = app.win.handle.hwnd().unwrap();
-    unsafe { RegisterHotKey(hwnd, 1, (MOD_CONTROL | MOD_ALT) as u32, b'T' as u32) };
+    sync_hotkey(hwnd);
+    winrust_common::shortcuts::allow_broadcast(hwnd as _); // this window may be elevated
 
     // второй запуск присылает это сообщение: показать окно вместо второго диспетчера задач
     let activate_msg = single::activate_message();
@@ -274,6 +289,10 @@ fn main() {
             WM_PAINT => {
                 a.paint(hwnd);
                 Some(0)
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                a.refresh_system_theme();
+                None
             }
             WM_ERASEBKGND => Some(1),
             WM_GETMINMAXINFO => unsafe {
@@ -317,7 +336,7 @@ fn main() {
                 a.on_wheel(((w >> 16) & 0xFFFF) as i16);
                 Some(0)
             }
-            WM_KEYDOWN => {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
                 a.on_key(hwnd, w as u32);
                 None
             }
@@ -332,6 +351,12 @@ fn main() {
                 winapi::um::wingdi::SetBkColor(w as _, th.panel.c());
                 Some(a.edit_brush.get())
             },
+            m if m == winrust_common::shortcuts::msg() => {
+                winrust_common::shortcuts::reload();
+                sync_hotkey(hwnd);
+                a.invalidate();
+                Some(0)
+            }
             WM_HOTKEY if w == 1 => {
                 a.show_window();
                 Some(0)

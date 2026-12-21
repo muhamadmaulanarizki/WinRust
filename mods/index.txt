@@ -2,3 +2,4 @@
 # file.txt | Name | What it does (one short English line) | Author (GitHub name)
 resource-monitor.rhai | Resource monitor | Shows CPU and memory usage on the taskbar and flags heavy load | YoungerHy
 battery-guard.rhai | Battery guard | Shows battery level on the taskbar and warns when battery runs low | WinRust
+agent-status.rhai | Agent status | Shows what Claude Code is doing (thinking, a tool, idle) on the bar | Tejas-MD

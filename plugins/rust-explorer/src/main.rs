@@ -1,15 +1,17 @@
 // rust-explorer [path] [--new-window] — file manager window (Explorer replacement).
 // Virtual list (LVS_OWNERDATA, only visible rows are asked for text/icon), system icons, tabs,
 // IFileOperation (recycle bin / undo / elevation prompts), real shell context menu with submenus, OLE drag and drop.
-// Keys: Enter open, Backspace up, F2 rename, Del recycle, Ctrl+C/X/V copy/cut/paste, Ctrl+N new folder,
-// Ctrl+T new tab, Ctrl+W close tab/window, Ctrl+Tab switch tabs, Ctrl+M thumbnails, Ctrl+L/F4 address bar,
+// Keys: Enter open, Backspace up, F2 rename, Del / Ctrl+D recycle, Ctrl+Z undo, Ctrl+Y redo, Ctrl+C/X/V copy/cut/paste,
+// Ctrl+N new folder, Ctrl+T new tab, Ctrl+W close tab/window, Ctrl+Tab switch tabs, Ctrl+M thumbnails, Ctrl+L/F4 address bar,
 // Ctrl+F or "? terms" in the bar = instant search through the rs service, right click / Menu key = shell context menu.
 // Look: topbar's palette, painted tabs / toolbar / address pill and status line (src/ui.rs), dark title bar and list.
 // Clipboard is the system one (Ctrl+C/X/V interoperate with Explorer). Also: Alt+Left/Right back/forward, Alt+Up up,
 // Alt+Enter properties, F5 refresh, Ctrl+H hidden files, click a column header to sort, right click on empty space = folder menu,
-// middle click on a folder = open it in a new tab.
+// middle click on a folder = open it in a new tab. Like Explorer: Ctrl+wheel steps the thumbnail size (below the smallest:
+// details), Ctrl+Shift+1..4 / 6 pick a thumbnail size / details (on the desktop: Ctrl+wheel and Ctrl+Shift+2..4 set the icon size).
+// F3 search, Alt+D address bar, Shift+drag moves.
 // shortcuts: std::fs listing (not FindFirstFileEx large fetch), icons are extension-based (exe/lnk/ico/url/scr
-// per file) and synchronous (thumbnails: one background thread, 96px, no disk cache), internal copy/cut clipboard, silent rename errors,
+// per file) and synchronous (thumbnails: four background threads, 96px, no disk cache), internal copy/cut clipboard, silent rename errors,
 // search blocks the UI while it waits for the service (no async), the service pipe is admin-only so run as admin,
 // drops always land in the current folder (not on a folder row), tabs remember only the folder (no selection/scroll).
 // upgrade: each of those one at a time; then register as the folder-open handler.
@@ -21,19 +23,53 @@
 #![windows_subsystem = "windows"]
 use std::{cell::RefCell, env, fs, os::windows::fs::MetadataExt, path::{Path, PathBuf}, ptr, sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};
 use winrust_common::{t, tf, THIS_PC, is_this_pc_address};
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{GetStockObject, InvalidateRect, ScreenToClient}, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::{GetCapture, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT}, Shell::*, WindowsAndMessaging::*}};
+use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{ClientToScreen, GetStockObject, InvalidateRect, ScreenToClient}, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::{GetCapture, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus}, Shell::*, WindowsAndMessaging::*}};
 
+mod handlers;
+use handlers::*;
 mod zipx; // our own ZIP engine (deflate, inflate, container)
 mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress in the status line)
+mod progress; // the Windows 11 style file-operation dialog: percentage, speed, remaining time, Pause / Resume and Cancel
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
+mod classic; // the desktop hands Explorer's own folder windows (explorer.exe /select) over to us (#342)
 mod menu; // the folder's own menu, painted in our colours
 mod preview; // the picture next to the pointer over pictures and videos
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
 mod pins;
+mod explorer_pins; // Windows Explorer's pinned Quick access folders, imported on first run (#1109)
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
 mod desk_icons; // high-DPI shell icons (SHIL_EXTRALARGE / SHIL_JUMBO) and drag ghost bitmaps
 mod desk_alpha; // unified 32-bit ARGB dirty-rect desktop compositor (live wallpapers + static)
+mod desk_thumbs; // desktop file thumbnails loaded in the background (#1109)
+mod desk_metrics; // icon / cell / label numbers for the desktop size presets (pure, tested without Windows)
+mod places;
+mod desktop;
+mod layouts; // desktop icon history, manual checkpoints and undo restore
+mod listing;
+mod actions;
+mod undo; // Ctrl+Z / Ctrl+Y: undo and redo file operations made through this window
+mod menus;
+mod openwith; // "Open with…": Windows' picker, else our own list of the file type's programs (#667)
+mod appchooser; // the "Choose an app" window of "Open with…": every app that can open the file, a search field, "Browse…" last
+mod drop_effect;
+mod startup;
+mod navigate;
+mod details; // the details pane on the right of the list (icon, name, type / size / location / date, Properties)
+mod finding;
+mod edits;
+mod clipcue; // the cue on files waiting on the clipboard: cut = dimmed icon, copy = outline (#681)
+mod share;
+use places::*;
+use desktop::*;
+use listing::*;
+use actions::*;
+use undo::*;
+use menus::*;
+use startup::*;
+pub(crate) use navigate::*;
+use finding::*;
+use edits::*;
 
 static DESKTOP: AtomicBool = AtomicBool::new(false);
 fn desk() -> bool { DESKTOP.load(Relaxed) }
@@ -43,166 +79,52 @@ thread_local! { static WALL: std::cell::Cell<(isize, i32, i32)> = const { std::c
 fn virt() -> (i32, i32, i32, i32) {
     unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) }
 }
-/// The desktop's icon list covers every monitor (#125); the icons then keep to the monitors' areas (desk::Grid).
-fn place_desk_list(list: HWND) {
-    let (.., vw, vh) = virt();
-    unsafe { MoveWindow(list, 0, 0, vw, vh, 1) };
-    desk::relayout(list); // the bar's strips or a monitor changed
+
+/// Thumbnail edge in physical pixels; Ctrl+wheel steps it through THUMB_SIZES.
+static THUMB_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(96);
+fn thumb() -> i32 { THUMB_PX.load(Relaxed) }
+/// Ctrl+wheel steps of the thumbnail view in logical pixels, smallest first (Explorer: medium 48, large 96, extra large 256).
+const THUMB_SIZES: [i32; 8] = [48, 64, 80, 96, 128, 160, 192, 256];
+fn thumb_size_file() -> PathBuf { icons_marker().with_file_name("folder-thumb-size.txt") }
+/// Present: folder windows open in the thumbnail view, as last picked (#849).
+fn thumbs_marker() -> PathBuf { icons_marker().with_file_name("folder-thumbs") }
+/// The size last picked, in logical pixels; 64 by default (the fixed 96 px of before on a 150% screen).
+fn saved_thumb_size() -> i32 {
+    fs::read_to_string(thumb_size_file()).ok().and_then(|s| s.trim().parse().ok()).filter(|v| THUMB_SIZES.contains(v)).unwrap_or(64)
 }
-/// Renders the wallpaper for the current monitor layout (at start and when monitors change), freeing the old one.
-fn reload_wall() {
-    let (vx, vy, cw, ch) = virt();
-    let old = WALL.replace((wall::load(vx, vy, cw, ch), cw, ch)).0;
-    if old != 0 { unsafe { windows_sys::Win32::Graphics::Gdi::DeleteObject(old as _) }; }
-}
+const GROUP_HEAD_PAD: i32 = 20; // top padding of the grouped icon view's pictures, so its 36 px date heading clears them
 thread_local! {
-    static WALL_STAMP: std::cell::RefCell<Option<(Option<PathBuf>, Option<std::time::SystemTime>)>> = const { std::cell::RefCell::new(None) };
-}
-/// Repaints the desktop when the wallpaper was changed (#188). Without explorer a change is not always announced, so the
-/// desktop's 2 s timer asks too. The first call only remembers what is there.
-fn follow_wallpaper(h: HWND) {
-    let now = winrust_common::wallpaper::stamp();
-    if WALL_STAMP.replace(Some(now.clone())).is_some_and(|old| old != now) {
-        winrust_common::wallpaper::bmp(true);
-        reload_wall();
-        unsafe { InvalidateRect(h, ptr::null(), 1) };
-        let list = ST.with_borrow(|st| st.list);
-        unsafe { desk_alpha::invalidate_wallpaper(list); InvalidateRect(list, ptr::null(), 1); }
-    }
-}
-/// Where the file manager window was when it last closed: %APPDATA%\rust-explorer\window.txt, `max|normal left top right bottom`
-/// (the restored rectangle, so un-maximizing goes back to the size it had).
-fn place_file() -> PathBuf {
-    PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\window.txt")
-}
-fn parse_place(s: &str) -> Option<(bool, RECT)> {
-    let mut it = s.split_whitespace();
-    let max = match it.next()? { "max" => true, "normal" => false, _ => return None };
-    let n: Vec<i32> = it.map(str::parse).collect::<Result<_, _>>().ok()?;
-    let [left, top, right, bottom] = n[..] else { return None };
-    (right - left >= 200 && bottom - top >= 150).then_some((max, RECT { left, top, right, bottom })) // junk or a collapsed window: default size
-}
-fn save_place(h: HWND) {
-    let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
-    wp.length = size_of::<WINDOWPLACEMENT>() as u32;
-    if unsafe { GetWindowPlacement(h, &mut wp) } == 0 { return; }
-    let r = wp.rcNormalPosition;
-    let f = place_file();
-    let _ = fs::create_dir_all(f.parent().unwrap_or(&f));
-    let _ = fs::write(f, format!("{} {} {} {} {}", if wp.showCmd == SW_SHOWMAXIMIZED as u32 { "max" } else { "normal" }, r.left, r.top, r.right, r.bottom));
-    let _ = fs::write(sort_file(), format!("{} {}", SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed) as u8));
-}
-/// The file manager's sort order: %APPDATA%\rust-explorer\sort.txt, `column ascending` (columns of sort_rows, 1 = ascending).
-fn sort_file() -> PathBuf { place_file().with_file_name("sort.txt") }
-fn parse_sort(s: &str) -> Option<(usize, bool)> {
-    let (c, a) = s.trim().split_once(' ')?;
-    let c: usize = c.parse().ok()?;
-    (c <= 3).then_some((c, a == "1"))
-}
-/// The saved place, if it is still on a monitor (one may have been unplugged since).
-fn saved_place() -> Option<(bool, RECT)> {
-    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
-    let (max, r) = parse_place(&fs::read_to_string(place_file()).ok()?)?;
-    (!unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL) }.is_null()).then_some((max, r))
-}
-/// The bar's actual edge wins over a stale work area left by its previous position.
-fn bar_strips(side: winrust_common::style::Side, theme: winrust_common::style::Style, autohide: bool, b: RECT, sh: i32) -> (i32, i32) {
-    use winrust_common::style::{Side, Style};
-    if autohide || (theme == Style::Dock && side == Side::Bottom) { return (0, 0); }
-    if side == Side::Top || (side == Side::Bottom && theme == Style::Tiling) {
-        (b.bottom.max(0), 0)
-    } else if side == Side::Bottom {
-        (0, (sh - b.top).max(0))
-    } else {
-        (0, 0)
-    }
+    /// Thumbnail view: the file-type icon shown until an item's picture arrives, per system icon -> its thumbnail-list index.
+    static THUMB_ICONS: RefCell<std::collections::HashMap<i32, i32>> = RefCell::new(std::collections::HashMap::new());
 }
 
-/// What the bar reserves at the top and bottom of the screen.
-fn work_strips() -> (i32, i32) {
-    let mut r: RECT = unsafe { std::mem::zeroed() };
-    if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut _ as *mut _, 0) } == 0 { return (0, 0); }
-    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let fallback = (r.top.max(0), (sh - r.bottom).max(0));
-    let bar = unsafe { FindWindowW(w("topbar").as_ptr(), ptr::null()) };
-    if bar.is_null() { return fallback; }
-    use winrust_common::style;
-    let mut b: RECT = unsafe { std::mem::zeroed() };
-    if unsafe { GetWindowRect(bar, &mut b) } == 0 { return fallback; }
-    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    if b.top >= sh || b.bottom <= 0 || b.left >= sw || b.right <= 0 {
-        return fallback;
-    }
-    bar_strips(style::side(), style::style(), style::autohide(), b, sh)
+/// The thumbnail list's copy of system icon `sys` (made once per listing and size), shown while the item's picture
+/// loads, as Explorer does. Not under an ST borrow: making the icon can pump messages (#722).
+fn thumb_icon(himl: isize, sys: i32) -> Option<i32> {
+    if sys < 0 || himl == 0 { return None; }
+    if let Some(i) = THUMB_ICONS.with_borrow(|m| m.get(&sys).copied()) { return Some(i); }
+    let i = unsafe {
+        let bmp = desk_icons::icon_hbitmap(sys, thumb());
+        if bmp.is_null() { return None; }
+        let i = ImageList_Add(himl as _, bmp as _, ptr::null_mut());
+        windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp as _);
+        i
+    };
+    (i >= 0).then(|| { THUMB_ICONS.with_borrow_mut(|m| { m.insert(sys, i); }); i })
 }
-/// What a side bar covers on the left and right (#295).
-fn desk_sides() -> (i32, i32) {
-    use winrust_common::style::{self, Side};
-    let bar = unsafe { FindWindowW(w("topbar").as_ptr(), ptr::null()) };
-    let mut b: RECT = unsafe { std::mem::zeroed() };
-    if bar.is_null() || style::autohide() || unsafe { GetWindowRect(bar, &mut b) } == 0 { return (0, 0); }
-    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    if b.top >= sh || b.bottom <= 0 || b.left >= sw || b.right <= 0 {
-        let mut r: RECT = unsafe { std::mem::zeroed() };
-        if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut _ as *mut _, 0) } != 0 {
-            return match style::side() {
-                Side::Left => (r.left.max(0), 0),
-                Side::Right => (0, (sw - r.right).max(0)),
-                _ => (0, 0),
-            };
-        }
-        return (0, 0);
-    }
-    match style::side() {
-        Side::Left => (b.right.max(0), 0),
-        Side::Right => (0, (sw - b.left).max(0)),
-        _ => (0, 0),
-    }
-}
-/// Margins of the desktop's icon list, from the bar's real size: its reserved strip (any height, top or bottom).
-/// The dock style reserves nothing but floats over the bottom edge, so it gets a fixed gap while topbar runs.
-fn desk_top() -> i32 { work_strips().0 + ui::sc(8) }
-fn desk_bottom() -> i32 {
-    let (top, reserved) = work_strips();
-    if reserved > 0 { return reserved + ui::sc(4); }
-    if top > 0 { return 0; } // a top bar leaves the bottom edge available for desktop icons
-    let bar_up = unsafe { !FindWindowW(w("topbar").as_ptr(), ptr::null()).is_null() };
-    if bar_up && winrust_common::style::style() == winrust_common::style::Style::Dock { ui::sc(52) } else { ui::sc(8) }
-}
-const THUMB: i32 = 96;
 const WM_THUMB: u32 = WM_APP + 2; // worker -> UI: wp = Box<(era, row, HBITMAP)>
 static GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // bumped on every new listing; stale thumbnails are dropped
-static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf)>> = std::sync::OnceLock::new();
 const WM_GO: u32 = WM_APP + 1; // address bar: Enter (wp 13) / Esc (wp 27)
 static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LABEL_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0); // the rename box (only one exists at a time)
 
 /// The Recycle Bin's shell address: the name of its row on the desktop.
 const BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
-fn is_bin(p: &std::path::Path) -> bool { p.file_name().is_some_and(|n| n == BIN) }
 /// Whether the bin holds anything: 0 not known yet, 1 empty, 2 full. Asked off the UI thread (a big bin is slow to count).
 static BIN_FULL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static BIN_ASKING: AtomicBool = AtomicBool::new(false);
 thread_local! { static BIN_SHOWN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
-/// The desktop's 2 s timer: the bin icon turns empty / full when its contents change, whoever emptied or filled it.
-fn follow_bin(list: HWND) {
-    if !BIN_ASKING.swap(true, Relaxed) {
-        std::thread::spawn(|| {
-            use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
-            let mut q = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, i64Size: 0, i64NumItems: 0 };
-            if unsafe { SHQueryRecycleBinW(ptr::null(), &mut q) } >= 0 { BIN_FULL.store(if q.i64NumItems > 0 { 2 } else { 1 }, Relaxed); }
-            BIN_ASKING.store(false, Relaxed);
-        });
-    }
-    let now = BIN_FULL.load(Relaxed);
-    if now == 0 || BIN_SHOWN.replace(now) == now { return; }
-    let i = ST.with_borrow_mut(|st| st.rows.iter_mut().position(|r| r.name == BIN).inspect(|&i| st.rows[i].icon = -1));
-    if let Some(i) = i {
-        put(list, LVM_REDRAWITEMS, i, i as isize);
-        unsafe { desk_alpha::request_render(list) };
-    }
-}
-struct Row { name: String, dir: bool, size: u64, time: u64, icon: i32, thumb: i32, hdr: bool } // time: FILETIME ticks; thumb: -2 not asked, -1 asked, >=0 image-list index
+const SIZE_UNKNOWN: u64 = u64::MAX; // a folder whose size the background walk has not found yet
+struct Row { name: String, dir: bool, size: u64, time: u64, icon: i32, thumb: i32, hdr: bool, grp: i8 } // size: SIZE_UNKNOWN = folder size not known yet; time: FILETIME ticks; thumb: -2 not asked, -1 asked, >=0 image-list index; grp: date group 0..7
 
 /// Back / forward trail of visited folders (one for the whole window, not per tab).
 #[derive(Default)]
@@ -218,218 +140,55 @@ impl Hist {
     fn forward(&mut self) -> Option<PathBuf> { if self.pos + 1 < self.v.len() { self.pos += 1; Some(self.v[self.pos].clone()) } else { None } }
 }
 
-struct Pane2 { list: HWND, dir: PathBuf, rows: Vec<Row>, hist: Hist }
-struct State { list: HWND, tab: HWND, edit: HWND, dir: PathBuf, rows: Vec<Row>, thumbs: bool, himl: isize, tabs: Vec<PathBuf>, tab_views: Vec<(Option<String>, usize)>, active: usize, hist: Hist, pane2: Option<Pane2>, pane2_right: bool }
+// list: the active list (details / plain icon view, or glist when grouped icons are on); main_list: the virtual list;
+// glist: the grouped icon view (non-virtual, so the system list view can draw and fold its date groups)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabScroll { DetailsTop(i32), IconY(i32) }
+
+struct Tab { dir: PathBuf, scroll: Option<TabScroll> }
+impl Tab {
+    fn new(dir: PathBuf) -> Self { Self { dir, scroll: None } }
+
+    fn set_dir(&mut self, dir: PathBuf) {
+        if self.dir != dir { self.scroll = None; }
+        self.dir = dir;
+    }
+}
+
+struct State { list: HWND, main_list: HWND, glist: HWND, grouped_icons: bool, collapsed: u8, hidden: [Vec<Row>; 8], tab: HWND, edit: HWND, dir: PathBuf, rows: Vec<Row>, labels: Vec<String>, thumbs: bool, himl: isize, ghiml: isize, tabs: Vec<Tab>, active: usize, hist: Hist }
 thread_local! {
-    static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], tab_views: vec![], active: 0, hist: Hist { v: vec![], pos: 0 }, pane2: None, pane2_right: false });
+    static ST: RefCell<State> = const { RefCell::new(State { list: 0 as _, main_list: 0 as _, glist: 0 as _, grouped_icons: false, collapsed: 0, hidden: [const { Vec::new() }; 8], tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], labels: vec![], thumbs: false, himl: 0, ghiml: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } }) };
 }
 static SORT_COL: AtomicUsize = AtomicUsize::new(0); // 0 name, 1 size, 2 modified
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
 static SHOW_HIDDEN: AtomicBool = AtomicBool::new(false); // Ctrl+H
 static NAV: AtomicBool = AtomicBool::new(false); // loading from the back / forward trail: do not record it again
-const WM_NAV: u32 = WM_APP + 3; // wp: 1 back, 2 forward, 3 properties, 4 up (sent from the message loop for Alt+key)
+const WM_NAV: u32 = WM_APP + 3; // wp: 1 back, 2 forward, 3 properties, 4 up, 5 address bar (sent from the message loop for Alt+key)
 const WM_DESKCHANGED: u32 = WM_APP + 9; // something appeared or vanished on the desktop
-/// The desktop follows its folders without F5 (#286).
-fn watch_desktop(hw: isize) {
-    use windows_sys::Win32::Storage::FileSystem::*;
-    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
-    for dir in sh::desktop_dirs() {
-        std::thread::spawn(move || unsafe {
-            let c = FindFirstChangeNotificationW(w(&dir.to_string_lossy()).as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME);
-            if c == INVALID_HANDLE_VALUE { return; }
-            while WaitForSingleObject(c, INFINITE) == 0 {
-                PostMessageW(hw as HWND, WM_DESKCHANGED, 0, 0);
-                if FindNextChangeNotification(c) == 0 { break; }
-            }
-        });
-    }
-}
 const WM_DIRSIZE: u32 = WM_APP + 7; // folder-size worker -> UI: wp = Box<(era, folder name, bytes)> (#147)
 const WM_SELECT: u32 = WM_APP + 8; // wp = Box<String>: the row to select once the window is up (started with /select)
 const WM_TAB: u32 = WM_APP + 10; // wp = Box<String>: "folder\0file to select" from another rust-explorer that gave way to this window
+const WM_RETRY: u32 = WM_APP + 11; // a rename refused for bad characters: explain and reopen its editor (#683)
+const WM_RENAMED: u32 = WM_APP + 13; // rename finished: wp = Box<(row, name)>: show the new name where the row stands
+const WM_SEARCH: u32 = WM_APP + 14; // background local/network search worker -> UI: wp = Box<finding::SearchStep>
 const TAB_MAGIC: usize = 0x5258_5441; // WM_COPYDATA's dwData for it
-const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<Option<String>> (the error, if any)
-const WM_SEARCH_DONE: u32 = WM_APP + 11; // search worker -> UI: wp = Box<(u32, String, Vec<Row>, String)>
-const WM_HASH_DONE: u32 = WM_APP + 12; // wp = Box<(String, String)> (filename, sha256 or err)
+const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<jobs::JobDone> (the error and optional undo record)
+const WM_LABEL_FULL: u32 = WM_APP + 40; // rename box in the thumbnail view: lp = Box<(Vec<u16>, usize)> whole name + stem length
+const WM_NET: u32 = WM_APP + 41; // network share login worker -> UI: wp = Box<(path, reached)> (#23)
+const WM_HASH_DONE: u32 = WM_APP + 50; // wp = Box<(String, String)> (filename, sha256 or err)
+const WM_DESTHUMB: u32 = WM_APP + 42; // desktop thumbnail worker -> UI: wp = Box<desk_thumbs::ThumbResult> (#1109)
 
 fn row(name: String, m: Option<&fs::Metadata>) -> Row {
-    Row { name, dir: m.is_some_and(|m| m.is_dir()), size: m.map_or(0, |m| m.len()), time: m.map_or(0, |m| m.last_write_time()), icon: -1, thumb: -2, hdr: false }
-}
-
-/// Folders first (unless "Folders first" is off in the folder's menu, #162); inside each group by the column (0 name, 1 size, 2 modified), ties by name.
-fn sort_rows(rows: &mut [Row], col: usize, asc: bool) {
-    let key = |r: &Row| r.name.rsplit('\\').next().unwrap_or("").to_lowercase();
-    let mixed = !desk() && mixed_marker().exists();
-    rows.sort_by(|a, b| {
-        let o = match col { 1 => a.time.cmp(&b.time), 2 => type_text(&a.name, a.dir).cmp(&type_text(&b.name, b.dir)), 3 => a.size.cmp(&b.size), _ => key(a).cmp(&key(b)) };
-        let dirs = if mixed { std::cmp::Ordering::Equal } else { (!a.dir).cmp(&!b.dir) };
-        dirs.then(if asc { o } else { o.reverse() }).then_with(|| key(a).cmp(&key(b)))
-    });
-    // grouped by date: the groups are contiguous (the stable sort keeps the order above inside each one)
-    if group_on() { bucket_refresh(); rows.sort_by_cached_key(|r| bucket(r.time)); }
+    let dir = m.is_some_and(|m| m.is_dir());
+    Row { name, dir, size: if dir && !desk() { SIZE_UNKNOWN } else { m.map_or(0, |m| m.len()) }, time: m.map_or(0, |m| m.last_write_time()), icon: -1, thumb: -2, hdr: false, grp: -1 }
 }
 
 // ---------- grouping by date ("Group by date" in the folder's menu): Today, Yesterday, Earlier this week, ... ----------
 
 const DAY: i64 = 864_000_000_000; // FILETIME ticks per day
-/// The date headings of "Group by date", in bucket order: shown above the rows of each group.
-fn bucket_name(i: usize) -> &'static str {
-    [
-        t!("Сегодня", "Today", ja: "今日", pt: "Hoje", zh: "今天", es: "Hoy", de: "Heute", fr: "Aujourd’hui", tr: "Bugün", tw: "今天"),
-        t!("Вчера", "Yesterday", ja: "昨日", pt: "Ontem", zh: "昨天", es: "Ayer", de: "Gestern", fr: "Hier", tr: "Dün", tw: "昨天"),
-        t!("Ранее на этой неделе", "Earlier this week", ja: "今週", pt: "No início desta semana", zh: "本周早些时候", es: "Anteriormente esta semana", de: "Früher in dieser Woche", fr: "Plus tôt cette semaine", tr: "Bu hafta", tw: "本週較早"),
-        t!("На прошлой неделе", "Last week", ja: "先週", pt: "Semana passada", zh: "上周", es: "La semana pasada", de: "Letzte Woche", fr: "La semaine dernière", tr: "Geçen hafta", tw: "上週"),
-        t!("Ранее в этом месяце", "Earlier this month", ja: "今月", pt: "No início deste mês", zh: "本月早些时候", es: "Anteriormente este mes", de: "Früher in diesem Monat", fr: "Plus tôt ce mois-ci", tr: "Bu ay", tw: "本月較早"),
-        t!("В прошлом месяце", "Last month", ja: "先月", pt: "Mês passado", zh: "上个月", es: "El mes pasado", de: "Letzter Monat", fr: "Le mois dernier", tr: "Geçen ay", tw: "上個月"),
-        t!("Ранее в этом году", "Earlier this year", ja: "今年", pt: "No início deste ano", zh: "今年早些时候", es: "Anteriormente este año", de: "Früher in diesem Jahr", fr: "Plus tôt cette année", tr: "Bu yıl", tw: "今年較早"),
-        t!("Давно", "A long time ago", ja: "ずっと前", pt: "Há muito tempo", zh: "很久以前", es: "Hace mucho tiempo", de: "Vor langer Zeit", fr: "Il y a longtemps", tr: "Uzun zaman önce", tw: "很久以前"),
-    ][i]
-}
 
-thread_local! {
-    static BCTX: std::cell::Cell<(i64, i64)> = const { std::cell::Cell::new((0, 0)) }; // (today's local day number, local - UTC in ticks)
-}
 
-/// The file is there = the option is on.
-fn flip_marker(k: &Path) {
-    if k.exists() { let _ = fs::remove_file(k); } else { if let Some(d) = k.parent() { let _ = fs::create_dir_all(d); } let _ = fs::write(k, "1"); }
-}
-/// One window, every folder a tab of it (#313).
-fn single_marker() -> PathBuf { mixed_marker().with_file_name("single-window") }
-fn mixed_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join("rust-explorer").join("folders-mixed") }
-fn group_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\group-by-date") }
-static THUMBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // thumbnail view: no headings
-// tests list folders as they are: the "Group by date" of whoever runs them would add headings and reorder the rows
-fn group_on() -> bool { !cfg!(test) && !desk() && !THUMBS.load(Relaxed) && group_marker().exists() }
-
-/// Takes "now" and the time zone offset once, so bucket() is plain arithmetic while a folder is sorted and painted.
-fn bucket_refresh() {
-    use windows_sys::Win32::{Foundation::FILETIME, Storage::FileSystem::FileTimeToLocalFileTime};
-    let now = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() / 100) as i64) + 116_444_736_000_000_000;
-    let (utc, mut local) = (FILETIME { dwLowDateTime: now as u32, dwHighDateTime: (now >> 32) as u32 }, FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 });
-    let off = if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } != 0 { ((local.dwHighDateTime as i64) << 32 | local.dwLowDateTime as i64) - now } else { 0 };
-    BCTX.set(((now + off) / DAY, off));
-}
-
-/// Index into BUCKETS of a FILETIME (UTC ticks).
-fn bucket(time: u64) -> i32 {
-    let (today, off) = BCTX.get();
-    match today - (time as i64 + off) / DAY {
-        i64::MIN..=0 => 0,
-        1 => 1,
-        2..=6 => 2,
-        7..=13 => 3,
-        14..=29 => 4,
-        30..=59 => 5,
-        60..=364 => 6,
-        _ => 7,
-    }
-}
-
-/// A heading row ("Today", ...) before the first row of each date group. Its name starts with '?', which no file can have.
-fn add_headers(rows: &mut Vec<Row>) {
-    if !group_on() { return; }
-    bucket_refresh();
-    let mut out = Vec::with_capacity(rows.len() + 8);
-    let mut last = -1;
-    for r in rows.drain(..) {
-        let b = bucket(r.time);
-        if b != last {
-            last = b;
-            out.push(Row { name: format!("?{}", bucket_name(b as usize)), dir: false, size: 0, time: 0, icon: -1, thumb: -1, hdr: true });
-        }
-        out.push(r);
-    }
-    *rows = out;
-}
-
-/// Explorer's "Type" column in short form: "File folder", "TXT file", "File".
-fn type_text(name: &str, dir: bool) -> String {
-    if dir { return t!("Папка с файлами", "File folder", ja: "ファイル フォルダー", pt: "Pasta de arquivos", zh: "文件夹", es: "Carpeta de archivos", de: "Dateiordner", fr: "Dossier", tr: "Dosya klasörü", tw: "檔案資料夾").into(); }
-    let file = name.rsplit('\\').next().unwrap_or(name);
-    match file.rsplit_once('.') { Some((stem, e)) if !stem.is_empty() && !e.is_empty() => tf!("Файл {}", "{} file", ja: "{} ファイル", pt: "Arquivo {}", zh: "{} 文件", es: "Archivo {}", de: "{}-Datei", fr: "{} fichier", tr: "{} dosyası", tw: "{} 檔案", e.to_uppercase()), _ => t!("Файл", "File", ja: "ファイル", pt: "Arquivo", zh: "文件", es: "Archivo", de: "Datei", fr: "Fichier", tr: "Dosya", tw: "檔案").into() }
-}
-
-/// Explorer shows file sizes in KB; the bigger ones read better in MB / GB.
-fn size_text(b: u64) -> String {
-    const MB: u64 = 1 << 20;
-    if b < MB { format!("{} KB", b.div_ceil(1024)) } else if b < 1 << 30 { format!("{:.1} MB", b as f64 / MB as f64) } else { format!("{:.2} GB", b as f64 / (1u64 << 30) as f64) }
-}
-
-fn date_text(ft: u64) -> String {
-    use windows_sys::Win32::{Foundation::{FILETIME, SYSTEMTIME}, System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime}};
-    if ft == 0 { return String::new(); }
-    unsafe {
-        let f = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
-        let (mut u, mut l): (SYSTEMTIME, SYSTEMTIME) = (std::mem::zeroed(), std::mem::zeroed());
-        if FileTimeToSystemTime(&f, &mut u) == 0 || SystemTimeToTzSpecificLocalTime(ptr::null(), &u, &mut l) == 0 { return String::new(); }
-        format!("{:04}-{:02}-{:02} {:02}:{:02}", l.wYear, l.wMonth, l.wDay, l.wHour, l.wMinute)
-    }
-}
-
-/// Our own tools installed by the launcher (photoview): the exe in Program Files, None when not installed.
-fn tool(name: &str) -> Option<PathBuf> {
-    let p = PathBuf::from(env::var_os("ProgramFiles")?).join(name).join(format!("{name}.exe"));
-    p.is_file().then_some(p)
-}
-
-/// Same list as photoview's EXTS.
-/// Windows' "single-click to open an item" folder option (#139): a click opens, a click on empty space goes up.
-fn single_click() -> bool {
-    let mut f: SHELLFLAGSTATE = unsafe { std::mem::zeroed() };
-    unsafe { SHGetSettings(&mut f, SSF_DOUBLECLICKINWEBVIEW) };
-    f._bitfield & 0x20 == 0 // fDoubleClickInWebView, the 6th flag
-}
-
-fn is_pic(p: &std::path::Path) -> bool {
-    p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["jpg", "jpeg", "jfif", "png", "bmp", "gif", "tif", "tiff", "webp", "heic", "avif"].contains(&e.to_ascii_lowercase().as_str()))
-}
-
-fn properties(path: &PathBuf) {
-    let (f, v) = (w(&path.to_string_lossy()), w("properties"));
-    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-    sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-    sei.fMask = 0x0C; // SEE_MASK_INVOKEIDLIST
-    sei.lpVerb = v.as_ptr(); sei.lpFile = f.as_ptr(); sei.nShow = SW_SHOW;
-    unsafe { ShellExecuteExW(&mut sei) };
-}
-
-/// New folder / new empty file with a free name ("New folder", "New folder (2)", ...); returns the name it got.
-fn new_entry(dir: &PathBuf, base: &str, folder: bool) -> Option<String> {
-    if zipx::split_zip(dir).is_some() { return None; }
-    let (stem, ext) = match base.rsplit_once('.') { Some((s, e)) if !folder => (s.to_string(), format!(".{e}")), _ => (base.to_string(), String::new()) };
-    let path = (1..).map(|n| dir.join(if n == 1 { base.to_string() } else { format!("{stem} ({n}){ext}") })).find(|p| !p.exists());
-    let p = path?;
-    if folder { fs::create_dir(&p) } else { fs::File::create(&p).map(drop) }.ok()?;
-    p.file_name().map(|n| n.to_string_lossy().into_owned())
-}
-
-/// After the reload that shows it: selects the new entry `name` and opens the name box on it, as Explorer does.
-fn rename_new(name: Option<String>) {
-    let Some(name) = name else { return };
-    select_row(&name);
-    let (list, i) = ST.with_borrow(|st| (st.list, st.rows.iter().position(|r| r.name.eq_ignore_ascii_case(&name))));
-    if let Some(i) = i { unsafe { SetFocus(list); } put(list, LVM_EDITLABELW, i, 0); }
-}
-
-/// Pastes what is on the system clipboard (files copied or cut here or in any other file manager).
-/// Copies and moves to another drive run in our own copier (jobs.rs: parallel on SSDs, unbuffered for big files); moves on the
-/// same drive (a rename), shell items, and folders that need elevation go through the shell.
-fn paste(h: HWND, dir: &PathBuf) -> bool {
-    if zipx::split_zip(dir).is_some() { return false; } // an archive is read-only here
-    // shortcut: "cut" on a phone pastes as a copy, the originals stay
-    let Some((paths, cut)) = sh::clip_get() else { let _ = sh::paste_items(h, dir); return true; };
-    // a name already in `dir` goes to the shell, which asks what to do with it; our copier would only rename (#433)
-    let fast = jobs::can_fast_copy(&paths, dir) && !(cut && paths.iter().all(|p| jobs::same_volume(p, dir))) && !jobs::clashes(&paths, dir) && jobs::writable(dir);
-    let async_job = fast && !jobs::busy();
-    if async_job {
-        jobs::copy(h as isize, paths, dir.clone(), cut);
-    } else {
-        let _ = sh::fileop(h, if cut { sh::Op::Move } else { sh::Op::Copy }, &paths, dir);
-    }
-    if cut { sh::clip_clear(); }
-    !async_job
-}
+static THUMBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // thumbnail view: big icons instead of the details columns
 
 const MENU_ZIP: u32 = 0x9001;
 const MENU_EXTRACT: u32 = 0x9002;
@@ -440,9 +199,9 @@ const MENU_TERM: u32 = 0x9006;
 const MENU_CODE: u32 = 0x9007;
 const MENU_CMD_ADMIN: u32 = 0x9008;
 const MENU_PS_ADMIN: u32 = 0x9009;
-const MENU_HASH: u32 = 0x900A;
+const MENU_HASH: u32 = 0x902A;
 
-fn sha256_bytes(data: &[u8]) -> String {
+pub(crate) fn sha256_bytes(data: &[u8]) -> String {
     let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -495,7 +254,7 @@ fn sha256_bytes(data: &[u8]) -> String {
     h.iter().map(|x| format!("{x:08x}")).collect()
 }
 
-fn sha256_file(path: &Path) -> std::io::Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> std::io::Result<String> {
     let data = fs::read(path)?;
     Ok(sha256_bytes(&data))
 }
@@ -503,797 +262,35 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
 unsafe fn copy_clip_text(text: &str) {
     use windows_sys::Win32::System::{DataExchange::*, Memory::*};
     let wide_txt = w(text);
-    if OpenClipboard(ptr::null_mut()) == 0 {
-        return;
-    }
-    EmptyClipboard();
-    let g = GlobalAlloc(GMEM_MOVEABLE, wide_txt.len() * 2);
-    if !g.is_null() {
-        ptr::copy_nonoverlapping(wide_txt.as_ptr(), GlobalLock(g) as *mut u16, wide_txt.len());
-        GlobalUnlock(g);
-        if SetClipboardData(13, g as _).is_null() {
-            GlobalFree(g);
-        }
-    }
-    CloseClipboard();
-}
-
-unsafe fn switch_pane(h: HWND) {
-    let swapped = ST.with_borrow_mut(|st| {
-        let Some(p2) = st.pane2.as_mut() else { return false };
-        std::mem::swap(&mut st.list, &mut p2.list);
-        std::mem::swap(&mut st.dir, &mut p2.dir);
-        std::mem::swap(&mut st.rows, &mut p2.rows);
-        std::mem::swap(&mut st.hist, &mut p2.hist);
-        st.pane2_right = !st.pane2_right;
-        true
-    });
-    if !swapped {
-        return;
-    }
-    let (list, tab, edit, dir) = ST.with_borrow(|st| (st.list, st.tab, st.edit, st.dir.clone()));
-    SetWindowTextW(h, w(&address_text(&dir)).as_ptr());
-    SetWindowTextW(edit, w(&address_text(&dir)).as_ptr());
-    InvalidateRect(tab, ptr::null(), 0);
-    SetFocus(list);
-    InvalidateRect(h, ptr::null(), 0);
-}
-
-unsafe fn split_toggle(h: HWND) {
-    if desk() {
-        return;
-    }
-    let closing = ST.with_borrow(|st| st.pane2.is_some());
-    if closing {
-        let old = ST.with_borrow_mut(|st| {
-            st.pane2_right = false;
-            st.pane2.take().map(|p| p.list)
-        });
-        if let Some(l2) = old {
-            DestroyWindow(l2);
-        }
-        let mut cr: RECT = std::mem::zeroed();
-        GetClientRect(h, &mut cr);
-        ui::layout_children(cr.right, cr.bottom);
-        SetFocus(ST.with_borrow(|st| st.list));
-        InvalidateRect(h, ptr::null(), 0);
-        return;
-    }
-    let inst = GetModuleHandleW(ptr::null());
-    let list2 = CreateWindowExW(
-        0,
-        w("SysListView32").as_ptr(),
-        ptr::null(),
-        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
-        0,
-        0,
-        0,
-        0,
-        h,
-        0 as _,
-        inst,
-        ptr::null(),
-    );
-    put(list2, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
-    let mut fi: SHFILEINFOW = std::mem::zeroed();
-    let il = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
-    put(list2, LVM_SETIMAGELIST, LVSIL_SMALL as usize, il as isize);
-    col(list2, 0, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름", id: "Nama"), ui::sc(260), false);
-    col(list2, 1, t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期", id: "Tanggal diubah"), ui::sc(140), false);
-    col(list2, 2, t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형", id: "Tipe"), ui::sc(110), false);
-    col(list2, 3, t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기", id: "Ukuran"), ui::sc(84), true);
-    ui::style_browser_list(list2, ptr::null_mut());
-    if single_click() {
-        put(list2, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize);
-    }
-    preview::attach(list2);
-    let _ = sh::register_drop(list2 as _, h as isize);
-
-    let dir = cur_dir();
-    ST.with_borrow_mut(|st| {
-        st.pane2 = Some(Pane2 { list: list2, dir: dir.clone(), rows: vec![], hist: Hist { v: vec![dir.clone()], pos: 0 } });
-        st.pane2_right = false;
-    });
-    let mut cr: RECT = std::mem::zeroed();
-    GetClientRect(h, &mut cr);
-    ui::layout_children(cr.right, cr.bottom);
-    switch_pane(h);
-    load(h, dir);
-    switch_pane(h);
-}
-
-unsafe fn pane_transfer(h: HWND, move_it: bool) {
-    let dest = ST.with_borrow(|st| st.pane2.as_ref().map(|p| p.dir.clone()));
-    let Some(dest) = dest else { return };
-    if this_pc(&dest) || zipx::split_zip(&dest).is_some() {
-        return;
-    }
-    let (_, _, paths) = selected();
-    if paths.is_empty() || in_zip() {
-        return;
-    }
-    let _ = jobs::copy(h as isize, paths, dest, move_it);
-}
-
-/// True while the window shows the inside of a .zip: read-only, its rows are no files on disk.
-fn in_zip() -> bool { zipx::split_zip(&cur_dir()).is_some() }
-
-fn warn(h: HWND, text: &str) {
-    unsafe { MessageBoxW(h, w(text).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING) };
-}
-
-/// (archive, archive paths) when every one of `paths` is something inside one and the same .zip.
-fn zip_names(paths: &[PathBuf]) -> Option<(PathBuf, Vec<String>)> {
-    let mut arc = None;
-    let mut names = vec![];
-    for p in paths {
-        let (a, inner) = zipx::split_zip(p).filter(|(_, i)| !i.is_empty())?;
-        if arc.get_or_insert_with(|| a.clone()) != &a { return None; }
-        names.push(inner);
-    }
-    Some((arc?, names))
-}
-
-/// Things from an archive as real files in a temp folder: the clipboard, drag and "open with" need files on disk. One path per name.
-/// Folders of earlier days are cleaned up here.
-fn materialize(arc: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let root = env::temp_dir().join("WinRust-zip");
-    for e in fs::read_dir(&root).into_iter().flatten().flatten() {
-        if e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > std::time::Duration::from_secs(86_400)) {
-            let _ = fs::remove_dir_all(e.path());
-        }
-    }
-    let out = root.join(format!("{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
-    zipx::extract_some(arc, names, &out)?;
-    Ok(names.iter().map(|n| out.join(n.rsplit('/').next().unwrap_or(n))).collect())
-}
-
-/// `paths` as files on disk: unchanged, or taken out of the archive they are in first.
-fn real_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    match zip_names(paths) {
-        Some((arc, names)) => materialize(&arc, &names),
-        None => Ok(paths.to_vec()),
-    }
-}
-
-/// Enter / double click on a row.
-unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
-    // a file inside a zip: a real copy in the temp folder first
-    let p = match zip_names(std::slice::from_ref(&p)) {
-        Some((arc, names)) if !is_dir => match materialize(&arc, &names) {
-            Ok(mut v) => v.remove(0),
-            Err(e) => return warn(h, &e),
-        },
-        _ => p,
-    };
-    if is_bin(&p) { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg("--bin").spawn(); }
-    else if is_dir && desk() { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p).spawn(); }
-    else if is_dir { load(h, p) }
-    else if sh::is_portable(&p) { let _ = sh::open_portable(h, &p); } // a file on a phone: the shell copies it out and opens it
-    else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) && p.is_file() { load(h, p) } // a zip opens like a folder; "Extract here" is in its menu
-    else if let Some(exe) = tool("photoview").filter(|_| is_pic(&p)) { let _ = std::process::Command::new(exe).arg(&p).spawn(); }
-    else {
-        // like Explorer: the exe starts in its own folder (games look for files next to it)
-        let dir = p.parent().map(|d| w(&d.to_string_lossy()));
-        let before = sh::top_windows();
-        unsafe { ShellExecuteW(h, ptr::null(), w(&p.to_string_lossy()).as_ptr(), ptr::null(), dir.as_ref().map_or(ptr::null(), |d| d.as_ptr()), SW_SHOWNORMAL) };
-        // an unassociated file makes Windows show its "How do you want to open this file?" chooser, which lands partly off
-        // screen without Explorer as the shell (#191): pull it back in, as the context menu's own dialogs already are
-        sh::keep_on_screen(before);
-    }
-}
-
-/// The menu for rows inside a zip. They are no shell items, so this is a small menu of our own.
-fn zip_menu(h: HWND, paths: &[PathBuf]) {
-    let id = unsafe {
-        let m = CreatePopupMenu();
-        let items = [
-            (1usize, t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기")),
-            (2, t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copia", de: "Kopieren", fr: "Copie", tr: "Kopyala", tw: "複製")),
-            (3, t!("Извлечь сюда", "Extract here", ja: "ここに展開", pt: "Extrair aqui", zh: "解压到此处", es: "Extraer aquí", de: "Hier entpacken", fr: "Extraire ici", tr: "Buraya çıkar", tw: "解壓縮至此處")),
-        ];
-        for (i, lbl) in items { AppendMenuW(m, MF_STRING, i, w(lbl).as_ptr()); }
-        let mut pt: POINT = std::mem::zeroed();
-        GetCursorPos(&mut pt);
-        let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, ptr::null());
-        DestroyMenu(m);
-        id
-    };
-    let Some((arc, names)) = zip_names(paths) else { return };
-    match id {
-        1 => if let [p] = paths {
-            let is_dir = ST.with_borrow(|st| st.rows.iter().any(|r| r.dir && st.dir.join(&r.name) == *p));
-            unsafe { activate(h, p.clone(), is_dir) };
-        },
-        2 => match materialize(&arc, &names) {
-            Ok(v) => { let _ = sh::clip_set(h, &v, false); }
-            Err(e) => warn(h, &e),
-        },
-        3 => {
-            let (Some(parent), Some(stem)) = (arc.parent(), arc.file_stem()) else { return };
-            let out = jobs::free_name(parent, &stem.to_string_lossy(), true);
-            if !jobs::unpack_some(h as isize, arc, names, out) {
-                warn(h, t!("Уже выполняется другая операция", "Another operation is already running", ja: "別の操作が実行中です", pt: "Outra operação já está em andamento", zh: "另一个操作正在运行中"));
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Opens a command prompt in `dir`.
-fn open_cmd(dir: &Path) {
-    let comspec = env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
-    let _ = std::process::Command::new(comspec).current_dir(dir).spawn();
-}
-
-/// A folder on disk a console can start in: not the Recycle Bin, a phone or the inside of an archive.
-fn console_dir(dir: &Path) -> bool { dir.is_absolute() && dir.is_dir() && zipx::split_zip(dir).is_none() && !sh::is_portable(&dir.to_path_buf()) }
-
-/// cmd's arguments to start in `dir`. Inside quotes only `%` still means something to cmd (file names cannot hold `"`):
-/// each one goes outside the quotes as `^%`, so a folder named `%x%` is not expanded; /V:OFF keeps `!` plain.
-fn cmd_args(dir: &str) -> String { format!("/V:OFF /k pushd \"{}\"", dir.replace('%', "\"^%\"")) }
-
-/// PowerShell's command to go to `dir`: a single-quoted literal path, PowerShell's four single-quote characters doubled.
-fn ps_cd(dir: &str) -> String {
-    let q: String = dir.chars().flat_map(|c| if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') { vec![c, c] } else { vec![c] }).collect();
-    format!("Set-Location -LiteralPath '{q}'")
-}
-
-/// cmd or Windows PowerShell as administrator in `dir` (UAC asks), by full path from System32. An elevated System32
-/// program starts in System32 whatever folder is asked for, so the folder goes in its arguments.
-fn open_admin(h: HWND, dir: &Path, ps: bool) {
-    let mut sys = [0u16; 260];
-    let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(sys.as_mut_ptr(), 260) } as usize;
-    if n == 0 || n >= sys.len() { return; }
-    let sys = PathBuf::from(String::from_utf16_lossy(&sys[..n]));
-    let d = dir.to_string_lossy();
-    let (exe, args) = if ps { (sys.join(r"WindowsPowerShell\v1.0\powershell.exe"), format!("-NoExit -Command \"{}\"", ps_cd(&d))) } else { (sys.join("cmd.exe"), cmd_args(&d)) };
-    let (f, a, v, cwd) = (w(&exe.to_string_lossy()), w(&args), w("runas"), w(&d));
-    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-    sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-    sei.hwnd = h;
-    sei.lpVerb = v.as_ptr(); sei.lpFile = f.as_ptr(); sei.lpParameters = a.as_ptr(); sei.lpDirectory = cwd.as_ptr(); sei.nShow = SW_SHOWNORMAL;
-    unsafe { ShellExecuteExW(&mut sei) }; // "No" in the prompt: nothing opens, nothing to report
-}
-
-fn cmd_admin_label() -> &'static str { t!("Открыть cmd от имени администратора", "Open cmd as administrator", ja: "管理者としてコマンド プロンプトを開く", pt: "Abrir cmd como administrador", zh: "以管理员身份打开命令提示符", es: "Abrir cmd como administrador", de: "cmd als Administrator öffnen", fr: "Ouvrir l’invite de commandes en tant qu’administrateur", tr: "cmd'yi yönetici olarak aç", tw: "以系統管理員身分開啟命令提示字元") }
-fn ps_admin_label() -> &'static str { t!("Открыть PowerShell от имени администратора", "Open PowerShell as administrator", ja: "管理者として PowerShell を開く", pt: "Abrir PowerShell como administrador", zh: "以管理员身份打开 PowerShell", es: "Abrir PowerShell como administrador", de: "PowerShell als Administrator öffnen", fr: "Ouvrir PowerShell en tant qu’administrateur", tr: "PowerShell'i yönetici olarak aç", tw: "以系統管理員身分開啟 PowerShell") }
-
-fn wt() -> Option<PathBuf> {
-    Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join(r"Microsoft\WindowsApps\wt.exe")).filter(|p| p.symlink_metadata().is_ok()) // an app alias: is_file() is false for it
-}
-
-/// Visual Studio Code, installed for this user or for everybody.
-fn code() -> Option<PathBuf> {
-    [("LOCALAPPDATA", r"Programs\Microsoft VS Code\Code.exe"), ("ProgramFiles", r"Microsoft VS Code\Code.exe")]
-        .into_iter()
-        .find_map(|(v, sub)| Some(PathBuf::from(env::var_os(v)?).join(sub)).filter(|p| p.is_file()))
-}
-
-fn term_label() -> &'static str { t!("Открыть в Терминале", "Open in Terminal", ja: "ターミナルで開く", pt: "Abrir no Terminal", zh: "在终端中打开", es: "Abrir en Terminal", de: "In Terminal öffnen", fr: "Ouvrir dans le terminal", tr: "Terminal'de aç", tw: "在終端機中開啟") }
-fn code_label() -> &'static str { t!("Открыть в VS Code", "Open in VS Code", ja: "VS Code で開く", pt: "Abrir no VS Code", zh: "在 VS Code 中打开", es: "Abrir en VS Code", de: "In VS Code öffnen", fr: "Ouvrir dans VS Code", tr: "VS Code'da aç", tw: "在 VS Code 中開啟") }
-
-fn open_term(dir: &Path) {
-    // "-d ." and not the path: wt reads a ";" in it as the next command
-    if let Some(exe) = wt() { let _ = std::process::Command::new(exe).args(["-d", "."]).current_dir(dir).spawn(); }
-}
-
-fn open_code(what: &Path) {
-    if let Some(exe) = code() { let _ = std::process::Command::new(exe).arg(what).spawn(); }
-}
-
-/// The shell menu for the selection, with our "Compress to ZIP" / "Extract here" on top.
-fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
-    if zipx::split_zip(dir).is_some() { return zip_menu(h, paths); }
-    let mut extra = vec![
-        (MENU_CMD, t!("Открыть командную строку здесь", "Open cmd here", ja: "ここでコマンド プロンプトを開く", pt: "Abrir cmd aqui", zh: "在此处打开命令提示符", es: "Abrir cmd aquí", de: "Eingabeaufforderung hier öffnen", fr: "Ouvrir l’invite de commandes ici", tr: "cmd'yi burada aç", tw: "在此處開啟命令提示字元")),
-        (MENU_ZIP, t!("Сжать в ZIP", "Compress to ZIP", ja: "ZIP に圧縮", pt: "Compactar em ZIP", zh: "压缩为 ZIP", es: "Comprimir en ZIP", de: "In ZIP-Datei komprimieren", fr: "Compresser en ZIP", tr: "ZIP olarak sıkıştır", tw: "壓縮為 ZIP")),
-    ];
-    if code().is_some() && paths.len() == 1 { extra.insert(1, (MENU_CODE, code_label())); }
-    if wt().is_some() { extra.insert(1, (MENU_TERM, term_label())); }
-    let here = match paths { [p] if p.is_dir() => p.as_path(), _ => dir };
-    if console_dir(here) { extra.splice(1..1, [(MENU_CMD_ADMIN, cmd_admin_label()), (MENU_PS_ADMIN, ps_admin_label())]); }
-    if paths.iter().all(|p| p.is_file() && jobs::is_archive(p)) {
-        extra.insert(0, (MENU_EXTRACT, t!("Извлечь сюда", "Extract here", ja: "ここに展開", pt: "Extrair aqui", zh: "解压到此处", es: "Extraer aquí", de: "Hier entpacken", fr: "Extraire ici", tr: "Buraya çıkar", tw: "解壓縮至此處")));
-    }
-    // the shell menu has no Rename here (it needs the shell's own folder view to answer it): the same edit box as F2
-    if paths.len() == 1 { extra.push((MENU_RENAME, t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기"))); }
-    if paths.len() == 1 && paths[0].is_file() { extra.push((MENU_HASH, t!("Скопировать SHA-256", "Copy SHA-256", id: "Salin SHA-256"))); }
-    let pin = match paths { [path] => ui::pin_action(path), _ => None };
-    if let Some(action) = pin { extra.push((MENU_PIN, action.label())); }
-    let extra = if jobs::busy() || paths.iter().any(sh::is_portable) { &[][..] } else { &extra[..] };
-    let picked = sh::show(h, paths, extra, at);
-    match picked {
-        Ok(sh::MenuChoice::Custom(MENU_CMD)) => open_cmd(here),
-        Ok(sh::MenuChoice::Custom(MENU_TERM)) => open_term(here),
-        Ok(sh::MenuChoice::Custom(MENU_CMD_ADMIN)) => open_admin(h, here, false),
-        Ok(sh::MenuChoice::Custom(MENU_PS_ADMIN)) => open_admin(h, here, true),
-        Ok(sh::MenuChoice::Custom(MENU_CODE)) => open_code(&paths[0]),
-        Ok(sh::MenuChoice::Custom(MENU_PIN)) => { if let Some(action) = pin { edit_pin(h, &paths[0], action); } }
-        Ok(sh::MenuChoice::Custom(MENU_RENAME)) => unsafe {
-            let (list, ..) = selected();
-            let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-            if i >= 0 {
-                SetFocus(list);
-                put(list, LVM_EDITLABELW, i as usize, 0);
-            }
-        },
-        Ok(sh::MenuChoice::Custom(MENU_ZIP)) => {
-            let base = if paths.len() == 1 { paths[0].file_stem().unwrap_or_default().to_string_lossy().into_owned() } else { dir.file_name().map_or("Archive".into(), |n| n.to_string_lossy().into_owned()) };
-            let dest = jobs::free_name(dir, &format!("{base}.zip"), false);
-            jobs::zip(h as isize, paths.to_vec(), dest);
-        }
-        Ok(sh::MenuChoice::Custom(MENU_EXTRACT)) => _ = jobs::extract(h as isize, paths.to_vec(), dir.to_path_buf()),
-        Ok(sh::MenuChoice::Custom(MENU_HASH)) => {
-            let file = paths[0].clone();
-            let hw = h as usize;
-            std::thread::spawn(move || {
-                let name = file.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
-                let res = sha256_file(&file).unwrap_or_else(|e| format!("ERR:{e}"));
-                unsafe { PostMessageW(hw as HWND, WM_HASH_DONE, Box::into_raw(Box::new((name, res))) as usize, 0) };
-            });
-        }
-        Ok(sh::MenuChoice::Dismissed) | Err(_) if desk() => {}, // keep the desktop selection when no command ran
-        Ok(sh::MenuChoice::Dismissed) | Err(_) if desk() => {} // keep the desktop selection when no command ran
-        _ => reload(h),
-    }
-}
-
-fn edit_pin(h: HWND, path: &Path, action: pins::Action) {
-    if let Err(e) = ui::save_pin(path, action) {
-        warn(h, &tf!("Не удалось сохранить быстрый доступ: {}", "Couldn't save Quick access: {}", ja: "クイック アクセスを保存できませんでした: {}", pt: "Não foi possível salvar o Acesso rápido: {}", zh: "无法保存快速访问：{}", e));
-        return;
-    }
-    ui::nav_refresh_pins();
-    let message = pins::changed_msg();
-    if message != 0 { unsafe { PostMessageW(HWND_BROADCAST, message, h as usize, 0); } }
-}
-
-fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, at: POINT) {
-    if sh::is_portable(&path) { return; }
-    let extra = [(MENU_PIN, pins::Action::Unpin.label())];
-    match sh::show(h, std::slice::from_ref(&path), if pinned_row { &extra } else { &[] }, pinned_row.then_some(at)) {
-        Ok(sh::MenuChoice::Custom(MENU_PIN)) => edit_pin(h, &path, pins::Action::Unpin),
-        Ok(_) => ui::nav_refresh(), // e.g. a drive was ejected
-        Err(_) if pinned_row => unsafe {
-            // The Shell may not have a menu for a disconnected folder. Its shortcut can still be removed.
-            let menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING, MENU_PIN as usize, w(pins::Action::Unpin.label()).as_ptr());
-            let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, h, ptr::null());
-            DestroyMenu(menu);
-            if picked == MENU_PIN as i32 { edit_pin(h, &path, pins::Action::Unpin); }
-        },
-        _ => {}
-    }
-}
-
-/// "Hide desktop icons" is a marker file, so it survives restarts.
-fn icons_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"WinRust\desktop-icons-hidden.txt") }
-fn small_marker() -> PathBuf { icons_marker().with_file_name("small-icons") }
-fn desktop_menu_theme() -> PathBuf { icons_marker().with_file_name("desktop-menu-theme.txt") }
-fn desktop_scale_file() -> PathBuf { icons_marker().with_file_name("desktop-scale.txt") }
-fn desktop_scale() -> u32 {
-    fs::read_to_string(desktop_scale_file()).ok().and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|v| [75, 85, 100, 125].contains(v))
-        .unwrap_or(if small_marker().exists() { 75 } else { 100 })
-}
-/// Fit one more usable row when the remaining desktop height is nearly a full icon cell.
-fn desktop_row_spacing(height: i32, desired: i32) -> i32 {
-    if height <= 0 || desired <= 0 { return desired; }
-    let rows = (height + desired - 1) / desired;
-    let fitted = height / rows;
-    if fitted * 5 >= desired * 4 { fitted } else { desired }
-}
-fn set_desktop_spacing(list: HWND) -> bool {
-    let scale = desktop_scale() as i32;
-    let (cx, desired_cy) = ((88 * scale + 50) / 100, (96 * scale + 50) / 100);
-    // the list spans every monitor (#125): rows are fitted to the primary monitor's free height, where desk::Grid starts
-    let height = (unsafe { GetSystemMetrics(SM_CYSCREEN) }) - desk_top() - desk_bottom();
-    let cy = desktop_row_spacing(height, ui::sc(desired_cy));
-    let want = ((cy as isize) << 16) | ui::sc(cx) as isize;
-    if put(list, LVM_GETITEMSPACING, 0, 0) == want { return false; }
-    put(list, LVM_SETICONSPACING, 0, want);
-    true
-}
-thread_local! {
-    static DESK_IL: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-    static DESK_FONT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-    static DESK_ICON_MAP: std::cell::RefCell<std::collections::HashMap<i32, i32>> = std::cell::RefCell::new(std::collections::HashMap::new());
-}
-/// Resize an icon from the high-DPI shell list (SHIL_EXTRALARGE / SHIL_JUMBO) into the desktop's image list.
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn desktop_icon(system_index: i32) -> i32 {
-    if system_index < 0 { return I_IMAGENONE; }
-    if let Some(index) = DESK_ICON_MAP.with_borrow(|map| map.get(&system_index).copied()) { return index; }
-    let px = ui::sc((32 * desktop_scale() as i32 + 50) / 100).max(1);
-    let mut icon = desk_icons::build_hd_hicon(system_index, px);
-    if icon.is_null() {
-        let mut fi: SHFILEINFOW = std::mem::zeroed();
-        let source = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_LARGEICON);
-        let raw = ImageList_GetIcon(source as _, system_index, ILD_NORMAL as u32);
-        if raw.is_null() { return I_IMAGENONE; }
-        let resized = CopyImage(raw as _, IMAGE_ICON, px, px, 0) as HICON;
-        if !resized.is_null() { DestroyIcon(raw); icon = resized; } else { icon = raw; }
-    }
-    let index = ImageList_ReplaceIcon(DESK_IL.get() as _, -1, icon);
-    DestroyIcon(icon);
-    if index >= 0 { DESK_ICON_MAP.with_borrow_mut(|map| { map.insert(system_index, index); }); }
-    index
-}
-/// Change desktop icons, labels, and grid spacing together. The regular file manager keeps its own scale.
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn apply_icon_size(list: HWND) {
-    let scale = desktop_scale() as i32;
-    let px = ui::sc((32 * scale + 50) / 100).max(1);
-    desk_icons::clear_cache(px);
-    desk_alpha::clear_label_cache();
-    let il = ImageList_Create(px, px, ILC_COLOR32 | ILC_MASK, 64, 64);
-    if il == 0 { return; }
-    let old = DESK_IL.replace(il as isize);
-    DESK_ICON_MAP.with_borrow_mut(|map| map.clear());
-    put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, il as isize);
-    if old != 0 { ImageList_Destroy(old as _); }
-    set_desktop_spacing(list);
-    let font = windows_sys::Win32::Graphics::Gdi::CreateFontW(-ui::sc((13 * scale + 50) / 100), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, w(ui::ui_face()).as_ptr());
-    put(list, WM_SETFONT, font as usize, 1);
-    let old_font = DESK_FONT.replace(font as isize);
-    if old_font != 0 { windows_sys::Win32::Graphics::Gdi::DeleteObject(old_font as _); }
-    desk_alpha::request_render(list);
-}
-fn icons_hidden() -> bool { icons_marker().exists() }
-fn set_icons_hidden(hide: bool) {
-    let m = icons_marker();
-    if hide { if let Some(d) = m.parent() { let _ = fs::create_dir_all(d); } let _ = fs::write(&m, "1"); } else { let _ = fs::remove_file(&m); }
-    let list = ST.with_borrow(|st| st.list);
-    unsafe { ShowWindow(list, if hide { SW_HIDE } else { SW_SHOW }); if !hide { desk_alpha::request_render(list); } }
-}
-
-/// Right click on empty space: the folder's own menu.
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
-    if this_pc(&cur_dir()) {
-        let menu = CreatePopupMenu();
-        menu::item(menu, 1, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理"), false);
-        if menu::track(h, menu) == 1 { ui::nav_refresh(); reload(h); }
-        return;
-    }
-    let m = CreatePopupMenu();
-    menu::item(m, 1, "\u{E8F4}", t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"), false);
-    menu::item(m, 2, "\u{E8A5}", t!("Новый текстовый файл", "New text file", ja: "新しいテキスト ドキュメント", pt: "Novo arquivo de texto", zh: "新建文本文件", es: "Nuevo archivo de texto", de: "Neue Textdatei", fr: "Nouveau fichier texte", tr: "Yeni metin dosyası", tw: "新增文字檔"), false);
-    let paste_lbl = t!("Вставить", "Paste", ja: "貼り付け", pt: "Colar", zh: "粘贴", es: "Pegar", de: "Einfügen", fr: "Coller", tr: "Yapıştır", tw: "貼上");
-    if sh::can_paste() { menu::item(m, 3, "\u{E77F}", paste_lbl, false); } else { menu::item_off(m, 3, "\u{E77F}", paste_lbl); }
-    if console_dir(&cur_dir()) {
-        menu::item(m, 17, "\u{E756}", t!("Открыть командную строку здесь", "Open cmd here", ja: "ここでコマンド プロンプトを開く", pt: "Abrir cmd aqui", zh: "在此处打开命令提示符", es: "Abrir cmd aquí", de: "Eingabeaufforderung hier öffnen", fr: "Ouvrir l’invite de commandes ici", tr: "cmd'yi burada aç", tw: "在此處開啟命令提示字元"), false);
-        menu::item(m, 33, "\u{E7EF}", cmd_admin_label(), false);
-        menu::item(m, 34, "\u{E7EF}", ps_admin_label(), false);
-        if wt().is_some() { menu::item(m, 18, "\u{E756}", term_label(), false); }
-        if code().is_some() { menu::item(m, 19, "\u{E943}", code_label(), false); }
-    }
-    menu::sep(m);
-    if !desk() {
-        let sort = CreatePopupMenu();
-        let (col, asc) = (SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-        // columns of sort_rows: 0 name, 1 modified, 2 type, 3 size
-        let cols = [
-            (0usize, "\u{E8D2}", t!("По имени", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱")),
-            (1, "\u{E787}", t!("По дате изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期")),
-            (2, "\u{E7C3}", t!("По типу", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型")),
-            (3, "\u{E9D9}", t!("По размеру", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小")),
-        ];
-        for (c, glyph, lbl) in cols { menu::item(sort, 20 + c, glyph, lbl, col == c); }
-        menu::sep(sort);
-        menu::item(sort, 30, "\u{E74A}", t!("По возрастанию", "Ascending", ja: "昇順", pt: "Crescente", zh: "升序", es: "Ascendente", de: "Aufsteigend", fr: "Croissant", tr: "Artan", tw: "遞增"), asc);
-        menu::item(sort, 31, "\u{E74B}", t!("По убыванию", "Descending", ja: "降順", pt: "Decrescente", zh: "降序", es: "Descendente", de: "Absteigend", fr: "Décroissant", tr: "Azalan", tw: "遞減"), !asc);
-        menu::sep(sort);
-        menu::item(sort, 14, "\u{E8B7}", t!("Папки сверху", "Folders first", ja: "フォルダーを先頭に表示", pt: "Pastas primeiro", zh: "文件夹优先", es: "Carpetas primero", de: "Ordner zuerst", fr: "Dossiers en premier", tr: "Önce klasörler", tw: "資料夾優先"), !mixed_marker().exists());
-        menu::submenu(m, "\u{E8CB}", t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式", es: "Ordenar por", de: "Sortieren nach", fr: "Trier par", tr: "Sırala", tw: "排序方式"), sort);
-        menu::item(m, 15, "\u{E91B}", t!("Предпросмотр при наведении", "Preview on hover", ja: "ポイントしてプレビュー", pt: "Pré-visualizar ao passar o mouse", zh: "悬停预览", es: "Vista previa al pasar el ratón", de: "Vorschau beim Zeigen", fr: "Aperçu au survol", tr: "Üzerine gelince önizle", tw: "游標懸停預覽"), !preview::off_marker().exists());
-        // the same switch as Ctrl+H, here because nobody finds the shortcut (#264)
-        menu::item(m, 16, "\u{E7B3}", t!("Скрытые элементы", "Hidden items", ja: "隠しファイル", pt: "Itens ocultos", zh: "隐藏的项目", es: "Elementos ocultos", de: "Ausgeblendete Elemente", fr: "Éléments masqués", tr: "Gizli öğeler", tw: "隱藏的項目"), SHOW_HIDDEN.load(Relaxed));
-        menu::item(m, 13, "\u{E81C}", t!("Группировать по дате", "Group by date", ja: "日付でグループ化", pt: "Agrupar por data", zh: "按日期分组", es: "Agrupar por fecha", de: "Nach Datum gruppieren", fr: "Grouper par date", tr: "Tarihe göre grupla", tw: "依日期分組"), group_on());
-        menu::item(m, 32, "\u{E737}", t!("Все папки в одном окне", "All folders in one window", ja: "すべてのフォルダーを 1 つのウィンドウで", pt: "Todas as pastas em uma janela", zh: "所有文件夹使用同一窗口", es: "Todas las carpetas en una ventana", de: "Alle Ordner in einem Fenster", fr: "Tous les dossiers dans une seule fenêtre", tr: "Tüm klasörler tek pencerede", tw: "所有資料夾使用同一視窗"), single_marker().exists());
-    } else {
-        menu::item(m, 8, "\u{E8D2}", t!("Упорядочить значки по имени", "Sort icons by name", ja: "名前順にアイコンを並べ替え", pt: "Classificar ícones por nome", zh: "按名称排列图标", es: "Ordenar íconos por nombre", de: "Symbole nach Name sortieren", fr: "Trier les icônes par nom", tr: "Simgeleri ada göre sırala", tw: "依名稱排列圖示"), false);
-        menu::item(m, 9, "\u{E787}", t!("Упорядочить значки по дате", "Sort icons by date", ja: "日付順にアイコンを並べ替え", pt: "Classificar ícones por data", zh: "按日期排列图标", es: "Ordenar íconos por fecha", de: "Symbole nach Datum sortieren", fr: "Trier les icônes par date", tr: "Simgeleri tarihe göre sırala", tw: "依日期排列圖示"), false);
-        menu::item(m, 10, "\u{E9D9}", t!("Упорядочить значки по размеру", "Sort icons by size", ja: "サイズ順にアイコンを並べ替え", pt: "Classificar ícones por tamanho", zh: "按大小排列图标", es: "Ordenar íconos por tamaño", de: "Symbole nach Größe sortieren", fr: "Trier les icônes par taille", tr: "Simgeleri boyuta göre sırala", tw: "依大小排列圖示"), false);
-        menu::item(m, 11, "\u{E80A}", t!("Выровнять значки", "Arrange icons", ja: "アイコンの整列", pt: "Alinhar ícones", zh: "排列图标", es: "Organizar íconos", de: "Symbole anordnen", fr: "Organiser les icônes", tr: "Simgeleri düzenle", tw: "排列圖示"), false);
-        let sizes = CreatePopupMenu();
-        for (id, size) in [(40usize, 75), (41, 85), (42, 100), (43, 125)] {
-            menu::item(sizes, id, "\u{E8A9}", &format!("{size}%"), desktop_scale() == size);
-        }
-        menu::submenu(m, "\u{E8A9}", t!("Размер рабочего стола (значки и текст)", "Desktop size (icons and text)", ja: "デスクトップのサイズ (アイコンと文字)", pt: "Tamanho da área de trabalho (ícones e texto)", zh: "桌面大小（图标和文字）", es: "Tamaño del escritorio (iconos y texto)", de: "Desktopgröße (Symbole und Text)", fr: "Taille du bureau (icônes et texte)", tr: "Masaüstü boyutu (simge ve metin)", tw: "桌面大小（圖示與文字）"), sizes);
-        let lbl = if desktop_scale() < 100 { t!("Крупные значки", "Large icons", ja: "大きいアイコン", pt: "Ícones grandes", zh: "大图标", es: "Íconos grandes", de: "Große Symbole", fr: "Grandes icônes", tr: "Büyük simgeler", tw: "大圖示") } else { t!("Мелкие значки", "Small icons", ja: "小さいアイコン", pt: "Ícones pequenos", zh: "小图标", es: "Íconos pequeños", de: "Kleine Symbole", fr: "Petites icônes", tr: "Küçük simgeler", tw: "小圖示") };
-        menu::item(m, 12, "\u{E8A9}", lbl, false);
-        let lbl = if icons_hidden() { t!("Показать значки рабочего стола", "Show desktop icons", ja: "デスクトップ アイコンを表示", pt: "Mostrar ícones da área de trabalho", zh: "显示桌面图标", es: "Mostrar íconos del escritorio", de: "Desktopsymbole anzeigen", fr: "Afficher les icônes du bureau", tr: "Masaüstü simgelerini göster", tw: "顯示桌面圖示") } else { t!("Скрыть значки рабочего стола", "Hide desktop icons", ja: "デスクトップ アイコンを非表示", pt: "Ocultar ícones da área de trabalho", zh: "隐藏桌面图标", es: "Ocultar íconos del escritorio", de: "Desktopsymbole ausblenden", fr: "Masquer les icônes du bureau", tr: "Masaüstü simgelerini gizle", tw: "隱藏桌面圖示") };
-        menu::item(m, 7, "\u{E7B3}", lbl, false);
-        menu::item(m, 44, "\u{E790}", t!("Стиль WinRust для меню значков", "Use WinRust theme for icon menus",
-            ja: "アイコンのメニューに WinRust テーマを使う", pt: "Usar o tema WinRust nos menus dos ícones",
-            zh: "图标右键菜单使用 WinRust 主题"), desktop_menu_theme().exists());
-        menu::sep(m);
-        menu::item(m, 35, "\u{E7F4}", t!("Параметры экрана", "Display settings", ja: "ディスプレイ設定", pt: "Configurações de exibição", zh: "显示设置", es: "Configuración de pantalla", de: "Anzeigeeinstellungen", fr: "Paramètres d’affichage", tr: "Ekran ayarları", tw: "顯示設定"), false);
-        menu::item(m, 36, "\u{E771}", t!("Персонализация", "Personalize", ja: "個人用設定", pt: "Personalizar", zh: "个性化", es: "Personalizar", de: "Anpassen", fr: "Personnaliser", tr: "Kişiselleştir", tw: "個人化"), false);
-    }
-    menu::sep(m);
-    menu::item(m, 4, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理"), false);
-    // in its own folder: Program Files\wiztree\wiztree.exe may be the real WizTree (#410)
-    let disk = env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"winrust-disk\wiztree.exe")).filter(|p| p.is_file());
-    if disk.is_some() { menu::item(m, 6, "\u{EDA2}", t!("Занятое место (WinRust Disk)", "Disk usage (WinRust Disk)", ja: "ディスク使用量 (WinRust Disk)", pt: "Uso do disco (WinRust Disk)", zh: "磁盘占用（WinRust Disk）", es: "Uso del disco (WinRust Disk)", de: "Speicherbelegung (WinRust Disk)", fr: "Utilisation du disque (WinRust Disk)", tr: "Disk kullanımı (WinRust Disk)", tw: "磁碟使用量（WinRust Disk）"), false); }
-    menu::item(m, 5, "\u{E946}", t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容"), false);
-    let id = menu::track_at(h, m, at);
-    let dir = cur_dir();
-    match id {
-        7 => return set_icons_hidden(!icons_hidden()), // the list is still filled: no reload (#267)
-        44 => return flip_marker(&desktop_menu_theme()),
-        16 => { SHOW_HIDDEN.fetch_xor(true, Relaxed); } // the reload below lists them
-        17 => open_cmd(&dir),
-        33 | 34 => return open_admin(h, &dir, id == 34),
-        35 => return winrust_common::settings::open("ms-settings:display"),
-        36 => return winrust_common::settings::open("ms-settings:personalization"),
-        20..=23 => SORT_COL.store(id as usize - 20, Relaxed), // the reload below sorts again
-        30 | 31 => SORT_ASC.store(id == 30, Relaxed),
-        13 => flip_marker(&group_marker()),
-        14 => flip_marker(&mixed_marker()),
-        15 => flip_marker(&preview::off_marker()),
-        18 => open_term(&dir),
-        19 => open_code(&dir),
-        32 => flip_marker(&single_marker()),
-        40..=43 => { // keep saved icon positions, mapped to the new grid
-            let size = [75, 85, 100, 125][id as usize - 40];
-            let k = desktop_scale_file();
-            if let Some(parent) = k.parent() { let _ = fs::create_dir_all(parent); }
-            let _ = fs::write(k, size.to_string());
-            apply_icon_size(ST.with_borrow(|st| st.list));
-        }
-        12 => { // the grid changes with the size: icons are laid out again
-            let size = if desktop_scale() < 100 { 100 } else { 75 };
-            let k = desktop_scale_file();
-            if let Some(parent) = k.parent() { let _ = fs::create_dir_all(parent); }
-            let _ = fs::write(k, size.to_string());
-            apply_icon_size(ST.with_borrow(|st| st.list));
-        }
-        8..=11 => { // the saved cells are dropped: reload lays every icon out again, down the columns in sort order
-            if id != 11 { SORT_COL.store([0, 1, 3][id as usize - 8], Relaxed); SORT_ASC.store(true, Relaxed); }
-            let _ = fs::remove_file(desk::pos_file());
-        }
-        6 => { // wiztree takes the drive letter and asks for admin rights itself
-            let drive: String = dir.to_string_lossy().chars().take(2).collect();
-            if let Some(exe) = disk { let _ = std::process::Command::new(exe).arg(drive).spawn(); }
-        }
-        1 | 2 => {
-            let made = if id == 1 { new_entry(&dir, t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"), true) }
-                else { new_entry(&dir, t!("Новый текстовый документ.txt", "New text document.txt", ja: "新しいテキスト ドキュメント.txt", pt: "Novo documento de texto.txt", zh: "新建文本文档.txt", es: "Nuevo documento de texto.txt", de: "Neues Textdokument.txt", fr: "Nouveau document texte.txt", tr: "Yeni metin belgesi.txt", tw: "新增文字文件.txt"), false) };
-            reload(h);
-            rename_new(made);
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
             return;
         }
-        3 => { let _ = paste(h, &dir); }
-        5 => properties(&dir),
-        _ => {}
-    }
-    if id != 0 { reload(h); }
-}
-
-/// Command line -> (folder to open, file to select there). Understands `/select,"C:\a\b.txt"` (what browsers and other
-/// apps pass for "show in folder"), a plain folder, or a plain file path (its folder, file selected).
-fn start_target() -> (PathBuf, Option<String>) {
-    parse_start_target(env::args().skip(1))
-}
-
-fn parse_start_target(args: impl Iterator<Item = String>) -> (PathBuf, Option<String>) {
-    let mut explicit_select = false;
-    let mut rest: Vec<String> = Vec::new();
-    for raw in args.filter(|arg| arg != "--new-window") {
-        if !rest.is_empty() {
-            let t = raw.trim().trim_matches('"');
-            if !t.is_empty() {
-                rest.push(t.to_string());
+        EmptyClipboard();
+        let g = GlobalAlloc(GMEM_MOVEABLE, wide_txt.len() * 2);
+        if !g.is_null() {
+            ptr::copy_nonoverlapping(wide_txt.as_ptr(), GlobalLock(g) as *mut u16, wide_txt.len());
+            GlobalUnlock(g);
+            if SetClipboardData(13, g as _).is_null() {
+                GlobalFree(g);
             }
-            continue;
         }
-        let mut s = raw.trim();
-        loop {
-            let low = s.to_ascii_lowercase();
-            if let Some(after) = low
-                .strip_prefix("/n,")
-                .or_else(|| low.strip_prefix("/e,"))
-                .or_else(|| low.strip_prefix("/separate,"))
-                .or_else(|| low.strip_prefix("/reuse,"))
-            {
-                let cut = s.len() - after.len();
-                s = s[cut..].trim_start();
-                continue;
-            }
-            if matches!(low.as_str(), "/n" | "/e" | "/separate" | "/reuse") {
-                s = "";
-                break;
-            }
-            if low.starts_with("/select,") || low.starts_with("--select,") || low.starts_with("--select=") {
-                explicit_select = true;
-                s = s.get(if low.starts_with("/select,") { 8 } else { 9 }..).unwrap_or("").trim_start();
-                break;
-            }
-            if matches!(low.as_str(), "/select" | "--select") {
-                explicit_select = true;
-                s = "";
-                break;
-            }
-            if let Some(after) = low.strip_prefix("/root,") {
-                let cut = s.len() - after.len();
-                s = s[cut..].trim_start();
-                break;
-            }
-            break;
-        }
-        let clean = s.trim_matches('"');
-        if !clean.is_empty() {
-            rest.push(clean.to_string());
-        }
-    }
-    if rest.is_empty() {
-        return (PathBuf::from("C:\\"), None);
-    }
-    let p = normalize_launch_path(&rest.join(" "));
-    if p.as_os_str().is_empty() {
-        return (PathBuf::from("C:\\"), None);
-    }
-    if explicit_select {
-        if let (Some(d), Some(name)) = (p.parent(), p.file_name()) {
-            return (d.to_path_buf(), Some(name.to_string_lossy().into_owned()));
-        }
-        return (p, None);
-    }
-    match (p.is_file(), p.parent()) {
-        (true, Some(d)) => (d.to_path_buf(), p.file_name().map(|n| n.to_string_lossy().into_owned())),
-        _ => (p, None),
+        CloseClipboard();
     }
 }
+const MENU_OPEN: u32 = 0x9010;
+const MENU_OPEN_WITH: u32 = 0x9011;
+const MENU_CUT: u32 = 0x9012;
+const MENU_COPY: u32 = 0x9013;
+const MENU_COPY_PATH: u32 = 0x9014;
+const MENU_DELETE: u32 = 0x9015;
+const MENU_PROPERTIES: u32 = 0x9016;
+const MENU_MORE: u32 = 0x9017;
+const MENU_WALLPAPER: u32 = 0x9018;
+const MENU_LOCATION: u32 = 0x9019;
+const MENU_OPEN_TAB: u32 = 0x901A;
 
-fn normalize_launch_path(raw: &str) -> PathBuf {
-    let trimmed = raw.trim().trim_matches('"');
-    let without_sep = trimmed.trim_end_matches(['\\', '/']);
-    if without_sep.len() == 2 && without_sep.as_bytes()[1] == b':' {
-        PathBuf::from(format!("{without_sep}\\"))
-    } else if !without_sep.is_empty() {
-        PathBuf::from(without_sep)
-    } else {
-        PathBuf::from(trimmed)
-    }
-}
 
-fn parse_tab(s: &str) -> Option<(PathBuf, Option<String>)> {
-    let (dir, name) = s.split_once('\0')?;
-    (!dir.is_empty()).then(|| (dir.into(), (!name.is_empty()).then(|| name.to_string())))
-}
-
-/// Hands this start's folder to the open window as a new tab; false = there is none, or it does not answer.
-fn give_to_open_window() -> bool {
-    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
-    let (dir, name) = window_target();
-    let dir = if this_pc(&dir) || sh::is_portable(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
-    let text = w(&format!("{}\0{}", dir.display(), name.unwrap_or_default()));
-    unsafe {
-        let open = FindWindowW(w("RustExplorer").as_ptr(), ptr::null());
-        if open.is_null() { return false; }
-        let mut pid = 0;
-        GetWindowThreadProcessId(open, &mut pid);
-        AllowSetForegroundWindow(pid);
-        let c = COPYDATASTRUCT { dwData: TAB_MAGIC, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
-        let mut r = 0usize;
-        SendMessageTimeoutW(open, WM_COPYDATA, 0, &c as *const _ as isize, SMTO_ABORTIFHUNG, 3000, &mut r) != 0 && r == 1
-    }
-}
-
-/// Another app asked the shell to show `p` in a folder window (SHOpenFolderAndSelectItems): open its folder here, select it, come to front.
-fn shell_select(h: isize, p: PathBuf) {
-    let h = h as HWND;
-    let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return };
-    if !cur_dir().as_os_str().eq_ignore_ascii_case(dir.as_os_str()) { load(h, dir.to_path_buf()); }
-    select_row(&name.to_string_lossy());
-    unsafe {
-        if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
-        SetForegroundWindow(h);
-    }
-}
-
-/// Selects and scrolls to the row called `name` in the current folder.
-fn select_row(name: &str) {
-    let (list, i) = ST.with_borrow(|st| (st.list, st.rows.iter().position(|r| r.name.eq_ignore_ascii_case(name))));
-    let Some(i) = i else { return };
-    unsafe {
-        let mut it: LVITEMW = std::mem::zeroed();
-        it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
-        put(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize); // the shell selects it alone
-        it.state = LVIS_SELECTED | LVIS_FOCUSED;
-        put(list, LVM_SETITEMSTATE, i, &it as *const _ as isize);
-        put(list, LVM_ENSUREVISIBLE, i, 0);
-    }
-}
-
-/// Back / forward along the visited-folder trail.
-fn nav(h: HWND, back: bool) {
-    let to = ST.with_borrow_mut(|st| if back { st.hist.back() } else { st.hist.forward() });
-    if let Some(p) = to {
-        NAV.store(true, Relaxed);
-        load(h, p);
-        NAV.store(false, Relaxed);
-    }
-}
-
-fn w(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
-
-fn put(h: HWND, msg: u32, wp: usize, lp: isize) -> isize { unsafe { SendMessageW(h, msg, wp, lp) } }
-
-fn wstr(p: *const u16) -> String {
-    let mut n = 0;
-    while unsafe { *p.add(n) } != 0 { n += 1; }
-    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, n) })
-}
-
-pub fn cur_dir() -> PathBuf { ST.with_borrow(|st| st.dir.clone()) }
-
-/// System image-list index. Extension-based (no disk access) except for files that carry their own icon.
-fn icon_of(p: &PathBuf, dir: bool) -> i32 {
-    if is_bin(p) {
-        use windows_sys::Win32::UI::Shell::{SHGSI_SYSICONINDEX, SHSTOCKICONINFO, SIID_RECYCLER, SIID_RECYCLERFULL, SHGetStockIconInfo};
-        let mut si: SHSTOCKICONINFO = unsafe { std::mem::zeroed() };
-        si.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
-        // the stock empty / full bin by what follow_bin last saw; not known yet: empty
-        let id = if BIN_FULL.load(Relaxed) == 2 { SIID_RECYCLERFULL } else { SIID_RECYCLER };
-        unsafe { SHGetStockIconInfo(id, SHGSI_SYSICONINDEX, &mut si) };
-        return si.iSysImageIndex;
-    }
-    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let own = !dir && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "scr");
-    let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
-    let attr = if dir { 0x10 } else { 0x80 }; // DIRECTORY / NORMAL
-    let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | if own { 0 } else { SHGFI_USEFILEATTRIBUTES };
-    unsafe { SHGetFileInfoW(w(&p.to_string_lossy()).as_ptr(), attr, &mut fi, size_of::<SHFILEINFOW>() as u32, flags) };
-    fi.iIcon
-}
-
-/// The tabs are painted by the chrome window from State.tabs: "setting a tab's text" is just a repaint.
-fn tab_text(tab: HWND, _i: usize, _text: &str, _insert: bool) {
-    if !tab.is_null() { unsafe { InvalidateRect(tab, ptr::null(), 0) }; }
-}
-
-/// The text of a desktop row. Rows from the public desktop carry absolute paths: only the file name is shown, and shortcuts
-/// lose their ".lnk" / ".url" like in Explorer. Other windows show the row as it is.
-fn shown_name(name: &str, desktop: bool) -> String {
-    if !desktop { return name.to_string(); }
-    if name == BIN { return t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통").to_string(); }
-    let file = std::path::Path::new(name).file_name().map_or_else(|| name.to_string(), |n| n.to_string_lossy().into_owned());
-    let b = file.as_bytes();
-    if b.len() >= 4 && (b[b.len() - 4..].eq_ignore_ascii_case(b".lnk") || b[b.len() - 4..].eq_ignore_ascii_case(b".url")) {
-        file[..file.len() - 4].to_string()
-    } else {
-        file
-    }
-}
-
-/// Type-ahead of the virtual list (LVN_ODFINDITEM): the first row at or after `start` whose name begins with `typed`, wrapping
-/// round to the top. Case is ignored; `name_at(i)` is None for the date-group heading rows, which are never a match. A list
-/// with LVS_OWNERDATA asks us because it has no items of its own to search: unanswered, it always lands on the first row.
-fn find_row(len: usize, start: usize, typed: &str, name_at: impl Fn(usize) -> Option<String>) -> Option<usize> {
-    let typed = typed.to_lowercase();
-    if typed.is_empty() || len == 0 { return None; }
-    (0..len).map(|k| (start.min(len) + k) % len).find(|&i| name_at(i).is_some_and(|n| n.to_lowercase().starts_with(&typed)))
-}
-
-fn this_pc(path: &Path) -> bool { path.as_os_str() == THIS_PC }
-fn pc_label() -> &'static str { t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑", es: "Este equipo", de: "Dieser PC", fr: "Ce PC", tr: "Bu Bilgisayar", tw: "本機", ko: "내 PC", id: "PC Ini") }
-fn address_text(path: &Path) -> String {
-    if this_pc(path) { pc_label().into() } else { path.to_string_lossy().into_owned() }
-}
-
-fn window_target() -> (PathBuf, Option<String>) {
-    if namespace_target().as_deref().is_some_and(is_this_pc_address) { (THIS_PC.into(), None) } else { start_target() }
-}
-
-fn up_target(path: &Path) -> Option<PathBuf> {
-    path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
-        .or_else(|| path.has_root().then(|| THIS_PC.into()))
-}
 
 #[cfg(test)]
 #[test]
@@ -1308,451 +305,9 @@ fn this_pc_addresses_and_navigation_stay_in_the_supported_drive_view() {
     assert_eq!(up_target(Path::new(THIS_PC)), None);
 }
 
-fn showing_drives() -> bool { !ui::searching() && this_pc(&cur_dir()) }
-
-fn drive_at(i: isize) -> Option<PathBuf> {
-    ST.with_borrow(|st| usize::try_from(i).ok().and_then(|i| st.rows.get(i)).map(|r| PathBuf::from(&r.name)))
-}
-
-fn label(dir: &PathBuf) -> String {
-    if this_pc(dir) { return pc_label().into(); }
-    dir.file_name().map_or_else(|| dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
-}
-
-/// Rows of `dir`, folders first. Desktop mode merges the public desktop (absolute names) and hides hidden files.
-/// None = `dir` itself is unreadable.
-fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
-    if this_pc(dir) { return Some(ui::drive_rows()); }
-    if sh::is_portable(dir) {
-        let mut rows: Vec<Row> = sh::portable_rows(dir)?.into_iter().map(|(name, folder)| Row { name, dir: folder, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }).collect();
-        sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-        return Some(rows);
-    }
-    if !desk() {
-        if let Some((arc, inner)) = zipx::split_zip(dir) { // inside a .zip: its entries are the rows
-            let mut rows: Vec<Row> = zipx::list_dir(&arc, &inner).ok()?.into_iter().map(|i| Row { name: i.name, dir: i.dir, size: i.size, time: zipx::dos_to_filetime(i.time), icon: -1, thumb: -2, hdr: false }).collect();
-            sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-            add_headers(&mut rows);
-            return Some(rows);
-        }
-    }
-    let mut dirs = vec![dir.clone()];
-    if desk() { dirs.extend(sh::desktop_dirs().into_iter().skip(1)); }
-    // the desktop shows the Recycle Bin like Explorer's (#219): a row named by its shell address, opened by Explorer
-    let mut rows = if desk() { vec![Row { name: BIN.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }] } else { vec![] };
-    for (n, d) in dirs.iter().enumerate() {
-        let Ok(rd) = fs::read_dir(d) else { if n == 0 { return None } else { continue } };
-        for e in rd.flatten() {
-            let m = e.metadata().ok();
-            if (desk() || !SHOW_HIDDEN.load(Relaxed)) && m.as_ref().is_some_and(|m| m.file_attributes() & 2 != 0) { continue; } // FILE_ATTRIBUTE_HIDDEN
-            let name = if n == 0 { e.file_name().to_string_lossy().into_owned() } else { e.path().to_string_lossy().into_owned() };
-            rows.push(row(name, m.as_ref()));
-        }
-    }
-    sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
-    add_headers(&mut rows);
-    Some(rows)
-}
-
-fn save_tab_view() {
-    let (list, active) = ST.with_borrow(|st| (st.list, st.active));
-    if list.is_null() { return; }
-    let sel_i = put(list, LVM_GETNEXTITEM, usize::MAX, (LVNI_FOCUSED | LVNI_SELECTED) as isize);
-    let sel_i = if sel_i >= 0 { sel_i } else { put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) };
-    let top = put(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
-    ST.with_borrow_mut(|st| {
-        if st.tab_views.len() < st.tabs.len() {
-            st.tab_views.resize(st.tabs.len(), (None, 0));
-        }
-        let name = usize::try_from(sel_i).ok().and_then(|i| st.rows.get(i)).filter(|r| !r.hdr).map(|r| r.name.clone());
-        if let Some(v) = st.tab_views.get_mut(active) {
-            *v = (name, top);
-        }
-    });
-}
-
-fn restore_tab_view(sel_name: Option<String>, top: usize) {
-    let (list, n, sel_idx) = ST.with_borrow(|st| {
-        let idx = sel_name.as_deref().and_then(|name| st.rows.iter().position(|r| r.name.eq_ignore_ascii_case(name)));
-        (st.list, st.rows.len(), idx)
-    });
-    if list.is_null() || n == 0 { return; }
-    unsafe {
-        if let Some(i) = sel_idx {
-            let mut it: LVITEMW = std::mem::zeroed();
-            it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
-            it.state = LVIS_SELECTED | LVIS_FOCUSED;
-            put(list, LVM_SETITEMSTATE, i, &it as *const _ as isize);
-        }
-        if top > 0 && top < n {
-            let per_page = put(list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
-            let end = (top + per_page.saturating_sub(1)).min(n - 1);
-            put(list, LVM_ENSUREVISIBLE, end, 0);
-            put(list, LVM_ENSUREVISIBLE, top, 0);
-        } else if let Some(i) = sel_idx {
-            put(list, LVM_ENSUREVISIBLE, i, 0);
-        }
-    }
-}
-
-/// Opens `\\server\share`, asking for a login when needed. Blocks while the server answers.
-fn net_connect(h: HWND, unc: &std::path::Path) -> bool {
-    use windows_sys::Win32::NetworkManagement::WNet::{CONNECT_INTERACTIVE, CONNECT_TEMPORARY, NETRESOURCEW, RESOURCETYPE_DISK, WNetAddConnection3W};
-    let mut name = w(&unc.to_string_lossy());
-    let mut rn: NETRESOURCEW = unsafe { std::mem::zeroed() };
-    rn.dwType = RESOURCETYPE_DISK;
-    rn.lpRemoteName = name.as_mut_ptr();
-    unsafe { WNetAddConnection3W(h as _, &rn, ptr::null(), ptr::null(), CONNECT_INTERACTIVE | CONNECT_TEMPORARY) == 0 }
-}
-
-/// The system "Map network drive" dialog; the left pane lists the new drive afterwards.
-fn map_drive_dialog(h: HWND) {
-    use windows_sys::Win32::NetworkManagement::WNet::{CONNECTDLGSTRUCTW, WNetConnectionDialog1W};
-    let mut d: CONNECTDLGSTRUCTW = unsafe { std::mem::zeroed() };
-    d.cbStructure = std::mem::size_of::<CONNECTDLGSTRUCTW>() as u32;
-    d.hwndOwner = h as _;
-    if unsafe { WNetConnectionDialog1W(&mut d) } == 0 { ui::nav_init(ui::nav_wnd()); ui::nav_dirty(); }
-}
-
-/// Loads `dir` into the virtual list and the active tab. Unreadable dir (access denied, gone) leaves the view unchanged.
-/// Never call with ST borrowed: the list sends GETDISPINFO back into the window proc.
-fn changed_at(dir: &Path) -> Option<std::time::SystemTime> { fs::metadata(dir).and_then(|m| m.modified()).ok() }
-
 thread_local!(static SEEN_CHANGE: std::cell::Cell<Option<std::time::SystemTime>> = const { std::cell::Cell::new(None) });
-
-/// A local folder's write time moves when something in it appears, vanishes or is renamed; polled, so no handle is held
-/// that would block renaming a parent or ejecting a drive.
-// shortcut: network folders (a dead share would stall the window) and FAT drives (no folder times) still need F5
-unsafe fn refresh_if_changed(h: HWND) {
-    let (list, dir, paths) = selected();
-    if ui::searching() || this_pc(&dir) || in_zip() || sh::is_portable(&dir) || dir.to_string_lossy().starts_with(r"\\") { return; }
-    let root: PathBuf = dir.components().take(2).collect();
-    if windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) == 4 { return; } // DRIVE_REMOTE
-    if changed_at(&dir) == SEEN_CHANGE.get() { return; }
-    // not under a drag, an open menu or a name box: the next tick
-    let busy = !windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture().is_null()
-        || IsWindowVisible(FindWindowW(w("#32768").as_ptr(), ptr::null())) != 0
-        || put(list, LVM_GETEDITCONTROL, 0, 0) != 0;
-    if busy { return; }
-    reload(h);
-    let again: Vec<usize> = ST.with_borrow(|st| st.rows.iter().enumerate().filter(|(_, r)| !r.hdr && paths.contains(&st.dir.join(&r.name))).map(|(i, _)| i).collect());
-    for i in again {
-        let mut item: LVITEMW = std::mem::zeroed();
-        (item.stateMask, item.state) = (LVIS_SELECTED, LVIS_SELECTED);
-        put(list, LVM_SETITEMSTATE, i, &item as *const _ as isize);
-    }
-}
-
-fn load(h: HWND, dir: PathBuf) {
-    let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
-    let Some(rows) = rows_of(&dir) else { return };
-    SEEN_CHANGE.set(seen);
-    if !desk() { unsafe { SetWindowTextW(h, w(&address_text(&dir)).as_ptr()) }; }
-    let same = ST.with_borrow(|st| st.dir == dir); // a reload keeps the scroll (#281)
-    let (list, tab, edit, active, n) = ST.with_borrow_mut(|st| {
-        if st.tab_views.len() < st.tabs.len() {
-            st.tab_views.resize(st.tabs.len(), (None, 0));
-        }
-        let changed_tab_dir = st.tabs.get(st.active).is_some_and(|t| *t != dir);
-        if let Some(t) = st.tabs.get_mut(st.active) { *t = dir.clone(); }
-        if changed_tab_dir {
-            if let Some(v) = st.tab_views.get_mut(st.active) { *v = (None, 0); }
-        }
-        st.dir = dir.clone(); st.rows = rows;
-        if !NAV.load(Relaxed) { st.hist.visit(dir.clone()); }
-        (st.list, st.tab, st.edit, st.active, st.rows.len())
-    });
-    unsafe { SetWindowTextW(edit, w(&address_text(&dir)).as_ptr()) };
-    shellwin::navigated(&dir);
-    ui::set_search(None); // a folder again: the pill shows its path
-    if !desk() { list_view(list, this_pc(&dir)); ui::place_edit(tab); }
-    tab_text(tab, active, &label(&dir), false);
-    ui::nav_dirty(); // the pane highlights where we are
-    reset_thumbs();
-    if same && !desk() {
-        let mut none: LVITEMW = unsafe { std::mem::zeroed() };
-        none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
-        put(list, LVM_SETITEMSTATE, usize::MAX, &none as *const _ as isize); // rows moved: selection would hit others
-        put(list, LVM_SETITEMCOUNT, n, 2); // LVSICF_NOSCROLL
-    } else {
-        put(list, LVM_DELETEALLITEMS, 0, 0);
-        if desk() { desk::fill(list, n); } else { put(list, LVM_SETITEMCOUNT, n, 0); }
-    }
-    if !this_pc(&dir) {
-        folder_sizes(h, dir, ST.with_borrow(|st| st.rows.iter().filter(|r| r.dir && !r.hdr).map(|r| r.name.clone()).collect()));
-    }
-    unsafe { ui::status_dirty(h) };
-}
-
-fn list_view(list: HWND, drives: bool) {
-    ui::drive_columns(list, drives);
-    let thumbs = ST.with_borrow(|st| st.thumbs) && !drives;
-    let mode = if thumbs { LV_VIEW_ICON } else { LV_VIEW_DETAILS };
-    if put(list, LVM_GETVIEW, 0, 0) != mode as isize {
-        ui::row_height(list, !thumbs);
-        put(list, LVM_SETVIEW, mode as usize, 0);
-    }
-}
-
-/// Asks the rust-search service of drive `d` (see plugins/rust-search): terms in, one path per line out.
-/// None = no service for that drive or no access (its pipe is admin-only unless started with --allow).
-fn ask(d: char, q: &str) -> Option<String> {
-    use std::{fs::OpenOptions, io::{Read, Write}};
-    let mut p = OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\rs-search-{d}")).ok()?;
-    p.write_all(q.as_bytes()).ok()?;
-    let (mut out, mut chunk) = (Vec::new(), [0u8; 1 << 16]);
-    // the server ends its reply by hanging up, which surfaces as a read error: treat any error as EOF
-    while let Ok(n @ 1..) = p.read(&mut chunk) { out.extend_from_slice(&chunk[..n]); }
-    Some(String::from_utf8_lossy(&out).into_owned())
-}
-
-/// Fills the list with search hits from every drive's service. Rows hold absolute paths, so joining them
-/// onto the current dir still yields the right file. Blocks the UI for the duration of the query (fast).
-/// Never call with ST borrowed.
-fn search(h: HWND, q: &str) {
-    let era = GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let dir = cur_dir();
-    let q_owned = q.to_string();
-    ui::set_search(Some(q_owned.clone()));
-    let searching = tf!("поиск: {}…", "search: {}…", ja: "検索: {}…", pt: "pesquisa: {}…", zh: "搜索：{}…", q_owned);
-    unsafe { SetWindowTextW(h, w(&searching).as_ptr()) };
-    let hw = h as isize;
-    std::thread::spawn(move || {
-        let stale = || GEN.load(std::sync::atomic::Ordering::Relaxed) != era;
-        let mut rows = vec![];
-        let mut more = String::new();
-        let mut indexed = false;
-        for d in 'A'..='Z' {
-            if stale() { return; }
-            let Some(reply) = ask(d, &q_owned) else { continue };
-            indexed = true;
-            for line in reply.lines() {
-                if line.starts_with("... ") { more = format!(", {}", line.trim_start_matches("... ")); continue; }
-                let m = fs::metadata(line).ok();
-                rows.push(row(line.to_string(), m.as_ref()));
-            }
-        }
-        if stale() { return; }
-        if !indexed {
-            let (local, cut, flipped) = local_search_until(&dir, &q_owned, stale);
-            if stale() { return; }
-            if flipped { more = tf!(" для «{}»", " for \u{201C}{}\u{201D}", ja: "「{}」として", pt: " para \u{201C}{}\u{201D}", zh: "（按「{}」）", es: " para «{}»", de: " für „{}“", fr: " pour « {} »", tr: "  “{}” için", flip_layout(&q_owned)); }
-            rows = local;
-            if cut { more += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围", es: ", se detuvo antes: afina la búsqueda", de: ", vorzeitig beendet: Suche eingrenzen", fr: ", arrêtée prématurément : affinez la recherche", tr: " , erken durduruldu: aramayı daralt"); }
-        }
-        let n = rows.len();
-        let where_ = if indexed { "" } else { t!(" в этой папке", " in this folder", ja: "（このフォルダー内）", pt: " nesta pasta", zh: "（仅此文件夹）", es: " en esta carpeta", de: " in diesem Ordner", fr: " dans ce dossier", tr: "  bu klasörde") };
-        let title = if n == 0 {
-            tf!("поиск: {} - ничего не найдено{}{}", "search: {} - nothing{}{}", ja: "検索: {} - 見つかりません{}{}", pt: "pesquisa: {} - nada encontrado{}{}", zh: "搜索：{} - 无结果{}{}", es: "búsqueda: {} - nada{}{}", de: "Suche: {} - nichts gefunden{}{}", fr: "recherche : {} — aucun résultat{}{}", tr: "arama: {} - sonuç yok{}{}", q_owned, where_, "")
-        } else {
-            tf!("поиск: {} - совпадений: {}{}{}", "search: {} - {} hits{}{}", ja: "検索: {} - {} 件{}{}", pt: "pesquisa: {} - {} resultados{}{}", zh: "搜索：{} - {} 个结果{}{}", es: "búsqueda: {} - {} resultados{}{}", de: "Suche: {} - {} Treffer{}{}", fr: "recherche : {} — {} résultats{}{}", tr: "arama: {} - {} sonuç{}{}", q_owned, n, where_, more)
-        };
-        let payload = Box::into_raw(Box::new((era, q_owned, rows, title)));
-        unsafe {
-            if PostMessageW(hw as HWND, WM_SEARCH_DONE, payload as usize, 0) == 0 {
-                drop(Box::from_raw(payload));
-            }
-        }
-    });
-}
-
-/// The same keys typed in the other layout (QWERTY <-> ЙЦУКЕН): "сфкпщ" -> "cargo", "ljrevtyns" -> "документы".
-fn flip_layout(q: &str) -> String {
-    let en: Vec<char> = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>~".chars().collect();
-    let ru: Vec<char> = "йцукенгшщзхъфывапролджэячсмитьбюёЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮЁ".chars().collect();
-    q.chars().map(|c| en.iter().position(|&x| x == c).map(|i| ru[i]).or_else(|| ru.iter().position(|&x| x == c).map(|i| en[i])).unwrap_or(c)).collect()
-}
-
-/// Files and folders under `dir` whose name contains `q` (any case), as rows with absolute names. Walks breadth-first and
-/// stops after LOCAL_MAX hits, LOCAL_MS, or when `abort()` turns true so a search from C:\ cannot hang the window. The same walk
-/// also matches `q` typed in the other keyboard layout; those hits are used only when `q` itself found nothing.
-/// Returns (rows, stopped early, rows are for the other layout).
-#[cfg(test)]
-fn local_search(dir: &Path, q: &str) -> (Vec<Row>, bool, bool) {
-    local_search_until(dir, q, || false)
-}
-
-fn local_search_until(dir: &Path, q: &str, abort: impl Fn() -> bool) -> (Vec<Row>, bool, bool) {
-    const LOCAL_MAX: usize = 500;
-    const LOCAL_MS: u128 = 1500;
-    let (q, t0) = (q.to_lowercase(), std::time::Instant::now());
-    let alt = flip_layout(&q);
-    let (mut out, mut other, mut queue) = (vec![], vec![], std::collections::VecDeque::from([dir.to_path_buf()]));
-    let mut cut = false;
-    'walk: while let Some(d) = queue.pop_front() {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            if abort() || out.len() >= LOCAL_MAX || t0.elapsed().as_millis() > LOCAL_MS { cut = true; break 'walk; }
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() && !ft.is_symlink() { queue.push_back(e.path()); } // no junction loops
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            let hit = |v: &mut Vec<Row>| v.push(row(e.path().to_string_lossy().into_owned(), e.metadata().ok().as_ref()));
-            if name.contains(&q) { hit(&mut out); } else if alt != q && other.len() < LOCAL_MAX && name.contains(&alt) { hit(&mut other); }
-        }
-    }
-    if out.is_empty() && !other.is_empty() { (other, cut, true) } else { (out, cut, false) }
-}
-
-/// Drops all thumbnails and invalidates in-flight ones; call whenever the rows are replaced.
-fn reset_thumbs() {
-    GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let himl = ST.with_borrow(|st| st.himl);
-    unsafe { ImageList_Remove(himl as _, -1) };
-}
-
-/// Bytes under `p`, not following junctions or symlinks (they point elsewhere, often back up the tree); stops when `stale`.
-fn tree_size(p: &std::path::Path, stale: &dyn Fn() -> bool) -> u64 {
-    const REPARSE: u32 = 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
-    let Ok(rd) = fs::read_dir(p) else { return 0 };
-    let mut n = 0;
-    for e in rd.flatten() {
-        if stale() { return n; }
-        let Ok(m) = e.metadata() else { continue };
-        if m.file_attributes() & REPARSE != 0 { continue; }
-        n += if m.is_dir() { tree_size(&e.path(), stale) } else { m.len() };
-    }
-    n
-}
-
-/// Fills the Size column of the folders in `dir` in the background, one folder at a time; a new listing stops it.
-/// shortcut: walks with read_dir (no MFT, no cache); a drive root or spinning HDD is skipped so navigating folders
-/// does not saturate mechanical disks with recursive seeks.
-fn folder_sizes(h: HWND, dir: PathBuf, names: Vec<String>) {
-    if desk() || dir.parent().is_none() || names.is_empty() || jobs::seek_penalty(&dir) { return; }
-    static DIRSIZE_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf, Vec<String>)>> = std::sync::OnceLock::new();
-    let tx = DIRSIZE_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(u32, usize, PathBuf, Vec<String>)>();
-        std::thread::spawn(move || {
-            for (era, hw, dir, names) in rx {
-                let stale = || GEN.load(Relaxed) != era;
-                if stale() { continue; }
-                for name in names {
-                    if stale() { break; }
-                    let n = tree_size(&dir.join(&name), &stale);
-                    if stale() { break; }
-                    unsafe { PostMessageW(hw as HWND, WM_DIRSIZE, Box::into_raw(Box::new((era, name, n))) as usize, 0) };
-                }
-            }
-        });
-        tx
-    });
-    let _ = tx.send((GEN.load(Relaxed), h as usize, dir, names));
-}
-
-fn reload(h: HWND) { load(h, cur_dir()); }
-
-/// (list, current dir, full paths of the selected rows)
-fn selected() -> (HWND, PathBuf, Vec<PathBuf>) {
-    ST.with_borrow(|st| {
-        // Drive roots are destinations, not ordinary rows you can cut, rename or delete.
-        if this_pc(&st.dir) && !ui::searching() { return (st.list, st.dir.clone(), Vec::new()); }
-        let (mut sel, mut i) = (vec![], -1isize);
-        loop {
-            i = put(st.list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
-            let Some(r) = usize::try_from(i).ok().and_then(|i| st.rows.get(i)) else { break };
-            if !r.hdr && r.name != BIN { sel.push(st.dir.join(&r.name)); } // the bin is no file: not deleted, copied or dragged
-        }
-        (st.list, st.dir.clone(), sel)
-    })
-}
-
-fn col(list: HWND, i: i32, text: &str, width: i32, right: bool) {
-    let mut t = w(text);
-    let mut c: LVCOLUMNW = unsafe { std::mem::zeroed() };
-    c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT; c.pszText = t.as_mut_ptr(); c.cx = width;
-    c.fmt = if right { LVCFMT_RIGHT } else { LVCFMT_LEFT };
-    put(list, LVM_INSERTCOLUMNW, i as usize, &c as *const _ as isize);
-}
-
-/// Opens a new tab on the current folder.
-fn tab_new() {
-    save_tab_view();
-    let tab = ST.with_borrow_mut(|st| {
-        st.tabs.push(st.dir.clone());
-        st.tab_views.push((None, 0));
-        st.active = st.tabs.len() - 1;
-        st.tab
-    });
-    tab_text(tab, 0, "", true);
-}
-
-/// Opens `dir` in a new tab, staying on the current one (middle click on a folder row).
-fn tab_open(dir: PathBuf) {
-    let tab = ST.with_borrow_mut(|st| {
-        st.tabs.push(dir);
-        st.tab_views.push((None, 0));
-        st.tab
-    });
-    tab_text(tab, 0, "", true); // insert: the bar repaints with the new tab, the listing stays
-}
-
-fn tab_select(h: HWND, i: usize) {
-    save_tab_view();
-    let (dir, view) = ST.with_borrow_mut(|st| {
-        st.active = i;
-        if st.tab_views.len() < st.tabs.len() {
-            st.tab_views.resize(st.tabs.len(), (None, 0));
-        }
-        (st.tabs[i].clone(), st.tab_views.get(i).cloned().unwrap_or((None, 0)))
-    });
-    load(h, dir);
-    restore_tab_view(view.0, view.1);
-}
-
-fn tab_close(h: HWND) {
-    let (count, active) = ST.with_borrow(|st| (st.tabs.len(), st.active));
-    if count == 1 {
-        unsafe { SendMessageW(h, WM_CLOSE, 0, 0) };
-    } else {
-        tab_close_at(h, active);
-    }
-}
-
-/// Closes tab `i` (the last one stays). The listing changes only when the active tab was the one closed.
-fn tab_close_at(h: HWND, i: usize) {
-    let (tab, was_active) = ST.with_borrow_mut(|st| {
-        if st.tabs.len() < 2 || i >= st.tabs.len() { return (st.tab, None); }
-        st.tabs.remove(i);
-        if i < st.tab_views.len() {
-            st.tab_views.remove(i);
-        }
-        let before = st.active;
-        st.active = if i < before { before - 1 } else { before.min(st.tabs.len() - 1) };
-        (st.tab, Some(i == before))
-    });
-    match was_active {
-        Some(true) => {
-            let (a, dir, view) = ST.with_borrow(|st| (st.active, st.tabs[st.active].clone(), st.tab_views.get(st.active).cloned().unwrap_or((None, 0))));
-            let _ = a;
-            load(h, dir);
-            restore_tab_view(view.0, view.1);
-        }
-        Some(false) => tab_text(tab, 0, "", false),
-        None => {}
-    }
-}
-
-fn toggle_view(h: HWND) {
-    if this_pc(&cur_dir()) && !ui::searching() { return; }
-    let (list, on) = ST.with_borrow_mut(|st| { st.thumbs = !st.thumbs; (st.list, st.thumbs) });
-    THUMBS.store(on, Relaxed);
-    ui::row_height(list, !on);
-    put(list, LVM_SETVIEW, if on { LV_VIEW_ICON } else { LV_VIEW_DETAILS } as usize, 0);
-    reload(h);
-}
-
-/// Address box in search mode: empty, a grey hint says what typing does (a "?" in front still works, for those used to it).
-fn search_focus() {
-    let edit = ST.with_borrow(|st| st.edit);
-    ui::set_asking(true);
-    let hint = w(t!("Поиск файлов на всех дисках", "Search files on every drive", ja: "すべてのドライブのファイルを検索", pt: "Pesquisar arquivos em todas as unidades", zh: "在所有驱动器中搜索文件", es: "Buscar archivos en todas las unidades", fr: "Rechercher des fichiers sur tous les lecteurs"));
-    unsafe {
-        SetWindowTextW(edit, w("").as_ptr());
-        SendMessageW(edit, 0x1501, 1, hint.as_ptr() as isize); // EM_SETCUEBANNER, shown while focused too
-        SetFocus(edit);
-    }
-    ui::set_asking(true); // SetFocus ran the focus handlers; the box is still taking a search
-    unsafe { InvalidateRect(ST.with_borrow(|st| st.tab), ptr::null(), 0) }; // the pill's magnifier
-}
+thread_local!(static ABSORB_POLLS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }); // rename's folder-time update settling: absorb without reload
+static RENAMING: AtomicBool = AtomicBool::new(false); // sh::rename pumps messages; the polling refresh waits
 
 /// Wallpaper for the desktop window.
 mod wall {
@@ -1805,6 +360,16 @@ mod wall {
         }
     }
 
+    pub fn paint(dc: HDC, bmp: isize, cw: i32, ch: i32) {
+        unsafe {
+            let m = CreateCompatibleDC(dc);
+            let old = SelectObject(m, bmp as _);
+            BitBlt(dc, 0, 0, cw, ch, m, 0, 0, SRCCOPY);
+            SelectObject(m, old);
+            DeleteDC(m);
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         #[test]
@@ -1815,25 +380,103 @@ mod wall {
             assert_eq!(super::fill_src(100, 100, 0, 0).2, 100); // no division by zero
         }
     }
-
-    pub fn paint(dc: HDC, bmp: isize, cw: i32, ch: i32) {
-        unsafe {
-            let m = CreateCompatibleDC(dc);
-            let old = SelectObject(m, bmp as _);
-            BitBlt(dc, 0, 0, cw, ch, m, 0, 0, SRCCOPY);
-            SelectObject(m, old);
-            DeleteDC(m);
-        }
-    }
 }
 
 /// Shell integration through COM (windows crate): file operations, context menu, drag and drop.
 mod sh {
-    use std::{cell::RefCell, ffi::c_void, os::windows::ffi::OsStrExt, path::PathBuf};
+    use std::{cell::RefCell, ffi::c_void, os::windows::ffi::OsStrExt, path::{Path, PathBuf}};
     use windows::{core::*, Win32::{Foundation::*, System::{Com::*, DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW}, Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock}, Ole::*, SystemServices::MODIFIERKEYS_FLAGS}, UI::{Shell::{Common::ITEMIDLIST, *}, WindowsAndMessaging::*}}};
 
     #[derive(Clone, Copy)]
     pub enum Op { Copy, Move, Delete, Erase } // Delete: into the bin. Erase: for good, the shell asks first
+
+    /// The three outcomes a Shell file operation can have. Cancelling one of its confirmation boxes can still
+    /// return S_OK from PerformOperations; GetAnyOperationsAborted is the authoritative cancellation flag.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Outcome { Done, Cancelled, Failed(String) }
+
+    unsafe fn finish(fo: &IFileOperation, r: Result<()>) -> Outcome {
+        match r {
+            Err(e) if matches!(e.code(), COPYENGINE_E_USER_CANCELLED | COPYENGINE_E_CANCELLED | E_ABORT)
+                || e.code() == ERROR_CANCELLED.to_hresult() => Outcome::Cancelled,
+            Err(e) => Outcome::Failed(e.message()),
+            Ok(()) => match unsafe { fo.GetAnyOperationsAborted() } {
+                Ok(aborted) if aborted.as_bool() => Outcome::Cancelled,
+                Ok(_) => Outcome::Done,
+                Err(e) => Outcome::Failed(e.message()),
+            },
+        }
+    }
+
+    unsafe fn perform(fo: IFileOperation) -> Outcome {
+        let r = unsafe { fo.PerformOperations() };
+        unsafe { finish(&fo, r) }
+    }
+
+    pub struct DeleteResult {
+        pub outcome: Outcome,
+        pub new_paths: Vec<PathBuf>,
+        pub deleted: Vec<PathBuf>,
+    }
+
+    #[implement(IFileOperationProgressSink)]
+    struct DeleteSink {
+        new_items: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+        deleted: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>, // set by the dialog's Cancel button
+        pause: std::sync::Arc<std::sync::atomic::AtomicBool>, // set by the dialog's Pause button
+        files: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        total_files: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    /// A sink callback that returns an error stops the shell operation: E_ABORT when Cancel was pressed; while Pause is
+    /// on the callback blocks, which holds the shell operation where it is.
+    fn wait_abort(cancel: &std::sync::atomic::AtomicBool, pause: &std::sync::atomic::AtomicBool) -> Result<()> {
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::from_hresult(E_ABORT));
+            }
+            if !pause.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+
+    impl IFileOperationProgressSink_Impl for DeleteSink_Impl {
+        fn StartOperations(&self) -> Result<()> { Ok(()) }
+        fn FinishOperations(&self, _: HRESULT) -> Result<()> { Ok(()) }
+        fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
+        fn PostRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
+        fn PreMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
+        fn PostMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
+        fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
+        fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
+        fn PreDeleteItem(&self, _: u32, _: Ref<IShellItem>) -> Result<()> { wait_abort(&self.cancel, &self.pause) }
+        fn PostDeleteItem(&self, _: u32, psiitem: Ref<IShellItem>, hrdelete: HRESULT, psinewlycreated: Ref<IShellItem>) -> Result<()> {
+            if hrdelete.is_ok() {
+                if let Ok(it) = psiitem.ok() {
+                    if let Some(p) = unsafe { name_of(it, SIGDN_DESKTOPABSOLUTEPARSING) } { self.deleted.lock().unwrap().push(PathBuf::from(p)); }
+                }
+                if let Ok(it) = psinewlycreated.ok() {
+                    if let Some(p) = unsafe { name_of(it, SIGDN_DESKTOPABSOLUTEPARSING) } { self.new_items.lock().unwrap().push(PathBuf::from(p)); }
+                }
+            }
+            wait_abort(&self.cancel, &self.pause)
+        }
+        fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
+        fn PostNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
+        fn UpdateProgress(&self, total: u32, done: u32) -> Result<()> {
+            if total > 0 {
+                self.total_files.store(total as u64, std::sync::atomic::Ordering::Relaxed);
+                self.files.store(done as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            wait_abort(&self.cancel, &self.pause)
+        }
+        fn ResetTimer(&self) -> Result<()> { Ok(()) }
+        fn PauseTimer(&self) -> Result<()> { Ok(()) }
+        fn ResumeTimer(&self) -> Result<()> { Ok(()) }
+    }
 
     /// [user Desktop, public Desktop] (the user one may be redirected, e.g. to OneDrive).
     pub fn desktop_dirs() -> Vec<PathBuf> {
@@ -1949,14 +592,65 @@ mod sh {
         }
     }
 
-    /// Pastes what is on the clipboard but has no path: files copied from a phone (#160).
-    pub fn paste_items(h: *mut c_void, to: &PathBuf) -> Result<()> {
+    fn has_format(data: &IDataObject, name: PCWSTR) -> bool {
         unsafe {
+            let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(name) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+            data.QueryGetData(&fmt) == S_OK
+        }
+    }
+
+    fn has_virtual_files(data: &IDataObject) -> bool {
+        has_format(data, w!("FileGroupDescriptorW")) || has_format(data, w!("FileGroupDescriptor"))
+    }
+
+    /// Pastes clipboard items without filesystem paths: shell items from portable devices (#160)
+    /// and virtual files such as RDP clipboard transfers (`FileGroupDescriptorW` + `FileContents`, #617).
+    pub fn paste_items(h: *mut c_void, to: &PathBuf) -> Outcome {
+        unsafe {
+            let data = match OleGetClipboard() { Ok(d) => d, Err(e) => return Outcome::Failed(e.message()) };
+            match paste_data_object(HWND(h), &data, to) {
+                Ok(true) => Outcome::Done,
+                Ok(false) => Outcome::Cancelled,
+                Err(e) => Outcome::Failed(e.message()),
+            }
+        }
+    }
+
+    /// Ok(true) = done, Ok(false) = cancelled in a Shell prompt.
+    fn paste_data_object(h: HWND, data: &IDataObject, to: &PathBuf) -> Result<bool> {
+        unsafe {
+            let dest = item(to)?;
             let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            fo.SetOwnerWindow(HWND(h))?;
+            fo.SetOwnerWindow(h)?;
             fo.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?; // a taken name is asked about, like Explorer (#433)
-            fo.CopyItems(&OleGetClipboard()?, &item(to)?)?;
-            fo.PerformOperations()
+            if fo.CopyItems(data, &dest).is_ok() {
+                fo.PerformOperations()?;
+                return Ok(!fo.GetAnyOperationsAborted()?.as_bool());
+            }
+            if has_virtual_files(data) {
+                drop_onto_folder(h, data, &dest)?;
+                return Ok(true);
+            }
+            Err(DV_E_FORMATETC.into())
+        }
+    }
+
+    /// Delegates a virtual clipboard data object (e.g. `FileGroupDescriptorW` + `FileContents` from RDP)
+    /// to the destination folder's own shell `IDropTarget`, matching Explorer's Paste path.
+    fn drop_onto_folder(h: HWND, data: &IDataObject, dest: &IShellItem) -> Result<()> {
+        unsafe {
+            let folder: IShellFolder = dest.BindToHandler(None, &BHID_SFObject)?;
+            let target: IDropTarget = folder.CreateViewObject(h)?;
+            let mut eff = preferred_drop_effect(data)
+                .map(|v| DROPEFFECT(v & (DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0)))
+                .filter(|&e| e != DROPEFFECT_NONE)
+                .unwrap_or(DROPEFFECT_COPY | DROPEFFECT_MOVE);
+            target.DragEnter(data, MODIFIERKEYS_FLAGS(0), POINTL::default(), &mut eff)?;
+            if eff == DROPEFFECT_NONE {
+                let _ = target.DragLeave();
+                return Err(E_FAIL.into());
+            }
+            target.Drop(data, MODIFIERKEYS_FLAGS(0), POINTL::default(), &mut eff)
         }
     }
 
@@ -1964,78 +658,164 @@ mod sh {
     /// A name that is taken in `to` gets Explorer's own box (replace, skip, decide for each); a copy into the folder it came
     /// from still becomes "name - Copy". Renaming every clash on the quiet doubled folders and left the old file under the
     /// name people open (#433).
-    pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Result<()> {
+    pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Outcome {
         unsafe {
-            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            fo.SetOwnerWindow(HWND(h))?;
-            fo.SetOperationFlags(match op {
-                Op::Delete => FOF_ALLOWUNDO,
-                Op::Erase => FILEOPERATION_FLAGS(0), // no undo and no FOF_NOCONFIRMATION: Windows' "delete permanently?" box
-                _ => FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR,
-            })?;
-            let dest = if matches!(op, Op::Delete | Op::Erase) { None } else { Some(item(to)?) };
-            for p in from {
-                let it = item(p)?;
-                match (op, &dest) {
-                    (Op::Copy, Some(d)) => fo.CopyItem(&it, d, PCWSTR::null(), None)?,
-                    (Op::Move, Some(d)) => fo.MoveItem(&it, d, PCWSTR::null(), None)?,
-                    _ => fo.DeleteItem(&it, None)?,
+            let run = || -> Result<IFileOperation> {
+                let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+                fo.SetOwnerWindow(HWND(h))?;
+                fo.SetOperationFlags(match op {
+                    Op::Delete => FOF_ALLOWUNDO,
+                    Op::Erase => FILEOPERATION_FLAGS(0), // no undo and no FOF_NOCONFIRMATION: Windows' "delete permanently?" box
+                    _ => FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR,
+                })?;
+                let dest = if matches!(op, Op::Delete | Op::Erase) { None } else { Some(item(to)?) };
+                for p in from {
+                    let it = item(p)?;
+                    match (op, &dest) {
+                        (Op::Copy, Some(d)) => fo.CopyItem(&it, d, PCWSTR::null(), None)?,
+                        (Op::Move, Some(d)) => fo.MoveItem(&it, d, PCWSTR::null(), None)?,
+                        _ => fo.DeleteItem(&it, None)?,
+                    }
                 }
+                Ok(fo)
+            };
+            match run() {
+                Ok(fo) => perform(fo),
+                Err(e) => Outcome::Failed(e.message()),
             }
-            fo.PerformOperations()
+        }
+    }
+
+    /// Moves one item to an exact destination path through the shell. Using the destination's name directly avoids
+    /// a staging move under the source's current name, which may already exist in the destination folder.
+    pub fn move_as(h: *mut c_void, from: &Path, to: &Path) -> Outcome {
+        unsafe {
+            let run = || -> Result<IFileOperation> {
+                let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+                fo.SetOwnerWindow(HWND(h))?;
+                fo.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?;
+                let dest = item(&to.parent().ok_or_else(Error::empty)?.to_path_buf())?;
+                let name = to.file_name().ok_or_else(Error::empty)?;
+                let name: Vec<u16> = name.encode_wide().chain([0]).collect();
+                fo.MoveItem(&item(&from.to_path_buf())?, &dest, PCWSTR(name.as_ptr()), None)?;
+                Ok(fo)
+            };
+            match run() {
+                Ok(fo) => perform(fo),
+                Err(e) => Outcome::Failed(e.message()),
+            }
+        }
+    }
+
+    /// Copies one item to an exact destination path through the shell (used when redoing a paste).
+    pub fn copy_as(h: *mut c_void, from: &Path, to: &Path) -> Outcome {
+        unsafe {
+            let run = || -> Result<IFileOperation> {
+                let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+                fo.SetOwnerWindow(HWND(h))?;
+                fo.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?;
+                let dest = item(&to.parent().ok_or_else(Error::empty)?.to_path_buf())?;
+                let name = to.file_name().ok_or_else(Error::empty)?;
+                let name: Vec<u16> = name.encode_wide().chain([0]).collect();
+                fo.CopyItem(&item(&from.to_path_buf())?, &dest, PCWSTR(name.as_ptr()), None)?;
+                Ok(fo)
+            };
+            match run() {
+                Ok(fo) => perform(fo),
+                Err(e) => Outcome::Failed(e.message()),
+            }
+        }
+    }
+
+    /// Delete to the Recycle Bin with a progress sink, so the undo record knows exactly which items succeeded and
+    /// where the shell put them without scanning every drive twice.
+    pub fn delete_recycle(h: *mut c_void, from: &[PathBuf], cancel: std::sync::Arc<std::sync::atomic::AtomicBool>, pause: std::sync::Arc<std::sync::atomic::AtomicBool>, files: std::sync::Arc<std::sync::atomic::AtomicU64>, total_files: std::sync::Arc<std::sync::atomic::AtomicU64>) -> DeleteResult {
+        let new_items = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deleted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        unsafe {
+            let run = || -> Result<Outcome> {
+                let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+                fo.SetOwnerWindow(HWND(h))?;
+                fo.SetOperationFlags(FOF_ALLOWUNDO)?;
+                for p in from {
+                    fo.DeleteItem(&item(p)?, None)?;
+                }
+                let sink: IFileOperationProgressSink = DeleteSink { new_items: new_items.clone(), deleted: deleted.clone(), cancel, pause, files, total_files }.into();
+                let cookie = fo.Advise(&sink)?;
+                let outcome = perform(fo.clone());
+                let _ = fo.Unadvise(cookie);
+                Ok(outcome)
+            };
+            let outcome = run().unwrap_or_else(|e| Outcome::Failed(e.message()));
+            let new_paths = std::mem::take(&mut *new_items.lock().unwrap());
+            let deleted = std::mem::take(&mut *deleted.lock().unwrap());
+            DeleteResult { outcome, new_paths, deleted }
         }
     }
 
     /// Rename through the shell: a file in use gets its "Try again" box and a taken name is asked about (#385).
     /// Like `fileop`, not while ST is borrowed.
-    pub fn rename(h: *mut c_void, from: &PathBuf, new: &str) -> Result<()> {
+    pub fn rename(h: *mut c_void, from: &PathBuf, new: &str) -> Outcome {
         unsafe {
-            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            fo.SetOwnerWindow(HWND(h))?;
-            fo.SetOperationFlags(FOF_ALLOWUNDO)?;
-            fo.RenameItem(&item(from)?, PCWSTR(wide(&PathBuf::from(new)).as_ptr()), None)?;
-            fo.PerformOperations()
+            let run = || -> Result<IFileOperation> {
+                let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+                fo.SetOwnerWindow(HWND(h))?;
+                fo.SetOperationFlags(FOF_ALLOWUNDO)?;
+                fo.RenameItem(&item(from)?, PCWSTR(wide(&PathBuf::from(new)).as_ptr()), None)?;
+                Ok(fo)
+            };
+            match run() {
+                Ok(fo) => perform(fo),
+                Err(e) => Outcome::Failed(e.message()),
+            }
         }
     }
 
-    /// Background thumbnail loader: GetImage for each (era, row, path) asked for, result posted to the main window.
+    /// Background thumbnail loaders: GetImage for each (era, row, path) asked for, result posted to the main window.
+    /// Four threads: a folder seen for the first time has its pictures made one by one by their handlers (3D models,
+    /// videos, folders made of their contents), and with one thread the last one waited for all the others.
     pub fn start_thumbs(main: isize) -> std::sync::mpsc::Sender<(u32, usize, PathBuf)> {
         let (tx, rx) = std::sync::mpsc::channel::<(u32, usize, PathBuf)>();
-        std::thread::spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            for (era, row, path) in rx {
-                if era != super::GEN.load(std::sync::atomic::Ordering::Relaxed) { continue; }
-                let Ok(f) = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide(&path).as_ptr()), None) else { continue };
-                let Ok(bmp) = f.GetImage(SIZE { cx: super::THUMB, cy: super::THUMB }, SIIGBF_BIGGERSIZEOK) else { continue };
-                let padded = pad(bmp.0);
-                windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp.0 as _);
-                if padded.is_null() { continue; }
-                let b = Box::new((era, row, padded as isize));
-                let _ = PostMessageW(Some(HWND(main as *mut c_void)), super::WM_THUMB, WPARAM(Box::into_raw(b) as usize), LPARAM(0));
-            }
-        });
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for _ in 0..4 {
+            let rx = rx.clone();
+            std::thread::spawn(move || unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                loop {
+                    let next = rx.lock().map(|r| r.recv());
+                    let Ok(Ok((era, row, path))) = next else { break };
+                    if era != super::GEN.load(std::sync::atomic::Ordering::Relaxed) { continue; }
+                    let norm = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
+                    let t = super::thumb();
+                    let Ok(f) = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide(&norm).as_ptr()), None) else { continue };
+                    // never bigger than the cell: a folder asked at 144 px came back 256 px and pad() cut it off (#988)
+                    let Ok(bmp) = f.GetImage(SIZE { cx: t, cy: t }, SIIGBF_RESIZETOFIT) else { continue };
+                    let padded = pad(bmp.0, t);
+                    windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp.0 as _);
+                    if padded.is_null() { continue; }
+                    let b = Box::new((era, row, padded as isize));
+                    let _ = PostMessageW(Some(HWND(main as *mut c_void)), super::WM_THUMB, WPARAM(Box::into_raw(b) as usize), LPARAM(0));
+                }
+            });
+        }
         tx
     }
 
     /// The item's picture, at most `size` on a side, as an HBITMAP the caller deletes. Blocks: for worker threads.
     pub fn image(path: &PathBuf, size: i32) -> Option<isize> {
         unsafe {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let init_ok = hr == windows::Win32::Foundation::S_OK || hr == windows::Win32::Foundation::S_FALSE;
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let bmp = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide(path).as_ptr()), None)
                 .and_then(|f| f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_RESIZETOFIT));
-            if init_ok {
-                CoUninitialize();
-            }
+            CoUninitialize();
             bmp.ok().map(|b| b.0 as isize)
         }
     }
 
-    /// Centers `src` (any size up to THUMB, 32-bit with alpha) on a transparent THUMB x THUMB bitmap: ImageList_Add needs exact sizes.
-    unsafe fn pad(src: *mut c_void) -> *mut c_void {
+    /// Centers `src` (any size up to `t`, 32-bit with alpha) on a transparent t x t bitmap: ImageList_Add needs exact sizes.
+    unsafe fn pad(src: *mut c_void, t: i32) -> *mut c_void {
         use windows_sys::Win32::Graphics::Gdi::*;
         unsafe {
-            let t = super::THUMB;
             let mut bm: BITMAP = std::mem::zeroed();
             GetObjectW(src as _, size_of::<BITMAP>() as i32, &mut bm as *mut _ as _);
             let mut bi: BITMAPINFO = std::mem::zeroed();
@@ -2052,12 +832,34 @@ mod sh {
         }
     }
 
+    /// Like `pad`, but for the grouped icon view: places the thumb() square `src` at the bottom of a thumb() x
+    /// (thumb() + top) bitmap, leaving `top` transparent pixels above it for the taller date heading.
+    pub unsafe fn pad_group(src: *mut c_void) -> *mut c_void {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        unsafe {
+            let (t, top) = (super::thumb(), super::ui::sc(super::GROUP_HEAD_PAD));
+            let mut bm: BITMAP = std::mem::zeroed();
+            GetObjectW(src as _, size_of::<BITMAP>() as i32, &mut bm as *mut _ as _);
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: t, biHeight: -(t + top), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
+            let mut bits = std::ptr::null_mut();
+            let dst = CreateDIBSection(std::ptr::null_mut(), &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            if dst.is_null() { return std::ptr::null_mut(); }
+            let (dc, sdc) = (CreateCompatibleDC(std::ptr::null_mut()), CreateCompatibleDC(std::ptr::null_mut()));
+            let (o1, o2) = (SelectObject(dc, dst), SelectObject(sdc, src as _));
+            BitBlt(dc, (t - bm.bmWidth) / 2, top + (t - bm.bmHeight) / 2, bm.bmWidth, bm.bmHeight, sdc, 0, 0, SRCCOPY);
+            SelectObject(dc, o1); SelectObject(sdc, o2);
+            DeleteDC(dc); DeleteDC(sdc);
+            dst
+        }
+    }
+
     /// Puts `paths` on the system clipboard like Explorer: the shell's own data object plus the "Preferred DropEffect"
     /// marker (copy or cut), so Ctrl+V works in a real Explorer window and in other file managers.
     pub fn clip_set(h: *mut c_void, paths: &[PathBuf], cut: bool) -> Result<()> {
         unsafe {
             let data: IDataObject = ui(HWND(h), paths)?;
-            let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0 as u32, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+            let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
             let hg = GlobalAlloc(GMEM_MOVEABLE, 4)?;
             *(GlobalLock(hg) as *mut u32) = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
             let _ = GlobalUnlock(hg);
@@ -2067,29 +869,63 @@ mod sh {
         }
     }
 
+    fn has_clipboard_format(name: PCWSTR) -> bool {
+        unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(name)).is_ok() }
+    }
+
+    fn preferred_drop_effect(o: &IDataObject) -> Option<u32> {
+        unsafe {
+            let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+            let mut m = o.GetData(&fmt).ok()?;
+            let p = GlobalLock(m.u.hGlobal) as *const u32;
+            let v = (!p.is_null()).then(|| *p);
+            let _ = GlobalUnlock(m.u.hGlobal);
+            ReleaseStgMedium(&mut m);
+            v
+        }
+    }
+
     /// What is on the system clipboard as files: (paths, cut?). None = no files there.
-    /// Something Paste can take: files, or shell items such as a phone's (#160). Without either it is greyed out (#438).
+    /// Something Paste can take: files, shell items such as a phone's (#160), or virtual files such as RDP's (#617).
+    /// Without any of them it is greyed out (#438).
     pub fn can_paste() -> bool {
-        unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() || IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("Shell IDList Array"))).is_ok() }
+        unsafe {
+            IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok()
+                || has_clipboard_format(w!("Shell IDList Array"))
+                || has_clipboard_format(w!("FileGroupDescriptorW"))
+                || has_clipboard_format(w!("FileGroupDescriptor"))
+        }
     }
 
     pub fn clip_get() -> Option<(Vec<PathBuf>, bool)> {
         unsafe {
             let o = OleGetClipboard().ok()?;
             let paths = hdrop_paths(&o).ok().filter(|p| !p.is_empty())?;
-            let fmt = FORMATETC { cfFormat: RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0 as u32, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-            let cut = o.GetData(&fmt).ok().is_some_and(|mut m| {
-                let p = GlobalLock(m.u.hGlobal) as *const u32;
-                let v = if p.is_null() { 0 } else { *p };
-                let _ = GlobalUnlock(m.u.hGlobal);
-                ReleaseStgMedium(&mut m);
-                v & DROPEFFECT_MOVE.0 != 0
-            });
+            let cut = preferred_drop_effect(&o).is_some_and(|v| v & DROPEFFECT_MOVE.0 != 0);
             Some((paths, cut))
         }
     }
 
     pub fn clip_clear() { unsafe { let _ = OleSetClipboard(None); } }
+
+    /// Plain text on the clipboard ("Copy as path").
+    pub fn clip_text(h: *mut c_void, text: &str) -> Result<()> {
+        use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        unsafe {
+            OpenClipboard(Some(HWND(h)))?;
+            let put = (|| {
+                EmptyClipboard()?;
+                let hg = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2)?;
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), GlobalLock(hg) as *mut u16, wide.len());
+                let _ = GlobalUnlock(hg);
+                SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hg.0)))?; // the clipboard owns the memory from here
+                Ok(())
+            })();
+            let _ = CloseClipboard();
+            put
+        }
+    }
 
     struct Pidls(Vec<*mut ITEMIDLIST>);
     impl Drop for Pidls { fn drop(&mut self) { for p in &self.0 { unsafe { CoTaskMemFree(Some(*p as *const c_void)) }; } } }
@@ -2097,6 +933,10 @@ mod sh {
     /// Shell menus, clipboard and drag data all use the same item binding.
     fn ui<T: Interface>(h: HWND, paths: &[PathBuf]) -> Result<T> {
         selection_ui(h, paths, super::desk())
+    }
+
+    pub fn data_object_for(h: *mut c_void, paths: &[PathBuf]) -> Result<IDataObject> {
+        ui(HWND(h), paths)
     }
 
     fn selection_ui<T: Interface>(h: HWND, paths: &[PathBuf], desktop: bool) -> Result<T> {
@@ -2108,9 +948,18 @@ mod sh {
             if desktop && paths.windows(2).any(|p| p[0].parent() != p[1].parent()) {
                 // User and Public Desktop files have different filesystem parents. Binding a Public Desktop
                 // child ID to the first item's folder can target another file with the same name.
-                // Full PIDLs remain relative to their common virtual Desktop parent.
-                let ids: Vec<*const ITEMIDLIST> = abs.0.iter().map(|p| p.cast_const()).collect();
-                return SHGetDesktopFolder()?.GetUIObjectOf(h, &ids, None);
+                // Parse each path through the Desktop folder so its PIDL is a real Desktop child on every Windows
+                // build; full file-system PIDLs from another parent crashed the shell menu on Windows 11 26200 (#1042).
+                let desktop_folder: IShellFolder = SHGetDesktopFolder()?;
+                let mut ids: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+                for p in paths {
+                    let mut name = wide(p);
+                    let mut pidl = std::ptr::null_mut();
+                    desktop_folder.ParseDisplayName(h, None::<&IBindCtx>, PWSTR(name.as_mut_ptr()), None, &mut pidl, std::ptr::null_mut())?;
+                    abs.0.push(pidl);
+                    ids.push(pidl.cast_const());
+                }
+                return desktop_folder.GetUIObjectOf(h, &ids, None);
             }
             let parent: IShellFolder = SHBindToParent(abs.0[0], None)?;
             let kids: Vec<*const ITEMIDLIST> = abs.0.iter().map(|&p| ILFindLastID(p) as *const _).collect();
@@ -2118,19 +967,34 @@ mod sh {
         }
     }
 
+    const CMIC_MASK_ASYNCOK: u32 = 0x0010_0000;
+    const QUERY_TIMEOUT_MS: u64 = 4_000;
+
+    #[derive(Clone)]
     enum MenuMessages {
         Native(IContextMenu2),
         Themed(IContextMenu3),
     }
 
     thread_local! { static MENU_MESSAGES: RefCell<Option<MenuMessages>> = const { RefCell::new(None) }; }
+    static SHELL_MENU_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static MENU_HOST_REG: std::sync::Once = std::sync::Once::new();
+
+    struct MenuMessagesGuard;
+    impl MenuMessagesGuard {
+        fn set(msg: Option<MenuMessages>) -> Self { MENU_MESSAGES.set(msg); Self }
+    }
+    impl Drop for MenuMessagesGuard {
+        fn drop(&mut self) { MENU_MESSAGES.set(None); }
+    }
 
     /// Forward popup initialization and drawing back to the Shell, including dynamic submenus.
-    /// The opt-in palette also needs the V3 result for native menu mnemonics.
+    /// Clones the COM interface out of TLS before invoking it so nested Shell callbacks cannot re-enter RefCell.
     pub fn menu_msg(m: u32, wp: usize, lp: isize) -> Option<isize> {
         let handled = if matches!(m, super::WM_DRAWITEM | super::WM_MEASUREITEM) { 1 } else { 0 };
-        MENU_MESSAGES.with_borrow(|c| unsafe {
-            match c.as_ref()? {
+        let active = MENU_MESSAGES.with_borrow(|c| c.clone())?;
+        unsafe {
+            match active {
                 MenuMessages::Themed(cm) => {
                     let mut result = LRESULT(handled);
                     cm.HandleMenuMsg2(m, WPARAM(wp), LPARAM(lp), Some(&mut result)).ok()?;
@@ -2139,47 +1003,59 @@ mod sh {
                 MenuMessages::Native(cm) if m != super::WM_MENUCHAR => cm.HandleMenuMsg(m, WPARAM(wp), LPARAM(lp)).ok().map(|_| handled),
                 _ => None,
             }
-        })
+        }
     }
 
-    /// The real shell context menu for `paths`, so 7-Zip/Git/etc. entries show up. `extra` = our own items on top
-    /// (ids above the shell's range); returns the one picked, None when the shell handled the pick or nothing was picked.
-    /// The name Windows shows for its own "Send to > Compressed (zipped) folder": the stem of the .ZFSendToTarget file in SendTo.
+    /// Localized display name of Windows' "Send to > Compressed (zipped) folder", cached once to avoid per-click disk I/O.
     pub(crate) fn system_zip_name() -> Option<String> {
-        let dir = PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Windows\SendTo");
-        let f = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ZFSendToTarget")))?;
-        f.file_stem().map(|s| s.to_string_lossy().into_owned())
-    }
-
-    /// Takes Windows' own zip entry out of the menu: our "Compress to ZIP" is the one. (Menus of other zip tools, 7-Zip etc., stay.)
-    unsafe fn hide_system_zip(cm: &IContextMenu, menu: HMENU) {
-        use windows::Win32::UI::WindowsAndMessaging::{DeleteMenu, GetMenuItemCount, GetMenuStringW, GetSubMenu, MF_BYPOSITION};
-        let Some(name) = system_zip_name() else { return };
-        // WM_INITMENUPOPUP: the Send to submenu fills itself only when it is opened
-        if let Ok(c2) = cm.cast::<IContextMenu2>() { let _ = unsafe { c2.HandleMenuMsg(0x0117, WPARAM(menu.0 as usize), LPARAM(0)) }; }
-        unsafe fn strip(m: HMENU, name: &str) { unsafe {
-            for i in (0..GetMenuItemCount(Some(m)).max(0)).rev() {
-                let mut b = [0u16; 256];
-                let n = GetMenuStringW(m, i as u32, Some(&mut b), MF_BYPOSITION);
-                if String::from_utf16_lossy(&b[..n.max(0) as usize]).replace('&', "").eq_ignore_ascii_case(name) {
-                    let _ = DeleteMenu(m, i as u32, MF_BYPOSITION);
-                    continue;
-                }
-                let sub = GetSubMenu(m, i);
-                if !sub.is_invalid() { strip(sub, name); }
+        static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        NAME.get_or_init(|| {
+            let dir = PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Windows\SendTo");
+            let f = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ZFSendToTarget")))?;
+            let mut fi: super::SHFILEINFOW = unsafe { std::mem::zeroed() };
+            let ok = unsafe { super::SHGetFileInfoW(wide(&f).as_ptr(), 0, &mut fi, size_of::<super::SHFILEINFOW>() as u32, super::SHGFI_DISPLAYNAME) };
+            if ok != 0 {
+                let end = fi.szDisplayName.iter().position(|&c| c == 0).unwrap_or(fi.szDisplayName.len());
+                let s = String::from_utf16_lossy(&fi.szDisplayName[..end]);
+                if !s.is_empty() { return Some(s); }
             }
-        } }
-        unsafe { strip(menu, &name) };
+            f.file_stem().map(|s| s.to_string_lossy().into_owned())
+        }).clone()
     }
 
-    /// Replace the Shell's Home pin verbs without changing its other command IDs.
+    /// Strips matching Windows "Compressed (zipped) folder" rows from a single populated menu level without expanding submenus.
+    pub(crate) unsafe fn strip_system_zip(menu: HMENU) {
+        let Some(name) = system_zip_name() else { return };
+        unsafe { strip_menu_name(menu, &name); }
+    }
+
+    unsafe fn strip_menu_name(menu: HMENU, name: &str) {
+        use windows::Win32::UI::WindowsAndMessaging::{DeleteMenu, GetMenuItemCount, GetMenuStringW, MF_BYPOSITION};
+        unsafe {
+            for i in (0..GetMenuItemCount(Some(menu)).max(0)).rev() {
+                let mut b = [0u16; 256];
+                let n = GetMenuStringW(menu, i as u32, Some(&mut b), MF_BYPOSITION);
+                if String::from_utf16_lossy(&b[..n.max(0) as usize]).replace('&', "").eq_ignore_ascii_case(name) {
+                    let _ = DeleteMenu(menu, i as u32, MF_BYPOSITION);
+                }
+            }
+        }
+    }
+
+    fn is_plain_command(ftype: u32, has_submenu: bool, id: u32) -> bool {
+        (1..=0x7FFF).contains(&id) && !has_submenu && (ftype & (MFT_SEPARATOR.0 | MFT_OWNERDRAW.0)) == 0
+    }
+
+    /// Replace the Shell's Home pin verbs without probing submenus, separators, or third-party owner-draw entries.
     fn hide_shell_pins(cm: &IContextMenu, menu: HMENU) {
         unsafe {
             for pos in (0..GetMenuItemCount(Some(menu)).max(0)).rev() {
-                let id = GetMenuItemID(menu, pos);
-                if !(1..=0x7FFF).contains(&id) { continue; }
+                let mut mi = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE | MIIM_ID | MIIM_SUBMENU, ..Default::default() };
+                if GetMenuItemInfoW(menu, pos as u32, true, &mut mi).is_err() { continue; }
+                if !is_plain_command(mi.fType.0, !mi.hSubMenu.is_invalid(), mi.wID) { continue; }
                 let mut verb = [0u16; 64];
-                if cm.GetCommandString((id - 1) as usize, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_err() { continue; }
+                if cm.GetCommandString((mi.wID - 1) as usize, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_err() { continue; }
                 let end = verb.iter().position(|&c| c == 0).unwrap_or(verb.len());
                 let verb = String::from_utf16_lossy(&verb[..end]);
                 if verb.eq_ignore_ascii_case("pintohome") || verb.eq_ignore_ascii_case("unpinfromhome") {
@@ -2200,51 +1076,86 @@ mod sh {
         v
     }
 
-    /// Dialogs the shell opens for a command ("Open with" > choose another app, Properties) can land partly off screen on some
-    /// setups. For a few seconds after the command, any new window that sticks out of its monitor is moved back inside.
+    /// Dialogs the shell opens for a command ("Open with" > choose another app, Properties) can land partly or fully off
+    /// screen on some setups. For a few seconds after the command, any new window that sticks out of its monitor is centered
+    /// back inside the monitor's work area (works on any resolution, DPI, and multi-monitor layout).
     pub(crate) fn keep_on_screen(before: Vec<isize>) {
-        std::thread::spawn(move || unsafe {
+        std::thread::spawn(move || {
             for _ in 0..40 {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 for h in top_windows().into_iter().filter(|h| !before.contains(h)) {
-                    let h = HWND(h as *mut c_void);
-                    let mut r = RECT::default();
-                    if !IsWindowVisible(h).as_bool() || IsZoomed(h).as_bool() || GetWindowRect(h, &mut r).is_err() || r.right <= r.left { continue; }
-                    let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO { cbSize: size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32, ..Default::default() };
-                    let mon = windows::Win32::Graphics::Gdi::MonitorFromWindow(h, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST);
-                    if !windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi).as_bool() { continue; }
-                    let a = mi.rcWork;
-                    if r.right - r.left > a.right - a.left || r.bottom - r.top > a.bottom - a.top { continue; } // maximized-like: not a stray dialog
-                    let x = r.left.min(a.right - (r.right - r.left)).max(a.left);
-                    let y = r.top.min(a.bottom - (r.bottom - r.top)).max(a.top);
-                    if (x, y) != (r.left, r.top) {
-                        let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                    }
+                    let _ = winrust_common::place::reposition_dialog(h as _, false);
                 }
             }
         });
     }
 
-    pub enum MenuChoice { Dismissed, Shell, Custom(u32) }
+    pub enum MenuChoice { Dismissed, Shell { mutates: bool }, Delete, Rename, Paste, Custom(u32) }
 
-    pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], at: Option<windows_sys::Win32::Foundation::POINT>) -> Result<MenuChoice> {
+    fn command_verb(cm: &IContextMenu, id: i32) -> Option<String> {
         unsafe {
-            let hwnd = HWND(h);
-            let pt = match at {
-                Some(at) => POINT { x: at.x, y: at.y },
-                None => {
-                    let mut pt = POINT::default();
-                    GetCursorPos(&mut pt)?;
-                    pt
+            let mut verb = [0u16; 128];
+            cm.GetCommandString((id - 1) as usize, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).ok()?;
+            let end = verb.iter().position(|&c| c == 0).unwrap_or(verb.len());
+            Some(String::from_utf16_lossy(&verb[..end]).to_ascii_lowercase())
+        }
+    }
+
+    /// Shell verbs that only open, inspect, print or copy data. Unknown extension verbs are treated as possibly
+    /// changing files: clearing undo history is safer than later undoing an operation older than such a change.
+    fn shell_verb_is_read_only(verb: &str) -> bool {
+        matches!(verb,
+            "open" | "openas" | "openwith" | "opennew" | "opencontaining" | "explore" | "find" |
+            "properties" | "copy" | "cut" | "copyaspath" | "print" | "printto" | "preview" | "share" |
+            "pintohome" | "unpinfromhome" | "pintostart" | "unpinfromstart" | "pin" | "unpin" |
+            "link" | "edit" | "play" | "browse" | "select" | "view" | "refresh" | "customize" | "tiles" | "window"
+        )
+    }
+
+    unsafe extern "system" fn menu_host_proc(h: windows_sys::Win32::Foundation::HWND, m: u32, wp: windows_sys::Win32::Foundation::WPARAM, lp: windows_sys::Win32::Foundation::LPARAM) -> windows_sys::Win32::Foundation::LRESULT {
+        unsafe {
+            match m {
+                super::WM_DRAWITEM | super::WM_MEASUREITEM if super::menu::message(h, m, lp) => 1,
+                super::WM_INITMENUPOPUP => {
+                    let res = menu_msg(m, wp, lp);
+                    strip_system_zip(HMENU(wp as *mut c_void));
+                    if super::menu::themed_shell_active() { super::menu::init_shell_popup(wp as _); }
+                    res.unwrap_or_else(|| windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, m, wp, lp))
                 }
-            };
+                super::WM_MENUCHAR if super::menu::themed_shell_active() => menu_msg(m, wp, lp).filter(|&r| r != 0)
+                    .or_else(|| super::menu::menu_char(lp as _, wp as u16))
+                    .unwrap_or_else(|| windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, m, wp, lp)),
+                super::WM_DRAWITEM | super::WM_MEASUREITEM => menu_msg(m, wp, lp)
+                    .unwrap_or_else(|| windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, m, wp, lp)),
+                _ => windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, m, wp, lp),
+            }
+        }
+    }
+
+    unsafe fn invoke_shell_verb(cm: &IContextMenu, hwnd: HWND, id: i32, pt: POINT) -> Result<()> {
+        let ci = CMINVOKECOMMANDINFOEX {
+            cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            fMask: CMIC_MASK_PTINVOKE | CMIC_MASK_ASYNCOK,
+            hwnd,
+            lpVerb: PCSTR((id - 1) as usize as *const u8),
+            nShow: SW_SHOWNORMAL.0,
+            ptInvoke: pt,
+            ..Default::default()
+        };
+        let before = top_windows();
+        let res = unsafe { cm.InvokeCommand(&ci as *const _ as *const CMINVOKECOMMANDINFO) };
+        if res.is_ok() { keep_on_screen(before); }
+        res
+    }
+
+    /// Runs the shell menu synchronously on the current thread (used only for MTP portable items whose IShellItem lives in main TLS).
+    unsafe fn show_inline(hwnd: HWND, paths: &[PathBuf], extra: &[(u32, &str)], pt: POINT, shift: bool, themed: bool, undoable: bool) -> Result<MenuChoice> {
+        unsafe {
             let cm: IContextMenu = ui(hwnd, paths)?;
             let menu = CreatePopupMenu()?;
             let mut popup = super::menu::Popup::new(menu.0);
-            // Shift: the extended verbs like in Explorer, "Copy as path" among them (#239)
-            let shift = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0; // VK_SHIFT
             cm.QueryContextMenu(menu, 0, 1, 0x7FFF, if shift { CMF_NORMAL | CMF_EXTENDEDVERBS } else { CMF_NORMAL }).ok()?;
-            hide_system_zip(&cm, menu);
+            strip_system_zip(menu);
             if extra.iter().any(|&(id, _)| id == super::MENU_PIN) { hide_shell_pins(&cm, menu); }
             if !extra.is_empty() {
                 let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
@@ -2253,32 +1164,213 @@ mod sh {
                     let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, *id as usize, PCWSTR(t.as_ptr()));
                 }
             }
-            if super::desk() && super::desktop_menu_theme().exists() { popup.apply_shell_theme(); }
-            let themed = if super::menu::themed_shell_active() {
-                cm.cast::<IContextMenu3>().ok().map(MenuMessages::Themed)
-            } else { None };
-            MENU_MESSAGES.set(themed.or_else(|| cm.cast::<IContextMenu2>().ok().map(MenuMessages::Native)));
+            if themed { popup.apply_shell_theme(); }
+            let msg = if super::menu::themed_shell_active() { cm.cast::<IContextMenu3>().ok().map(MenuMessages::Themed) } else { None };
+            let _guard = MenuMessagesGuard::set(msg.or_else(|| cm.cast::<IContextMenu2>().ok().map(MenuMessages::Native)));
+            let _ = SetForegroundWindow(hwnd);
             let id = TrackPopupMenuEx(menu, TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0, pt.x, pt.y, hwnd, None).0;
-            MENU_MESSAGES.set(None);
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            drop(_guard);
             if id == 0 || extra.iter().any(|e| e.0 as i32 == id) {
                 return Ok(if id == 0 { MenuChoice::Dismissed } else { MenuChoice::Custom(id as u32) });
             }
             if id > 0 {
-                // ptInvoke: without it dialogs the shell opens ("Open with" > choose another app) land off screen
-                let ci = CMINVOKECOMMANDINFOEX {
-                    cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-                    fMask: CMIC_MASK_PTINVOKE,
-                    hwnd,
-                    lpVerb: PCSTR((id - 1) as usize as *const u8),
-                    nShow: SW_SHOWNORMAL.0,
-                    ptInvoke: pt,
-                    ..Default::default()
-                };
-                let before = top_windows();
-                cm.InvokeCommand(&ci as *const _ as *const CMINVOKECOMMANDINFO)?;
-                keep_on_screen(before);
+                let verb = if undoable { command_verb(&cm, id) } else { None };
+                if undoable {
+                    match verb.as_deref() {
+                        Some("delete") => return Ok(MenuChoice::Delete),
+                        Some("rename") => return Ok(MenuChoice::Rename),
+                        Some("paste") => return Ok(MenuChoice::Paste),
+                        _ => {}
+                    }
+                }
+                invoke_shell_verb(&cm, hwnd, id, pt)?;
+                let mutates = undoable && !verb.as_deref().is_some_and(shell_verb_is_read_only);
+                return Ok(MenuChoice::Shell { mutates });
             }
-            Ok(MenuChoice::Shell)
+            Ok(MenuChoice::Dismissed)
+        }
+    }
+
+    fn wait_menu_event(done_ev: windows_sys::Win32::Foundation::HANDLE, ready: &std::sync::atomic::AtomicBool, cancelled: &std::sync::atomic::AtomicBool, timeout_ms: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let started = std::time::Instant::now();
+        loop {
+            let is_ready = ready.load(Relaxed);
+            let wait_ms = if is_ready {
+                100u32
+            } else {
+                let elapsed = started.elapsed().as_millis() as u64;
+                if elapsed >= timeout_ms {
+                    cancelled.store(true, Relaxed);
+                    return false;
+                }
+                (timeout_ms - elapsed).min(50) as u32
+            };
+            let r = unsafe { MsgWaitForMultipleObjects(1, &done_ev, 0, wait_ms, QS_PAINT | QS_TIMER | QS_SENDMESSAGE | QS_KEY) };
+            if r == 0 { return true; } // WAIT_OBJECT_0: worker finished
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                // Keep the main window painting and responsive to DWM/SendMessage while QueryContextMenu runs off-thread.
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), WM_PAINT, WM_PAINT, PM_REMOVE) != 0 { DispatchMessageW(&msg); }
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), WM_TIMER, WM_TIMER, PM_REMOVE) != 0 { DispatchMessageW(&msg); }
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE) != 0 {
+                    if msg.wParam == 0x1B && !ready.load(Relaxed) {
+                        cancelled.store(true, Relaxed);
+                        return false;
+                    }
+                }
+                let _ = PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+            }
+        }
+    }
+
+    pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], at: Option<windows_sys::Win32::Foundation::POINT>, undoable: bool) -> Result<MenuChoice> {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc};
+        use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+        if SHELL_MENU_BUSY.swap(true, Relaxed) { return Ok(MenuChoice::Dismissed); }
+        struct BusyGuard;
+        impl Drop for BusyGuard { fn drop(&mut self) { SHELL_MENU_BUSY.store(false, Relaxed); } }
+        let _busy = BusyGuard;
+
+        unsafe {
+            let hwnd = HWND(h);
+            let pt = match at {
+                Some(at) => POINT { x: at.x, y: at.y },
+                None => { let mut pt = POINT::default(); GetCursorPos(&mut pt)?; pt }
+            };
+            let shift = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0; // VK_SHIFT
+            let desktop = super::desk();
+            let themed = desktop && super::desktop_menu_theme().exists();
+            if paths.iter().any(is_portable) {
+                return show_inline(hwnd, paths, extra, pt, shift, themed, undoable);
+            }
+
+            struct EventHandle(usize);
+            impl EventHandle {
+                fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE { self.0 as _ }
+                fn set(&self) { unsafe { SetEvent(self.raw()); } }
+            }
+            impl Drop for EventHandle {
+                fn drop(&mut self) { if self.0 != 0 { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.raw()); } } }
+            }
+
+            let done_ev = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            if done_ev.is_null() { return show_inline(hwnd, paths, extra, pt, shift, themed, undoable); }
+            let ev = Arc::new(EventHandle(done_ev as usize));
+            let ev_w = Arc::clone(&ev);
+            let main_raw = h as isize;
+            let dpi = (super::ui::sc(96) as u32).max(96);
+            let paths_owned = paths.to_vec();
+            let extra_owned: Vec<(u32, String)> = extra.iter().map(|&(id, s)| (id, s.to_string())).collect();
+            let ready = Arc::new(AtomicBool::new(false));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let (ready_w, cancel_w) = (Arc::clone(&ready), Arc::clone(&cancelled));
+            let (tx, rx) = mpsc::channel::<Result<MenuChoice>>();
+
+            let spawned = std::thread::Builder::new().name("rx-shell-menu".into()).spawn(move || {
+                struct OleGuard(bool);
+                impl Drop for OleGuard { fn drop(&mut self) { if self.0 { unsafe { OleUninitialize(); } } } }
+                struct HostGuard(HWND);
+                impl Drop for HostGuard { fn drop(&mut self) { if !self.0.0.is_null() { unsafe { let _ = DestroyWindow(self.0); } } } }
+
+                let ole_ok = OleInitialize(None).is_ok();
+                let _ole = OleGuard(ole_ok);
+                super::ui::set_dpi(dpi);
+                let inst = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+                let cls = super::w("RxShellMenuHost");
+                MENU_HOST_REG.call_once(|| {
+                    let wc = windows_sys::Win32::UI::WindowsAndMessaging::WNDCLASSW {
+                        lpfnWndProc: Some(menu_host_proc), hInstance: inst, lpszClassName: cls.as_ptr(), ..std::mem::zeroed()
+                    };
+                    windows_sys::Win32::UI::WindowsAndMessaging::RegisterClassW(&wc);
+                });
+                let host_raw = windows_sys::Win32::UI::WindowsAndMessaging::CreateWindowExW(
+                    windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW,
+                    cls.as_ptr(), std::ptr::null(), windows_sys::Win32::UI::WindowsAndMessaging::WS_POPUP,
+                    pt.x, pt.y, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null(),
+                );
+                let host = HWND(host_raw);
+                let _host = HostGuard(host);
+
+                let signal = |res: Result<MenuChoice>| {
+                    let _ = tx.send(res);
+                    ev_w.set();
+                };
+
+                let built = (|| -> Result<(IContextMenu, super::menu::Popup, HMENU)> {
+                    let cm: IContextMenu = selection_ui(host, &paths_owned, desktop)?;
+                    let menu = CreatePopupMenu()?;
+                    let popup = super::menu::Popup::new(menu.0);
+                    cm.QueryContextMenu(menu, 0, 1, 0x7FFF, if shift { CMF_NORMAL | CMF_EXTENDEDVERBS } else { CMF_NORMAL }).ok()?;
+                    Ok((cm, popup, menu))
+                })();
+
+                let (cm, mut popup, menu) = match built {
+                    Ok(v) => v,
+                    Err(e) => { signal(Err(e)); return; }
+                };
+                if cancel_w.load(Relaxed) { return; }
+
+                strip_system_zip(menu);
+                if extra_owned.iter().any(|&(id, _)| id == super::MENU_PIN) { hide_shell_pins(&cm, menu); }
+                if !extra_owned.is_empty() {
+                    let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+                    for (id, text) in extra_owned.iter().rev() {
+                        let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                        let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, *id as usize, PCWSTR(t.as_ptr()));
+                    }
+                }
+                if themed { popup.apply_shell_theme(); }
+                let msg = if super::menu::themed_shell_active() { cm.cast::<IContextMenu3>().ok().map(MenuMessages::Themed) } else { None };
+                let _guard = MenuMessagesGuard::set(msg.or_else(|| cm.cast::<IContextMenu2>().ok().map(MenuMessages::Native)));
+
+                ready_w.store(true, Relaxed);
+                let _ = SetForegroundWindow(host);
+                let id = TrackPopupMenuEx(menu, TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0, pt.x, pt.y, host, None).0;
+                let _ = PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0));
+                drop(_guard);
+
+                if id == 0 || extra_owned.iter().any(|e| e.0 as i32 == id) {
+                    if !desktop && GetForegroundWindow() == host {
+                        let _ = SetForegroundWindow(HWND(main_raw as *mut c_void));
+                    }
+                    signal(Ok(if id == 0 { MenuChoice::Dismissed } else { MenuChoice::Custom(id as u32) }));
+                    return;
+                }
+                let verb = if undoable { command_verb(&cm, id) } else { None };
+                if undoable {
+                    let intercepted = match verb.as_deref() {
+                        Some("delete") => Some(MenuChoice::Delete),
+                        Some("rename") => Some(MenuChoice::Rename),
+                        Some("paste") => Some(MenuChoice::Paste),
+                        _ => None,
+                    };
+                    if let Some(choice) = intercepted {
+                        if !desktop && GetForegroundWindow() == host {
+                            let _ = SetForegroundWindow(HWND(main_raw as *mut c_void));
+                        }
+                        signal(Ok(choice));
+                        return;
+                    }
+                }
+                let mutates = undoable && !verb.as_deref().is_some_and(shell_verb_is_read_only);
+                // Release the main UI thread immediately while InvokeCommand runs off-thread.
+                signal(Ok(MenuChoice::Shell { mutates }));
+                let _ = invoke_shell_verb(&cm, HWND(main_raw as *mut c_void), id, pt);
+                // Preserve any clipboard data (e.g. Copy / Cut / Copy as path) before OleUninitialize.
+                let _ = OleFlushClipboard();
+                let _ = PostMessageW(Some(HWND(main_raw as *mut c_void)), super::WM_APP, WPARAM(0), LPARAM(0));
+                drop(popup);
+            });
+
+            if spawned.is_err() {
+                return show_inline(hwnd, paths, extra, pt, shift, themed, undoable);
+            }
+            let finished = wait_menu_event(ev.raw(), &ready, &cancelled, QUERY_TIMEOUT_MS);
+            if !finished { return Err(E_ABORT.into()); }
+            rx.recv().unwrap_or(Ok(MenuChoice::Dismissed))
         }
     }
 
@@ -2314,14 +1406,18 @@ mod sh {
     #[cfg(test)]
     pub fn menu_dump(paths: &[PathBuf]) -> Vec<String> {
         use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetSubMenu, MF_BYPOSITION};
-        fn walk(m: HMENU, depth: usize, out: &mut Vec<String>) {
+        fn walk(cm2: Option<&IContextMenu2>, m: HMENU, depth: usize, out: &mut Vec<String>) {
             unsafe {
+                strip_system_zip(m);
                 for i in 0..GetMenuItemCount(Some(m)).max(0) as u32 {
                     let mut b = [0u16; 256];
                     let n = GetMenuStringW(m, i, Some(&mut b), MF_BYPOSITION);
                     out.push(format!("{}{} (id {})", "  ".repeat(depth), String::from_utf16_lossy(&b[..n.max(0) as usize]), GetMenuItemID(m, i as i32)));
                     let sub = GetSubMenu(m, i as i32);
-                    if !sub.is_invalid() { walk(sub, depth + 1, out); }
+                    if !sub.is_invalid() {
+                        if let Some(c2) = cm2 { let _ = c2.HandleMenuMsg(0x0117, WPARAM(sub.0 as usize), LPARAM(0)); }
+                        walk(cm2, sub, depth + 1, out);
+                    }
                 }
             }
         }
@@ -2330,10 +1426,56 @@ mod sh {
             let cm: IContextMenu = ui(HWND::default(), paths).unwrap();
             let menu = CreatePopupMenu().unwrap();
             cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL).ok().unwrap();
-            hide_system_zip(&cm, menu);
-            walk(menu, 0, &mut out);
+            let cm2 = cm.cast::<IContextMenu2>().ok();
+            walk(cm2.as_ref(), menu, 0, &mut out);
         }
         out
+    }
+
+    #[cfg(test)]
+    mod menu_hang_tests {
+        use super::*;
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}};
+
+        #[test]
+        fn plain_command_filter_skips_submenus_separators_and_owner_draw() {
+            assert!(is_plain_command(MFT_STRING.0, false, 42));
+            assert!(!is_plain_command(MFT_STRING.0, true, 42));
+            assert!(!is_plain_command(MFT_SEPARATOR.0, false, 42));
+            assert!(!is_plain_command(MFT_OWNERDRAW.0, false, 42));
+            assert!(!is_plain_command(MFT_STRING.0, false, 0));
+            assert!(!is_plain_command(MFT_STRING.0, false, 0x9001));
+        }
+
+        #[test]
+        fn strip_menu_name_removes_matching_entry_case_insensitively() {
+            unsafe {
+                let m = CreatePopupMenu().unwrap();
+                let a = super::super::w("蓝牙设备");
+                let b = super::super::w("压缩(zipped)文件夹");
+                let c = super::super::w("桌面快捷方式");
+                let _ = AppendMenuW(m, MF_STRING, 1, PCWSTR(a.as_ptr()));
+                let _ = AppendMenuW(m, MF_STRING, 2, PCWSTR(b.as_ptr()));
+                let _ = AppendMenuW(m, MF_STRING, 3, PCWSTR(c.as_ptr()));
+                strip_menu_name(m, "压缩(zipped)文件夹");
+                assert_eq!(GetMenuItemCount(Some(m)), 2);
+                assert_eq!(GetMenuItemID(m, 0), 1);
+                assert_eq!(GetMenuItemID(m, 1), 3);
+                let _ = DestroyMenu(m);
+            }
+        }
+
+        #[test]
+        fn wait_menu_event_times_out_and_cancels_hanging_query() {
+            unsafe {
+                let ev = windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+                let ready = Arc::new(AtomicBool::new(false));
+                let cancelled = Arc::new(AtomicBool::new(false));
+                assert!(!wait_menu_event(ev, &ready, &cancelled, 60));
+                assert!(cancelled.load(Relaxed));
+                windows_sys::Win32::Foundation::CloseHandle(ev);
+            }
+        }
     }
 
     /// Starts an OLE drag of `paths` with an Explorer-style translucent drag ghost (blocks until dropped).
@@ -2358,7 +1500,7 @@ mod sh {
 
     fn hdrop_paths(o: &IDataObject) -> Result<Vec<PathBuf>> {
         unsafe {
-            let fmt = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0 as u32, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+            let fmt = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
             let mut med = o.GetData(&fmt)?;
             let hd = HDROP(med.u.hGlobal.0);
             let mut out = vec![];
@@ -2372,46 +1514,92 @@ mod sh {
         }
     }
 
+    /// What lies under a drop: a folder (its folder), the Recycle Bin, or a file to run with the dropped files (#1055).
+    enum DropAt { Folder(PathBuf), Bin(PathBuf), File(PathBuf) }
+
+    impl DropAt {
+        fn path(&self) -> &Path {
+            match self { DropAt::Folder(p) | DropAt::Bin(p) | DropAt::File(p) => p }
+        }
+    }
+
+    fn drop_args(paths: &[PathBuf]) -> String {
+        paths.iter().map(|p| format!("\"{}\"", p.display())).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Runs `target` with the dropped files as its command line, like Explorer's drop on a file (#1055).
+    pub fn open_with_files(h: HWND, target: &Path, paths: &[PathBuf]) {
+        let params = drop_args(paths);
+        let target = target.to_path_buf();
+        let dir = target.parent().map(|p| p.to_path_buf());
+        let hw = h.0 as usize;
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let ut = |s: &std::ffi::OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
+            let (file, args) = (ut(target.as_os_str()), params.encode_utf16().chain([0]).collect::<Vec<u16>>());
+            let d = dir.as_ref().map(|p| ut(p.as_os_str()));
+            let dptr = d.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
+            let open = ut(std::ffi::OsStr::new("open"));
+            let hw = HWND(hw as *mut c_void);
+            let r = ShellExecuteW(Some(hw), PCWSTR(open.as_ptr()), PCWSTR(file.as_ptr()), PCWSTR(args.as_ptr()), PCWSTR(dptr), SW_SHOWNORMAL);
+            if (r.0 as isize) <= 32 {
+                ShellExecuteW(Some(hw), PCWSTR::null(), PCWSTR(file.as_ptr()), PCWSTR(args.as_ptr()), PCWSTR(dptr), SW_SHOWNORMAL);
+            }
+        });
+    }
+
     #[implement(IDropTarget)]
-    struct DropT { main: isize, own: isize, dragged: std::cell::RefCell<Vec<PathBuf>>, lit: std::cell::Cell<isize>, helper: Option<IDropTargetHelper> }
+    struct DropT { main: isize, own: isize, dragged: std::cell::RefCell<Vec<PathBuf>>, pin: std::cell::Cell<bool>, pin_ok: std::cell::Cell<bool>, lit: std::cell::Cell<isize>, helper: Option<IDropTargetHelper> }
 
-
-    /// Same drive moves, another drive copies, Ctrl forces a copy, like Explorer.
-    fn copies(k: MODIFIERKEYS_FLAGS, from: Option<&PathBuf>, to: &std::path::Path) -> bool {
-        k.0 & 8 != 0 || from.and_then(|p| p.components().next()) != to.components().next() // 8 = MK_CONTROL
+    fn transfer(keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT, paths: &[PathBuf], to: &std::path::Path) -> DROPEFFECT {
+        DROPEFFECT(super::drop_effect::choose(keys.0, allowed.0, paths, to))
     }
 
     /// What a drop onto `to` really has to do: nothing for a folder onto itself, or a move into the folder it is in.
     pub(super) fn to_do(paths: Vec<PathBuf>, to: &std::path::Path, copy: bool) -> Vec<PathBuf> {
-        paths.into_iter().filter(|p| p != to && (copy || p.parent() != Some(to))).collect()
+        paths.into_iter().filter(|p| !to.starts_with(p) && (copy || p.parent() != Some(to))).collect()
     }
 
     impl DropT {
         /// The folder a drop at screen point `pt` goes into, lighting what the pointer is over (#187): a folder of the
         /// left pane, a folder row (or desktop icon), else the folder shown.
-        fn target(&self, pt: &POINTL) -> Option<PathBuf> {
+        fn target(&self, pt: &POINTL) -> Option<DropAt> {
             use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::ScreenToClient};
             let mut p = POINT { x: pt.x, y: pt.y };
             let nav = super::ui::nav_window();
             if self.own == nav {
                 unsafe { ScreenToClient(nav as _, &mut p) };
-                let hit = super::ui::nav_at(p.y);
-                super::ui::nav_hot(hit.as_ref().map_or(-1, |h| h.0 as i32));
-                return hit.map(|h| h.1).filter(|p| !super::this_pc(p));
+                // a folder dropped on an empty part of the pane is pinned to Quick access, like Explorer
+                if let Some(h) = super::ui::nav_at(p.y).filter(|(_, path)| path.as_os_str() != super::ui::MAPDRIVE) {
+                    self.pin.set(false);
+                    super::ui::nav_pin_hot(false);
+                    super::ui::nav_hot(h.0 as i32);
+                    return (!super::this_pc(&h.1)).then_some(DropAt::Folder(h.1));
+                }
+                let pin = self.pin_ok.get() && super::ui::nav_pin_zone(p.y);
+                self.pin.set(pin);
+                super::ui::nav_hot(-1);
+                super::ui::nav_pin_hot(pin);
+                return None;
             }
+            self.pin.set(false);
             let list = super::ST.with_borrow(|st| st.list);
             unsafe { ScreenToClient(list, &mut p) };
             let mut ht: super::LVHITTESTINFO = unsafe { std::mem::zeroed() };
             ht.pt = p;
             let i = super::put(list, super::LVM_HITTEST, 0, &mut ht as *mut _ as isize);
-            let row = super::ST.with_borrow(|st| usize::try_from(i).ok().and_then(|i| st.rows.get(i)).filter(|r| (r.dir || r.name == super::BIN) && !r.hdr).map(|r| st.dir.join(&r.name)));
-            // a folder that is being dragged is no target for itself
-            let row = row.filter(|t| !self.dragged.borrow().contains(t));
+            let row = super::ST.with_borrow(|st| {
+                let r = usize::try_from(i).ok().and_then(|i| st.rows.get(i)).filter(|r| !r.hdr)?;
+                let p = st.dir.join(&r.name);
+                Some(if r.name == super::BIN { DropAt::Bin(p) } else if r.dir { DropAt::Folder(p) } else { DropAt::File(p) })
+            });
+            // an item that is being dragged is no target for itself
+            let row = row.filter(|d| !self.dragged.borrow().iter().any(|p| p == d.path()));
             self.light(if row.is_some() { i } else { -1 });
             if super::in_zip() { return None; } // nothing can be dropped into an archive
             row.or_else(|| {
                 let dir = super::cur_dir();
-                (!super::this_pc(&dir)).then_some(dir)
+                (!super::this_pc(&dir)).then_some(DropAt::Folder(dir))
             })
         }
 
@@ -2431,17 +1619,30 @@ mod sh {
         }
 
         fn unlight(&self) {
-            if self.own == super::ui::nav_window() { super::ui::nav_hot(-1); } else { self.light(-1); }
+            if self.own == super::ui::nav_window() { super::ui::nav_hot(-1); super::ui::nav_pin_hot(false); } else { self.light(-1); }
         }
 
         unsafe fn offer(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) {
             let to = self.target(pt);
             unsafe {
-                *e = match to {
+                *e = if self.pin.get() {
+                    DROPEFFECT_LINK
+                } else {
+                match to {
                     None => DROPEFFECT_NONE,
-                    Some(to) if super::is_bin(&to) => DROPEFFECT_MOVE,
-                    Some(to) if copies(k, self.dragged.borrow().first(), &to) => DROPEFFECT_COPY,
-                    Some(_) => DROPEFFECT_MOVE,
+                    Some(DropAt::Bin(_)) => {
+                        if self.dragged.borrow().is_empty() { DROPEFFECT_NONE } else { DROPEFFECT(DROPEFFECT_MOVE.0 & (*e).0) }
+                    }
+                    Some(DropAt::File(_)) => {
+                        if self.dragged.borrow().is_empty() { DROPEFFECT_NONE }
+                        else if (*e).0 & DROPEFFECT_LINK.0 != 0 { DROPEFFECT_LINK }
+                        else { DROPEFFECT(DROPEFFECT_COPY.0 & (*e).0) }
+                    }
+                    Some(DropAt::Folder(to)) => {
+                        let link = DROPEFFECT(super::drop_effect::shortcut(k.0, (*e).0));
+                        if link != DROPEFFECT_NONE { link } else { transfer(k, *e, &self.dragged.borrow(), &to) }
+                    }
+                    }
                 }
             };
         }
@@ -2455,7 +1656,9 @@ mod sh {
 
     impl IDropTarget_Impl for DropT_Impl {
         fn DragEnter(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
-            *self.dragged.borrow_mut() = o.ok().and_then(hdrop_paths).unwrap_or_default();
+            let paths = o.ok().and_then(hdrop_paths).unwrap_or_default();
+            self.pin_ok.set(!paths.is_empty() && paths.iter().all(|p| p.is_dir()));
+            *self.dragged.borrow_mut() = paths;
             unsafe {
                 self.offer(k, pt, e);
                 if let (Some(h), Ok(obj)) = (&self.helper, o.ok()) {
@@ -2478,8 +1681,22 @@ mod sh {
             Ok(())
         }
         fn Drop(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
+            let allowed = unsafe { *e };
+            unsafe { *e = DROPEFFECT_NONE };
             let to = self.target(pt);
+            let pin = self.pin.get();
             self.unlight();
+            if pin {
+                // dropped on the pane's empty part: pin the folders to Quick access, nothing is moved or copied
+                let paths = hdrop_paths(o.ok()?)?;
+                let hwnd = self.main as *mut c_void;
+                for p in paths.iter().filter(|p| p.is_dir()) {
+                    super::menus::edit_pin(hwnd, p, super::pins::Action::Pin);
+                }
+                unsafe { *e = DROPEFFECT_LINK };
+                self.notify_drop(&o, pt, DROPEFFECT_LINK);
+                return Ok(());
+            }
             if super::desk::dragging() {
                 // desktop icons dropped back on the desktop: a move of the icons, not of the files (the dragger finishes it)
                 super::desk::dropped_here((pt.x, pt.y));
@@ -2493,11 +1710,31 @@ mod sh {
                 return Ok(());
             };
             let paths = hdrop_paths(o.ok()?)?;
-            if super::is_bin(&to) {
+            let (to, bin) = match to {
+                DropAt::File(target) => {
+                    if paths.is_empty() {
+                        self.notify_drop(&o, pt, DROPEFFECT_NONE);
+                    } else {
+                        open_with_files(HWND(self.main as *mut c_void), &target, &paths);
+                        let eff = DROPEFFECT(DROPEFFECT_LINK.0 & allowed.0);
+                        unsafe { *e = eff };
+                        self.notify_drop(&o, pt, eff);
+                    }
+                    return Ok(());
+                }
+                DropAt::Bin(p) => (p, true),
+                DropAt::Folder(p) => (p, false),
+            };
+            if bin {
                 // onto the Recycle Bin icon: into the bin, undoable, like Explorer
-                unsafe { *e = DROPEFFECT_MOVE };
+                if paths.is_empty() || allowed.0 & DROPEFFECT_MOVE.0 == 0 {
+                    self.notify_drop(&o, pt, DROPEFFECT_NONE);
+                    return Ok(());
+                }
                 self.notify_drop(&o, pt, DROPEFFECT_MOVE);
-                let _ = fileop(self.main as *mut c_void, Op::Delete, &paths, &to);
+                if super::undo::delete_to_bin(self.main as *mut c_void, &paths, &to) {
+                    unsafe { *e = DROPEFFECT_MOVE }; // the source hears "moved" only when it was
+                }
                 unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), super::WM_APP, WPARAM(0), LPARAM(0)); }
                 return Ok(());
             }
@@ -2508,32 +1745,73 @@ mod sh {
                 unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), super::WM_APP, WPARAM(0), LPARAM(0)); }
                 return if failed == 0 { Ok(()) } else { Err(E_FAIL.into()) };
             }
-            let copy = copies(k, paths.first(), &to);
+            if super::drop_effect::shortcut(k.0, allowed.0) == DROPEFFECT_LINK.0 {
+                if paths.is_empty() {
+                    self.notify_drop(&o, pt, DROPEFFECT_NONE);
+                    return Ok(());
+                }
+                let mut made = false;
+                for p in &paths {
+                    match create_shortcut(p, &to) {
+                        Ok(_) => made = true,
+                        Err(e) => super::warn(self.main as *mut c_void, &e),
+                    }
+                }
+                if made {
+                    unsafe { *e = DROPEFFECT_LINK };
+                    self.notify_drop(&o, pt, DROPEFFECT_LINK);
+                    unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), super::WM_APP, WPARAM(0), LPARAM(0)); }
+                } else {
+                    self.notify_drop(&o, pt, DROPEFFECT_NONE);
+                }
+                return Ok(());
+            }
+            let eff = transfer(k, allowed, &paths, &to);
+            let copy = eff == DROPEFFECT_COPY;
             let paths = to_do(paths, &to, copy);
-            if paths.is_empty() {
+            if paths.is_empty() || eff == DROPEFFECT_NONE {
                 unsafe { *e = DROPEFFECT_NONE };
                 self.notify_drop(&o, pt, DROPEFFECT_NONE);
                 return Ok(());
             }
-            let eff = if copy { DROPEFFECT_COPY } else { DROPEFFECT_MOVE };
-            unsafe { *e = eff };
             self.notify_drop(&o, pt, eff);
-            let _ = fileop(self.main as *mut c_void, if copy { Op::Copy } else { Op::Move }, &paths, &to);
+            if super::undo::shell_paste(self.main as *mut c_void, !copy, &paths, &to) {
+                unsafe { *e = eff }; // the source hears what was done only when it was
+            }
             unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), super::WM_APP, WPARAM(0), LPARAM(0)); }
             Ok(())
         }
     }
 
+    /// Creates a `.lnk` shortcut to `src` in folder `dest` and returns the file it made (#1017).
+    pub fn create_shortcut(src: &Path, dest: &Path) -> std::result::Result<PathBuf, String> {
+        let name = src.file_name().ok_or_else(|| "no file name".to_string())?.to_string_lossy();
+        let lnk = super::jobs::free_name(dest, &format!("{name} - Shortcut.lnk"), false);
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+        let src_w = wide(src);
+        let dir_w = src.parent().map(wide);
+        let lnk_w = wide(&lnk);
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(|e| e.message())?;
+            link.SetPath(PCWSTR(src_w.as_ptr())).map_err(|e| e.message())?;
+            if let Some(d) = dir_w.as_ref() {
+                let _ = link.SetWorkingDirectory(PCWSTR(d.as_ptr()));
+            }
+            link.cast::<IPersistFile>().map_err(|e| e.message())?.Save(PCWSTR(lnk_w.as_ptr()), true).map_err(|e| e.message())?;
+        }
+        Ok(lnk)
+    }
+
     pub fn register_drop(list: *mut c_void, main: isize) -> Result<()> {
         let helper = unsafe { CoCreateInstance::<_, IDropTargetHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() };
-        let t: IDropTarget = DropT { main, own: list as isize, dragged: Default::default(), lit: std::cell::Cell::new(-1), helper }.into();
+        let t: IDropTarget = DropT { main, own: list as isize, dragged: Default::default(), pin: Default::default(), pin_ok: Default::default(), lit: std::cell::Cell::new(-1), helper }.into();
         unsafe { RegisterDragDrop(HWND(list), &t) }
     }
 
     /// Files dropped onto a tab go into that tab's folder; held over another tab for a moment, that tab opens, so they
     /// can be dropped into its list (or a second window's) instead.
     #[implement(IDropTarget)]
-    struct TabDrop { main: isize, chrome: isize, first: std::cell::RefCell<Option<PathBuf>> }
+    struct TabDrop { main: isize, chrome: isize, dragged: RefCell<Vec<PathBuf>> }
 
     thread_local! { static OVER: std::cell::Cell<Option<(usize, std::time::Instant)>> = const { std::cell::Cell::new(None) }; }
 
@@ -2545,12 +1823,12 @@ mod sh {
                 windows_sys::Win32::Graphics::Gdi::ScreenToClient(self.chrome as _, &mut p);
                 super::ui::tab_at(self.chrome as _, p.x, p.y)?
             };
-            let dir = super::ST.with(|c| c.try_borrow().ok().and_then(|s| s.tabs.get(i).cloned()))?;
+            let dir = super::ST.with(|c| c.try_borrow().ok().and_then(|s| s.tabs.get(i).map(|t| t.dir.clone())))?;
             dir.is_dir().then_some((i, dir))
         }
 
-        fn over(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL) -> DROPEFFECT {
-            let Some((i, _)) = self.target(pt) else {
+        fn over(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, allowed: DROPEFFECT) -> DROPEFFECT {
+            let Some((i, to)) = self.target(pt) else {
                 OVER.set(None);
                 return DROPEFFECT_NONE;
             };
@@ -2565,36 +1843,54 @@ mod sh {
                 }
                 _ => OVER.set(Some((i, std::time::Instant::now()))),
             }
-            if copies(k, self.first.borrow().as_ref(), &self.target(pt).map(|t| t.1).unwrap_or_default()) { DROPEFFECT_COPY } else { DROPEFFECT_MOVE }
+            let link = DROPEFFECT(super::drop_effect::shortcut(k.0, allowed.0));
+            if link != DROPEFFECT_NONE { link } else { transfer(k, allowed, &self.dragged.borrow(), &to) }
         }
     }
 
     impl IDropTarget_Impl for TabDrop_Impl {
         fn DragEnter(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
-            *self.first.borrow_mut() = o.ok().ok().and_then(|o| hdrop_paths(o).ok()).and_then(|v| v.into_iter().next());
-            unsafe { *e = self.over(k, pt) };
+            *self.dragged.borrow_mut() = o.ok().and_then(hdrop_paths).unwrap_or_default();
+            unsafe { *e = self.over(k, pt, *e) };
             Ok(())
         }
-        fn DragOver(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> { unsafe { *e = self.over(k, pt) }; Ok(()) }
+        fn DragOver(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> { unsafe { *e = self.over(k, pt, *e) }; Ok(()) }
         fn DragLeave(&self) -> Result<()> { OVER.set(None); Ok(()) }
         fn Drop(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
             OVER.set(None);
+            let allowed = unsafe { *e };
             unsafe { *e = DROPEFFECT_NONE };
             let Some((_, to)) = self.target(pt) else { return Ok(()) };
             let paths = hdrop_paths(o.ok()?)?;
-            // like the list: same drive moves, other drive copies, Ctrl forces copy; a folder never goes into itself
-            let copy = copies(k, paths.first(), &to);
+            if super::drop_effect::shortcut(k.0, allowed.0) == DROPEFFECT_LINK.0 {
+                let mut made = false;
+                for p in &paths {
+                    match create_shortcut(p, &to) {
+                        Ok(_) => made = true,
+                        Err(e) => super::warn(self.main as *mut c_void, &e),
+                    }
+                }
+                if made {
+                    unsafe { *e = DROPEFFECT_LINK };
+                    unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), super::WM_APP, WPARAM(0), LPARAM(0)); }
+                }
+                return Ok(());
+            }
+            // a folder never goes into itself
+            let eff = transfer(k, allowed, &paths, &to);
+            let copy = eff == DROPEFFECT_COPY;
             let paths: Vec<PathBuf> = to_do(paths, &to, copy).into_iter().filter(|p| !to.starts_with(p)).collect();
-            if paths.is_empty() { return Ok(()); }
-            unsafe { *e = if copy { DROPEFFECT_COPY } else { DROPEFFECT_MOVE } };
-            let _ = fileop(self.main as *mut c_void, if copy { Op::Copy } else { Op::Move }, &paths, &to);
+            if paths.is_empty() || eff == DROPEFFECT_NONE { return Ok(()); }
+            if super::undo::shell_paste(self.main as *mut c_void, !copy, &paths, &to) {
+                unsafe { *e = eff };
+            }
             unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), WM_APP, WPARAM(0), LPARAM(0)); }
             Ok(())
         }
     }
 
     pub fn register_tab_drop(chrome: *mut c_void, main: isize) -> Result<()> {
-        let t: IDropTarget = TabDrop { main, chrome: chrome as isize, first: Default::default() }.into();
+        let t: IDropTarget = TabDrop { main, chrome: chrome as isize, dragged: Default::default() }.into();
         unsafe { RegisterDragDrop(HWND(chrome), &t) }
     }
 
@@ -2603,16 +1899,204 @@ mod sh {
         use std::path::PathBuf;
 
         #[test]
+        fn dropped_files_become_quoted_arguments() {
+            let paths = [PathBuf::from(r"C:\a b\one.txt"), PathBuf::from(r"D:\two.txt")];
+            assert_eq!(super::drop_args(&paths), r#""C:\a b\one.txt" "D:\two.txt""#);
+        }
+
+        #[test]
+        fn alt_drop_creates_a_shortcut_with_a_free_name() {
+            use windows::{core::{PCWSTR, Interface}, Win32::{System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoInitializeEx, IPersistFile, COINIT_APARTMENTTHREADED, STGM_READ}, UI::Shell::{IShellLinkW, ShellLink}}};
+            use std::ptr;
+            let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let base = std::env::temp_dir().join(format!("rx-shortcut-{}", std::process::id()));
+            let (dest, src) = (base.join("dest"), base.join("src dir"));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::create_dir_all(&src).unwrap();
+            let file = src.join("a file.txt");
+            std::fs::write(&file, "x").unwrap();
+            let a = super::create_shortcut(&file, &dest).unwrap();
+            assert_eq!(a.file_name().unwrap(), "a file.txt - Shortcut.lnk");
+            let b = super::create_shortcut(&file, &dest).unwrap();
+            assert_eq!(b.file_name().unwrap(), "a file.txt - Shortcut (2).lnk");
+            unsafe {
+                let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                l.cast::<IPersistFile>().unwrap().Load(PCWSTR(super::wide(&a).as_ptr()), STGM_READ).unwrap();
+                let mut buf = [0u16; 1024];
+                l.GetPath(&mut buf, ptr::null_mut(), 0).unwrap();
+                let n = buf.iter().position(|&c| c == 0).unwrap();
+                // GetPath can return the 8.3 short form (RUNNER~1), so compare resolved paths.
+                let got = std::fs::canonicalize(String::from_utf16_lossy(&buf[..n])).unwrap();
+                let want = std::fs::canonicalize(&file).unwrap();
+                assert_eq!(got, want);
+            }
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
         fn a_drop_that_changes_nothing_is_skipped() {
             let p = |s: &str| PathBuf::from(s);
             let to = p(r"C:\a");
+            assert!(super::to_do(vec![p(r"C:\a")], &p(r"C:\a\child"), true).is_empty());
             let list = || vec![p(r"C:\a"), p(r"C:\a\x.txt"), p(r"C:\b\y.txt")];
             assert_eq!(super::to_do(list(), &to, false), [p(r"C:\b\y.txt")]);
             assert_eq!(super::to_do(list(), &to, true), [p(r"C:\a\x.txt"), p(r"C:\b\y.txt")]); // Ctrl: a copy next to it
         }
+
+        #[test]
+        fn ctrl_copies_and_shift_moves_like_explorer() {
+            let (c, d) = (PathBuf::from(r"C:\a\x.txt"), PathBuf::from(r"D:\b"));
+            let any = super::DROPEFFECT(super::DROPEFFECT_COPY.0 | super::DROPEFFECT_MOVE.0);
+            let effect = |keys, to: &PathBuf| super::transfer(super::MODIFIERKEYS_FLAGS(keys), any, std::slice::from_ref(&c), to);
+            let copies = |keys, to: &PathBuf| effect(keys, to) == super::DROPEFFECT_COPY;
+            assert!(copies(0, &d)); // another drive copies
+            assert!(!copies(0, &PathBuf::from(r"C:\b"))); // the same drive moves
+            assert!(copies(8, &PathBuf::from(r"C:\b"))); // Ctrl
+            assert!(!copies(4, &d)); // Shift
+            assert!(effect(12, &d) == super::DROPEFFECT_NONE); // both ask for a shortcut: never a transfer
+        }
+
+        #[test]
+        fn paste_data_object_transfers_virtual_rdp_files() {
+            use windows::{core::*, Win32::{Foundation::*, System::{Com::*, DataExchange::RegisterClipboardFormatW, Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock}, Ole::*}, UI::Shell::*}};
+
+            #[implement(IDataObject)]
+            struct VirtualFiles {
+                cf_desc: u16,
+                cf_contents: u16,
+                cf_effect: u16,
+                items: Vec<(String, bool, Vec<u8>)>,
+            }
+
+            impl IDataObject_Impl for VirtualFiles_Impl {
+                fn GetData(&self, f: *const FORMATETC) -> Result<STGMEDIUM> {
+                    unsafe {
+                        let f = &*f;
+                        if f.cfFormat == self.cf_desc && (f.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
+                            let header = size_of::<u32>();
+                            let elem = size_of::<FILEDESCRIPTORW>();
+                            let hg = GlobalAlloc(GMEM_MOVEABLE, header + elem * self.items.len())?;
+                            let base = GlobalLock(hg) as *mut u8;
+                            std::ptr::write_unaligned(base as *mut u32, self.items.len() as u32);
+                            for (i, (name, is_dir, data)) in self.items.iter().enumerate() {
+                                let mut fd: FILEDESCRIPTORW = std::mem::zeroed();
+                                fd.dwFlags = (FD_ATTRIBUTES.0 | FD_FILESIZE.0) as u32;
+                                fd.dwFileAttributes = if *is_dir { 0x10 } else { 0x80 };
+                                fd.nFileSizeLow = data.len() as u32;
+                                let mut buf = [0u16; 260];
+                                for (dst, src) in buf.iter_mut().zip(name.encode_utf16()) {
+                                    *dst = src;
+                                }
+                                fd.cFileName = buf;
+                                std::ptr::write_unaligned(base.add(header + i * elem) as *mut FILEDESCRIPTORW, fd);
+                            }
+                            let _ = GlobalUnlock(hg);
+                            return Ok(STGMEDIUM {
+                                tymed: TYMED_HGLOBAL.0 as u32,
+                                u: STGMEDIUM_0 { hGlobal: hg },
+                                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                            });
+                        }
+                        if f.cfFormat == self.cf_contents && (f.tymed & TYMED_ISTREAM.0 as u32) != 0 {
+                            let idx = usize::try_from(f.lindex).map_err(|_| Error::from(DV_E_LINDEX))?;
+                            let (_, _, data) = self.items.get(idx).ok_or_else(|| Error::from(DV_E_LINDEX))?;
+                            let stm = SHCreateMemStream(Some(data)).ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
+                            return Ok(STGMEDIUM {
+                                tymed: TYMED_ISTREAM.0 as u32,
+                                u: STGMEDIUM_0 { pstm: std::mem::ManuallyDrop::new(Some(stm)) },
+                                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                            });
+                        }
+                        if f.cfFormat == self.cf_effect && (f.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
+                            let hg = GlobalAlloc(GMEM_MOVEABLE, 4)?;
+                            *(GlobalLock(hg) as *mut u32) = DROPEFFECT_COPY.0;
+                            let _ = GlobalUnlock(hg);
+                            return Ok(STGMEDIUM {
+                                tymed: TYMED_HGLOBAL.0 as u32,
+                                u: STGMEDIUM_0 { hGlobal: hg },
+                                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                            });
+                        }
+                        Err(DV_E_FORMATETC.into())
+                    }
+                }
+                fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> Result<()> { Err(E_NOTIMPL.into()) }
+                fn QueryGetData(&self, f: *const FORMATETC) -> HRESULT {
+                    unsafe {
+                        let f = &*f;
+                        let ok = (f.cfFormat == self.cf_desc && (f.tymed & TYMED_HGLOBAL.0 as u32) != 0)
+                            || (f.cfFormat == self.cf_contents && (f.tymed & TYMED_ISTREAM.0 as u32) != 0 && (f.lindex == -1 || (f.lindex >= 0 && (f.lindex as usize) < self.items.len())))
+                            || (f.cfFormat == self.cf_effect && (f.tymed & TYMED_HGLOBAL.0 as u32) != 0);
+                        if ok { S_OK } else { DV_E_FORMATETC }
+                    }
+                }
+                fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, out: *mut FORMATETC) -> HRESULT {
+                    unsafe { if !out.is_null() { (*out).ptd = std::ptr::null_mut(); } }
+                    DATA_S_SAMEFORMATETC
+                }
+                fn SetData(&self, _: *const FORMATETC, _: *const STGMEDIUM, _: BOOL) -> Result<()> { Ok(()) }
+                fn EnumFormatEtc(&self, dir: u32) -> Result<IEnumFORMATETC> {
+                    if dir != DATADIR_GET.0 as u32 {
+                        return Err(E_NOTIMPL.into());
+                    }
+                    let fmts = [
+                        FORMATETC { cfFormat: self.cf_desc, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 },
+                        FORMATETC { cfFormat: self.cf_contents, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_ISTREAM.0 as u32 },
+                        FORMATETC { cfFormat: self.cf_effect, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 },
+                    ];
+                    unsafe { SHCreateStdEnumFmtEtc(&fmts) }
+                }
+                fn DAdvise(&self, _: *const FORMATETC, _: u32, _: Ref<'_, IAdviseSink>) -> Result<u32> { Err(OLE_E_ADVISENOTSUPPORTED.into()) }
+                fn DUnadvise(&self, _: u32) -> Result<()> { Err(OLE_E_ADVISENOTSUPPORTED.into()) }
+                fn EnumDAdvise(&self) -> Result<IEnumSTATDATA> { Err(OLE_E_ADVISENOTSUPPORTED.into()) }
+            }
+
+            unsafe { let _ = OleInitialize(None); }
+            let dir = std::env::temp_dir().join(format!("rust-explorer-rdp-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let data: IDataObject = unsafe {
+                VirtualFiles {
+                    cf_desc: RegisterClipboardFormatW(w!("FileGroupDescriptorW")) as u16,
+                    cf_contents: RegisterClipboardFormatW(w!("FileContents")) as u16,
+                    cf_effect: RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16,
+                    items: vec![
+                        ("hello.txt".into(), false, b"from rdp".to_vec()),
+                        ("sub".into(), true, vec![]),
+                        (r"sub\nested.txt".into(), false, b"nested payload".to_vec()),
+                    ],
+                }.into()
+            };
+
+            // Verify IFileOperation::CopyItems alone rejects virtual FileGroupDescriptorW data (reproduces #617)
+            let copy_items_hr = unsafe {
+                let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).unwrap();
+                let dest = super::item(&dir).unwrap();
+                fo.CopyItems(&data, &dest)
+            };
+            assert!(copy_items_hr.is_err(), "expected IFileOperation::CopyItems to reject virtual FileGroupDescriptorW data");
+
+            // Verify paste_data_object succeeds and materializes both files and subdirectories
+            super::paste_data_object(HWND::default(), &data, &dir).expect("paste_data_object should transfer virtual files");
+            assert_eq!(std::fs::read(dir.join("hello.txt")).unwrap(), b"from rdp");
+            assert_eq!(std::fs::read(dir.join("sub").join("nested.txt")).unwrap(), b"nested payload");
+
+            // Verify non-file virtual data objects (e.g. plain text / URLs) are not pasted as files
+            let empty_data: IDataObject = VirtualFiles {
+                cf_desc: 0,
+                cf_contents: 0,
+                cf_effect: 0,
+                items: vec![],
+            }.into();
+            assert!(!super::has_virtual_files(&empty_data));
+            assert!(super::paste_data_object(HWND::default(), &empty_data, &dir).is_err());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
-
 
 /// The desktop's own logic: icons stay where the user puts them (positions saved per name), dropping one onto a folder
 /// icon moves it into the folder, and a host window for Wallpaper Engine (it draws behind the icons).
@@ -2659,25 +2143,51 @@ mod desk {
         (-vx + desk_sides().0, -vy + desk_top())
     }
 
+    /// How far right of its cell an icon-view item's position lies: the list view puts the item's icon, not its cell, where
+    /// it is told, and centres the cell on the icon. Without this the cells of the primary's first column start left of
+    /// the monitor, and the tile and the label are drawn on the monitor next to it.
+    pub(super) fn cell_inset(cell_w: i32, icon_w: i32) -> i32 { ((cell_w - icon_w) / 2).max(0) }
+
+    fn inset(list: HWND) -> i32 {
+        let cell_w = (put(list, LVM_GETITEMSPACING, 0, 0) as u32 & 0xFFFF) as i32;
+        let il = put(list, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0);
+        let (mut iw, mut ih) = (0, 0);
+        // no image list yet: the list view sizes its icons like the system does
+        if il == 0 || unsafe { ImageList_GetIconSize(il as _, &mut iw, &mut ih) } == 0 { iw = unsafe { GetSystemMetrics(SM_CXICON) }; }
+        cell_inset(cell_w, iw)
+    }
+
+    /// The cell an item is on, relative to the primary monitor's icon area.
     fn pos(list: HWND, i: usize) -> (i32, i32) {
         let mut p = POINT { x: 0, y: 0 };
         put(list, LVM_GETITEMPOSITION, i, &mut p as *mut _ as isize);
         let o = origin();
-        (p.x - o.0, p.y - o.1)
+        (p.x - o.0 - inset(list), p.y - o.1)
     }
 
     fn set_pos(list: HWND, i: usize, (x, y): (i32, i32)) {
         let o = origin();
-        let p = POINT { x: x + o.0, y: y + o.1 };
+        let p = POINT { x: x + o.0 + inset(list), y: y + o.1 };
         put(list, LVM_SETITEMPOSITION32, i, &p as *const _ as isize);
     }
 
-    /// Writes every icon's position (after a move or a fresh layout).
+    pub fn snapshot(list: HWND) -> (String, Vec<String>) {
+        let names = names();
+        if names.is_empty() || put(list, LVM_GETITEMCOUNT, 0, 0) as usize != names.len() { return (String::new(), Vec::new()); }
+        let lines: String = names.iter().enumerate().map(|(i, n)| { let (x, y) = pos(list, i); format!("{x}\t{y}\t{n}\n") }).collect();
+        (lines, names)
+    }
+
     pub fn save(list: HWND) {
-        let lines: String = names().iter().enumerate().map(|(i, n)| { let (x, y) = pos(list, i); format!("{x}\t{y}\t{n}\n") }).collect();
-        let f = pos_file();
-        let _ = fs::create_dir_all(f.parent().unwrap_or(&f));
-        let _ = fs::write(f, lines);
+        let (text, _) = snapshot(list);
+        if !text.is_empty() { layouts::persist(list, &text); }
+    }
+
+    // Like relayout, do not pin a temporary fit while a monitor is unavailable.
+    pub fn temporary_fit(list: HWND, names: &[String]) -> bool {
+        let (g, old) = (Grid::of(list), saved());
+        let mut taken = HashSet::new();
+        names.iter().filter_map(|n| old.get(n)).any(|&p| g.cell(p).is_none_or(|c| !taken.insert(c)))
     }
 
     /// The work area of the monitor at `m`; both in desktop window coordinates, (vx, vy) = the virtual screen's corner.
@@ -2739,6 +2249,7 @@ mod desk {
 
     /// Fills the (non-virtual) desktop list with `n` rows and puts every icon on its saved cell, new ones on free cells.
     pub fn fill(list: HWND, n: usize) {
+        layouts::on_first_fill(list);
         for i in 0..n {
             let mut it: LVITEMW = unsafe { std::mem::zeroed() };
             it.mask = LVIF_TEXT | LVIF_IMAGE;
@@ -2782,51 +2293,23 @@ mod desk {
     /// Moves icons that OLE cannot drag: waits for the button, then places them.
     pub fn drag_icon(h: HWND, list: HWND) {
         let first = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-        let sys_idx = ST.with_borrow_mut(|st| {
-            let dir = st.dir.clone();
-            let r = st.rows.get_mut(usize::try_from(first).ok()?)?;
-            if r.icon < 0 { r.icon = icon_of(&dir.join(&r.name), r.dir); }
-            Some(r.icon)
-        }).unwrap_or(-1);
-        let mut dropped = false;
-        let mut quit: Option<usize> = None;
+        let sys_idx = usize::try_from(first).map_or(-1, row_icon);
         unsafe {
             SetCapture(h as _);
             let mut m: MSG = std::mem::zeroed();
-            while GetCapture() == h as _ {
-                let r = GetMessageW(&mut m, 0 as _, 0, 0);
-                if r <= 0 {
-                    if r == 0 {
-                        quit = Some(m.wParam);
-                    }
-                    break;
-                }
-                if m.message == WM_LBUTTONUP {
-                    dropped = true;
-                    break;
-                }
+            while std::ptr::eq(GetCapture(), h) && GetMessageW(&mut m, 0 as _, 0, 0) > 0 {
+                if m.message == WM_LBUTTONUP { break; }
                 if m.message == WM_MOUSEMOVE && sys_idx >= 0 {
                     let mut pt: POINT = std::mem::zeroed();
-                    GetCursorPos(&mut pt);
-                    ScreenToClient(list, &mut pt);
+                    GetCursorPos(&mut pt); ScreenToClient(list, &mut pt);
                     desk_alpha::set_drag_ghost(list, Some((sys_idx, pt.x, pt.y)));
                 }
-                TranslateMessage(&m);
                 DispatchMessageW(&m);
             }
-            if GetCapture() == h as _ {
-                ReleaseCapture();
-            }
+            ReleaseCapture();
             desk_alpha::set_drag_ghost(list, None);
         }
-        if dropped {
-            drag_end(h, list);
-        } else {
-            DRAG_FROM.set(None);
-        }
-        if let Some(code) = quit {
-            unsafe { PostQuitMessage(code as i32) };
-        }
+        drag_end(h, list);
     }
     pub fn dragging() -> bool { DRAG_FROM.get().is_some() }
     /// Called by the drop target: the drag ended on the desktop itself at screen point `at`.
@@ -2854,16 +2337,41 @@ mod desk {
             if i < 0 { break; }
             sel.push(i as usize);
         }
-        // onto a folder icon
+        // onto a folder icon or a file icon
         let mut ht: LVHITTESTINFO = unsafe { std::mem::zeroed() };
         ht.pt = pt;
         let tgt = put(list, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
+        if winrust_common::shortcuts::current_mods() & winrust_common::shortcuts::MOD_ALT != 0 && !paths.is_empty() {
+            // Alt+drag: a shortcut in the folder icon under the pointer, or in the desktop folder itself (#1017)
+            let to = if tgt >= 0 && !sel.contains(&(tgt as usize)) {
+                ST.with_borrow(|st| st.rows.get(tgt as usize).filter(|r| r.dir).map(|r| st.dir.join(&r.name)))
+            } else {
+                (tgt < 0).then(|| ST.with_borrow(|st| st.dir.clone()))
+            };
+            if let Some(to) = to.filter(|d| d.is_dir()) {
+                let mut made = false;
+                for p in &paths {
+                    match sh::create_shortcut(p, &to) {
+                        Ok(_) => made = true,
+                        Err(e) => warn(h, &e),
+                    }
+                }
+                if made {
+                    unsafe { PostMessageW(h, WM_APP, 0, 0) };
+                    return true;
+                }
+            }
+        }
         if tgt >= 0 && !sel.contains(&(tgt as usize)) {
-            let target = ST.with_borrow(|st| st.rows.get(tgt as usize).filter(|r| r.dir || r.name == BIN).map(|r| st.dir.join(&r.name)));
-            if let Some(t) = target.filter(|_| !paths.is_empty()) {
-                let op = if is_bin(&t) { sh::Op::Delete } else { sh::Op::Move }; // onto the Recycle Bin icon: into the bin
-                let _ = sh::fileop(h as _, op, &paths, &t);
+            let target = ST.with_borrow(|st| st.rows.get(tgt as usize).filter(|r| !r.hdr).map(|r| (st.dir.join(&r.name), r.dir)));
+            if let Some((t, is_dir)) = target.filter(|_| !paths.is_empty()) {
                 let _ = dir;
+                if is_bin(&t) { delete_in_background(h, &paths); } // onto the Recycle Bin icon: into the bin
+                else if is_dir { move_to(h, &paths, &t); }
+                else {
+                    sh::open_with_files(windows::Win32::Foundation::HWND(h), &t, &paths); // onto a file: run it with the dropped files
+                    return true;
+                }
                 unsafe { PostMessageW(h, WM_APP, 0, 0) }; // reload: the moved icons are gone from here
                 return true;
             }
@@ -2980,7 +2488,7 @@ mod desk {
         if row < 0 {
             bg_menu(h, Some(at));
         } else if ST.with_borrow(|st| st.rows.get(row as usize).is_some_and(|r| r.name == BIN)) {
-            let _ = sh::show(h, &[BIN.into()], &[], Some(at));
+            let _ = sh::show(h, &[BIN.into()], &[], Some(at), false);
         } else {
             if put(list, LVM_GETITEMSTATE, row as usize, LVIS_SELECTED as isize) == 0 {
                 let mut item = LVITEMW { stateMask: LVIS_SELECTED | LVIS_FOCUSED, ..Default::default() };
@@ -2995,6 +2503,12 @@ mod desk {
 
     /// WorkerW without a wallpaper in it shows the picture wallpaper, like the desktop behind it.
     pub unsafe extern "system" fn workerw_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        // the arrow over the desktop: neither this window nor a live wallpaper's window in it (Wallpaper Engine's) has a
+        // cursor of its own, so the one left from the logon (the hourglass) stayed there for good
+        if m == WM_SETCURSOR && (lp & 0xffff) as u32 == HTCLIENT {
+            SetCursor(LoadCursorW(ptr::null_mut(), IDC_ARROW));
+            return 1;
+        }
         if m == WM_ERASEBKGND {
             let (bmp, cw, ch) = WALL.get();
             if bmp != 0 { wall::paint(wp as _, bmp, cw, ch); } else { let mut r: RECT = std::mem::zeroed(); GetClientRect(h, &mut r); FillRect(wp as _, &r, windows_sys::Win32::Graphics::Gdi::GetSysColorBrush(1) as _); }
@@ -3033,57 +2547,19 @@ mod desk {
                 taken.insert(want);
             }
         }
-    }
-}
 
-/// Trace of the icon drags (%TEMP%\rx-drag.log), to find out where one stops working. Cheap: a few lines per drag.
-fn drag_log(s: &str) {
-    use std::io::Write;
-    let p = std::env::temp_dir().join("rx-drag.log");
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) { let _ = writeln!(f, "{s}"); }
-}
-
-/// Ctrl+Backspace in an edit box (it arrives as WM_CHAR 0x7F): deletes back to the start of the previous word.
-unsafe fn delete_word(h: HWND) {
-    unsafe {
-        let (mut a, mut b) = (0u32, 0u32);
-        SendMessageW(h, EM_GETSEL, &mut a as *mut u32 as usize, &mut b as *mut u32 as isize);
-        if a == b {
-            let n = GetWindowTextLengthW(h) as usize;
-            let mut buf = vec![0u16; n + 1];
-            GetWindowTextW(h, buf.as_mut_ptr(), n as i32 + 1);
-            let mut i = a as usize;
-            while i > 0 && buf[i - 1] == b' ' as u16 { i -= 1; }
-            while i > 0 && buf[i - 1] != b' ' as u16 { i -= 1; }
-            SendMessageW(h, EM_SETSEL, i, a as isize);
+        #[test]
+        fn first_column_tiles_stay_on_the_primary() {
+            // a monitor left of the primary: the primary's icon area starts at list x 1920, and nothing clips at that edge
+            let left = 1920;
+            for (icon, cell) in [(32, 76), (40, 76), (48, 78), (64, 92), (72, 117), (96, 156)] {
+                // the list view puts the icon where it is told and centres the tile on it
+                let cx = left + super::cell_inset(cell, icon) + icon / 2;
+                let (tile, ..) = crate::desk_alpha::compute_tile_rect(cx, 100, icon, cell, 98, 20, 6, 5, 6, 10_000, 10_000);
+                assert!(tile.left >= left, "{icon}px icon in a {cell}px cell: tile starts at {}, left of {left}", tile.left);
+                assert!(tile.right <= left + cell, "{icon}px icon in a {cell}px cell: tile ends past its cell");
+            }
         }
-        SendMessageW(h, EM_REPLACESEL, 1, w("").as_ptr() as isize);
-    }
-}
-
-/// Rename box subclass: Ctrl+Backspace plus layered-desktop refresh while typing.
-unsafe extern "system" fn label_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        if m == WM_CHAR && wp == 0x7F {
-            delete_word(h);
-            if desk() { desk_alpha::request_render(ST.with_borrow(|st| st.list)); }
-            return 0;
-        }
-        let r = CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(LABEL_OLD.load(std::sync::atomic::Ordering::Relaxed)), h, m, wp, lp);
-        if desk() && matches!(m, WM_CHAR | WM_KEYDOWN | WM_KEYUP | WM_PASTE | WM_CUT) { desk_alpha::request_render(ST.with_borrow(|st| st.list)); }
-        r
-    }
-}
-
-/// Address bar subclass: Enter / Esc go to the main window, everything else is the normal edit control.
-unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        if matches!(wp, 13 | 27) && matches!(m, WM_KEYDOWN | WM_CHAR) {
-            if m == WM_KEYDOWN { PostMessageW(GetAncestor(h, GA_ROOT), WM_GO, wp, 0); }
-            return 0; // WM_CHAR swallowed so there is no beep
-        }
-        if m == WM_CHAR && wp == 0x7F { delete_word(h); return 0; }
-        CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(EDIT_OLD.load(std::sync::atomic::Ordering::Relaxed)), h, m, wp, lp)
     }
 }
 
@@ -3093,92 +2569,34 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             if wp != h as usize { ui::nav_refresh_pins(); }
             return 0;
         }
-        if !desk() && m == WM_ACTIVATE && (wp & 0xffff) != WA_INACTIVE as usize {
-            ui::nav_refresh_pins();
+        if !desk() && m == WM_ACTIVATE {
+            if (wp & 0xffff) != WA_INACTIVE as usize { ui::nav_refresh_pins(); } else { ui::dismiss_tip(); }
         }
         let style_changed = m == winrust_common::style::msg();
         let windows_changed = (m == WM_THEMECHANGED || (m == WM_SETTINGCHANGE && wp == 0))
             && winrust_common::style::refresh_windows_look();
         if style_changed || windows_changed {
-            // the topbar switched the WinRust style: take it now (the desktop's list keeps its see-through colours)
+            // the topbar switched the WinRust style or UI font: take it now (the desktop's list keeps its see-through colours)
             if style_changed { winrust_common::style::reload(); }
-            if desk() { InvalidateRect(h, ptr::null(), 1); } else { ui::restyle(h); }
+            if desk() {
+                desk_alpha::clear_label_cache();
+                let list = ST.with_borrow(|st| st.list);
+                if !list.is_null() {
+                    InvalidateRect(list, ptr::null(), 1);
+                }
+                InvalidateRect(h, ptr::null(), 1);
+            } else {
+                ui::restyle(h);
+                winrust_common::icons::apply(h, 1);
+            }
+            return 0;
+        }
+        if m == winrust_common::shortcuts::msg() {
+            winrust_common::shortcuts::reload();
             return 0;
         }
         match m {
-            WM_CREATE => {
-                ui::set_dpi(GetDpiForWindow(h));
-                let inst = GetModuleHandleW(ptr::null());
-                // desktop mode has no tab bar / address bar: the null handles are harmless to every SendMessage below
-                let (mut tab, mut edit) = (0 as HWND, 0 as HWND);
-                if !desk() {
-                    ui::dark_title(h);
-                    // the chrome (tabs, toolbar, address pill) is one painted window; the address box is a real edit inside its pill
-                    tab = CreateWindowExW(0, w("RxChrome").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
-                    ui::nav_init(CreateWindowExW(0, w("RxNav").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h, 0 as _, inst, ptr::null()));
-                    edit = CreateWindowExW(0, w("EDIT").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 0, 0, 0, 0, tab, 0 as _, inst, ptr::null());
-                    EDIT_OLD.store(SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
-                }
-                let view = if desk() { LVS_ICON | WS_CLIPCHILDREN } else { LVS_REPORT };
-                let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | view | if desk() { 0 } else { LVS_OWNERDATA } | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
-                put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
-                let mut fi: SHFILEINFOW = std::mem::zeroed();
-                let il = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
-                put(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, il as isize);
-                if desk() {
-                    SetWindowTheme(list, w("Explorer").as_ptr(), ptr::null()); // modern translucent selection instead of classic solid blue
-                    apply_icon_size(list);
-                    // transparent background (the desktop paints it) and shadowed labels, readable on light wallpapers too
-                    let ex = LVS_EX_TRANSPARENTBKGND | 0x0080_0000; // LVS_EX_TRANSPARENTSHADOWTEXT
-                    put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as usize, ex as isize);
-                    for msg in [LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR] { put(list, msg, 0, CLR_NONE); }
-                    put(list, LVM_SETTEXTCOLOR, 0, 0x00FF_FFFF);
-                    desk_alpha::attach(list);
-                    reload_wall();
-                    // like explorer's desktop: wallpaper apps look for a SHELLDLL_DefView under Progman
-                    CreateWindowExW(0, w("SHELLDLL_DefView").as_ptr(), ptr::null(), WS_CHILD, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
-                    watch_desktop(h as isize);
-                    SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
-                } else {
-                    SetTimer(h, 11, 1500, None); // refresh_if_changed
-                    let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 64, 64);
-                    put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
-                    put(list, LVM_SETICONSPACING, 0, ((THUMB as isize + 34) << 16) | (THUMB as isize + 24));
-                    let _ = TX.set(sh::start_thumbs(h as isize));
-                    ST.with_borrow_mut(|st| st.himl = himl as isize);
-                    // the same columns, in the same order, as Explorer's details view
-                    col(list, 0, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"), ui::sc(360), false);
-                    col(list, 1, t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期"), ui::sc(160), false);
-                    col(list, 2, t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형"), ui::sc(140), false);
-                    col(list, 3, t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"), ui::sc(96), true);
-                    ui::style_browser_list(list, edit);
-                    if single_click() { put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize); }
-                    preview::attach(list);
-                }
-                ST.with_borrow_mut(|st| { st.list = list; st.tab = tab; st.edit = edit; st.tabs = vec![PathBuf::new()]; st.tab_views = vec![(None, 0)]; });
-                if !desk() { ui::place_edit(tab); }
-                let _ = sh::register_drop(list as _, h as isize);
-                if !desk() { let _ = sh::register_drop(ui::nav_window() as _, h as isize); } // drops onto the left pane's folders
-                if !desk() { let _ = sh::register_tab_drop(tab as _, h as isize); } // files dropped onto a tab go to its folder
-                if desk() && icons_hidden() { ShowWindow(list, SW_HIDE); }
-                // live wallpaper: the list is see-through (colour key), so over empty desktop OLE finds the wallpaper window under it,
-                // and walks up from there to the desktop window: it must accept the drop too
-                if desk() { let _ = sh::register_drop(h as _, h as isize); }
-                let (start, pick) = if desk() { (sh::desktop_dirs().into_iter().next().unwrap_or_default(), None) } else { window_target() };
-                load(h, start);
-                // the list is still 0x0 here, so scrolling to the row now is lost: select it once the window is shown and sized
-                if let Some(name) = pick { PostMessageW(h, WM_SELECT, Box::into_raw(Box::new(name)) as usize, 0); }
-                if desk() {
-                    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos};
-                    let mut dirs: Vec<PathBuf> = [&FOLDERID_Desktop, &FOLDERID_Downloads, &FOLDERID_Documents, &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos].iter().filter_map(|id| sh::known_dir(id)).collect();
-                    dirs.extend(pins::load(&[]));
-                    shellwin::register_resident(&dirs);
-                } else {
-                    shellwin::navigated(&cur_dir());
-                    shellwin::register(h as isize);
-                }
-                0
-            }
+            WM_CREATE => on_create(h),
             WM_DPICHANGED => {
                 let old = ui::sc(96) as isize;
                 let dpi = (wp & 0xFFFF) as isize;
@@ -3191,17 +2609,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     place_desk_list(list);
                     InvalidateRect(list, ptr::null(), 1);
                 } else {
-                    let widths = [0, 1, 2, 3].map(|i| put(list, LVM_GETCOLUMNWIDTH, i, 0));
-                    ui::restyle(h);
+                    ui::restyle(h); // re-measures the columns at the new DPI
                     let r = &*(lp as *const RECT);
                     SetWindowPos(h, ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                     let mut client = RECT::default();
                     GetClientRect(h, &mut client);
                     ui::layout_children(client.right, client.bottom);
-                    // Layout normally fills the Name column; across a DPI change, scale the user's actual widths instead.
-                    for (i, width) in widths.into_iter().enumerate() {
-                        put(list, LVM_SETCOLUMNWIDTH, i, (width * dpi + old / 2) / old);
-                    }
                 }
                 0
             }
@@ -3264,7 +2677,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_COPYDATA if !desk() => {
                 let c = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
                 if c.dwData != TAB_MAGIC || c.lpData.is_null() { return 0; }
-                let s: Vec<u16> = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize).chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+                let s: Vec<u16> = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize).as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
                 // later: a slow folder must not hold up the sender
                 PostMessageW(h, WM_TAB, Box::into_raw(Box::new(String::from_utf16_lossy(&s))) as usize, 0);
                 1
@@ -3276,42 +2689,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     load(h, dir);
                     if let Some(n) = name { select_row(&n); }
                     if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
-                    SetForegroundWindow(h);
+                    winrust_common::fg::force(h); // a plain SetForegroundWindow is refused when the asking app is not in front (#272)
                 }
                 0
             }
-            ui::WM_UI => {
-                match wp {
-                    1 => { let n = ST.with_borrow(|st| st.tabs.len()); if (lp as usize) < n { tab_select(h, lp as usize); } }
-                    2 => tab_close_at(h, lp as usize),
-                    3 => { tab_new(); load(h, cur_dir()); }
-                    4 => nav(h, true),
-                    5 => nav(h, false),
-                    6 => { if let Some(p) = up_target(&cur_dir()) { load(h, p) } }
-                    7 => { ui::nav_refresh(); reload(h) }
-                    8 => toggle_view(h),
-                    9 => search_focus(),
-                    10..=14 => {
-                        let (list, dir, paths) = selected();
-                        match wp {
-                            10 | 11 if !paths.is_empty() => match real_paths(&paths) { Ok(p) => { let _ = sh::clip_set(h, &p, wp == 10 && !in_zip()); } Err(e) => warn(h, &e) },
-                            12 if !this_pc(&dir) => { if paste(h, &dir) { reload(h); } }
-                            13 if !this_pc(&dir) && !in_zip() => {
-                                let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-                                if i >= 0 { SetFocus(list); put(list, LVM_EDITLABELW, i as usize, 0); }
-                            }
-                            14 if !paths.is_empty() && !in_zip() => { let _ = sh::fileop(h, sh::Op::Delete, &paths, &dir); reload(h); }
-                            _ => {}
-                        }
-                    }
-                    20 if ui::nav_path(lp as usize).is_some_and(|p| p.as_os_str() == ui::MAPDRIVE) => map_drive_dialog(h),
-                    20 => { if let Some(p) = ui::nav_path(lp as usize) { if is_bin(&p) { activate(h, p, true); } else { load(h, p); } } } // a folder in the left pane
-                    23 => bg_menu(h, None), // the folder menu: a long list leaves no empty spot to right-click (#320)
-                    21 => { if let Some(p) = ui::crumb_path(lp as usize) { load(h, p); } } // a part of the path in the address pill
-                    _ => {}
-                }
-                0
-            }
+            ui::WM_UI => on_ui(h, wp, lp),
             // WM_DEVICECHANGE: a drive came or went (device tree changed, arrival, removal): debounce so bus resets don't stall (#186)
             0x0219 if !desk() && matches!(wp, 0x0007 | 0x8000 | 0x8004) => { SetTimer(h, 9, 400, None); 1 }
             WM_ERASEBKGND if desk() && desk::erase(wp as _, h) => 1,
@@ -3324,6 +2706,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_DRAWITEM | WM_MEASUREITEM if menu::message(h, m, lp) => 1,
             WM_INITMENUPOPUP => {
                 let result = sh::menu_msg(m, wp, lp);
+                sh::strip_system_zip(windows::Win32::UI::WindowsAndMessaging::HMENU(wp as _));
                 if menu::themed_shell_active() { menu::init_shell_popup(wp as HMENU); }
                 result.unwrap_or_else(|| DefWindowProcW(h, m, wp, lp))
             }
@@ -3332,274 +2715,28 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 .unwrap_or_else(|| DefWindowProcW(h, m, wp, lp)),
             WM_DRAWITEM | WM_MEASUREITEM => sh::menu_msg(m, wp, lp)
                 .unwrap_or_else(|| DefWindowProcW(h, m, wp, lp)),
-            WM_NOTIFY => {
-                let nm = &*(lp as *const NMHDR);
-                let list = ST.with_borrow(|st| st.list);
-                match nm.code {
-                    NM_CUSTOMDRAW if nm.hwndFrom == list && !desk() => return ui::list_draw(lp), // the rows are painted by hand
-                    LVN_ITEMCHANGED | LVN_ODSTATECHANGED => { ui::status_dirty(h); if desk() { desk_alpha::request_render(list); } }
-                    // typing a letter jumps to the next row that starts with it (#81): a virtual list asks us to search
-                    LVN_ODFINDITEMW if nm.hwndFrom == list => {
-                        let f = &*(lp as *const NMLVFINDITEMW);
-                        if f.lvfi.flags & (LVFI_STRING | LVFI_PARTIAL) == 0 || f.lvfi.psz.is_null() { return -1; }
-                        let mut n = 0;
-                        while *f.lvfi.psz.add(n) != 0 { n += 1; }
-                        let q = String::from_utf16_lossy(std::slice::from_raw_parts(f.lvfi.psz, n)).to_lowercase();
-                        return ST.with_borrow(|st| {
-                            let len = st.rows.len();
-                            let start = usize::try_from(f.iStart).unwrap_or(0);
-                            let drives = this_pc(&st.dir) && !ui::searching();
-                            (0..len).map(|k| (start + k) % len).find(|&i| {
-                                let row = &st.rows[i];
-                                !row.hdr && (row.name.to_lowercase().starts_with(&q)
-                                    || (drives && ui::drive_text(&row.name, 0).to_lowercase().starts_with(&q)))
-                            }).map_or(-1, |i| i as isize)
-                        });
-                    }
-                    LVN_GETDISPINFOW => {
-                        let nm_hwnd = (*(lp as *const NMHDR)).hwndFrom;
-                        let it = &mut (*(lp as *mut NMLVDISPINFOW)).item;
-                        // a request that arrives while ST is borrowed is skipped; the list repaints later
-                        ST.with(|c| {
-                            let Ok(mut st) = c.try_borrow_mut() else { return };
-                            let is_primary = nm_hwnd == st.list;
-                            let State { dir, rows, thumbs, pane2, .. } = &mut *st;
-                            let (dir, rows): (&PathBuf, &mut Vec<Row>) = if is_primary {
-                                (&*dir, rows)
-                            } else if let Some(p2) = pane2.as_mut().filter(|p| p.list == nm_hwnd) {
-                                (&p2.dir, &mut p2.rows)
-                            } else {
-                                return;
-                            };
-                            let drives = this_pc(dir) && !ui::searching();
-                            let Some(i) = usize::try_from(it.iItem).ok() else { return };
-                            let Some(r) = rows.get_mut(i) else { return };
-                            if it.mask & LVIF_TEXT != 0 && it.cchTextMax > 0 {
-                                let s = if drives { ui::drive_text(&r.name, it.iSubItem) }
-                                    else if r.hdr { if it.iSubItem == 0 { r.name[1..].to_string() } else { String::new() } }
-                                    else { match it.iSubItem { 0 => shown_name(&r.name, desk()), 1 => date_text(r.time), 2 => type_text(&r.name, r.dir), _ if r.dir && r.size == 0 => String::new(), _ => size_text(r.size) } };
-                                let u: Vec<u16> = s.encode_utf16().take(it.cchTextMax as usize - 1).collect();
-                                ptr::copy_nonoverlapping(u.as_ptr(), it.pszText, u.len());
-                                *it.pszText.add(u.len()) = 0;
-                            }
-                            if r.hdr { if it.mask & LVIF_IMAGE != 0 { it.iImage = I_IMAGENONE; } return; }
-                            if it.mask & LVIF_IMAGE != 0 && *thumbs && !drives && is_primary {
-                                if r.thumb == -2 {
-                                    r.thumb = -1;
-                                    if let Some(tx) = TX.get() { let _ = tx.send((GEN.load(std::sync::atomic::Ordering::Relaxed), i, dir.join(&r.name))); }
-                                }
-                                it.iImage = if r.thumb >= 0 { r.thumb } else { I_IMAGENONE };
-                            } else if it.mask & LVIF_IMAGE != 0 {
-                                if r.icon < 0 { r.icon = icon_of(&dir.join(&r.name), r.dir); }
-                                it.iImage = if desk() { desktop_icon(r.icon) } else { r.icon };
-                            }
-                        });
-                    }
-                    NM_SETFOCUS if !desk() && ST.with_borrow(|st| st.pane2.as_ref().is_some_and(|p| p.list == nm.hwndFrom)) => {
-                        switch_pane(h);
-                    }
-                    LVN_ODFINDITEMW if nm.hwndFrom == list => {
-                        // typing a name in the list selects the matching row (#130); -1 = no match, the selection stays
-                        let f = &*(lp as *const NMLVFINDITEMW);
-                        if f.lvfi.flags & LVFI_STRING == 0 || f.lvfi.psz.is_null() { return -1; }
-                        let mut n = 0;
-                        while *f.lvfi.psz.add(n) != 0 { n += 1; }
-                        let typed = String::from_utf16_lossy(std::slice::from_raw_parts(f.lvfi.psz, n));
-                        let start = usize::try_from(f.iStart).unwrap_or(0);
-                        let hit = ST.with(|c| c.try_borrow().ok().and_then(|st| {
-                            find_row(st.rows.len(), start, &typed, |i| st.rows.get(i).filter(|r| !r.hdr).map(|r| shown_name(&r.name, desk())))
-                        }));
-                        return hit.map_or(-1, |i| i as LRESULT);
-                    }
-                    LVN_ITEMACTIVATE => {
-                        let a = &*(lp as *const NMITEMACTIVATE);
-                        // single-click mode: Ctrl / Shift clicks (2 | 4) only extend the selection
-                        if !desk() && a.uKeyFlags & 6 != 0 && single_click() { return 0; }
-                        let i = a.iItem;
-                        let hit = ST.with_borrow(|st| usize::try_from(i).ok().and_then(|i| st.rows.get(i)).filter(|r| !r.hdr).map(|r| (st.dir.join(&r.name), r.dir)));
-                        if let Some((p, is_dir)) = hit { activate(h, p, is_dir); }
-                    }
-                    // a double click on empty space (a single one in single-click mode) goes up one folder, like QTTabBar
-                    // (#139); not on the desktop
-                    NM_CLICK | NM_DBLCLK if nm.hwndFrom == list && !desk() && (*(lp as *const NMITEMACTIVATE)).iItem < 0 && (nm.code == NM_CLICK) == single_click() => {
-                        PostMessageW(h, WM_NAV, 4, 0);
-                    }
-                    NM_RCLICK if nm.hwndFrom == list && !desk() => {
-                        if showing_drives() {
-                            let i = (*(lp as *const NMITEMACTIVATE)).iItem as isize;
-                            if let Some(drive) = drive_at(i) {
-                                let menu = CreatePopupMenu();
-                                menu::item(menu, 1, "\u{E838}", t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기"), false);
-                                menu::item(menu, 2, "\u{E946}", t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容"), false);
-                                match menu::track(h, menu) { 1 => load(h, drive), 2 => properties(&drive), _ => {} }
-                            } else { bg_menu(h, None); }
-                            return 1;
-                        }
-                        let (_, dir, paths) = selected();
-                        if !paths.is_empty() {
-                            let mut at = (*(lp as *const NMITEMACTIVATE)).ptAction;
-                            windows_sys::Win32::Graphics::Gdi::ClientToScreen(list, &mut at);
-                            item_menu(h, &dir, &paths, Some(at));
-                        } else { bg_menu(h, None); }
-                        return 1; // else WM_CONTEXTMENU opens a second menu (#262)
-                    }
-                    LVN_COLUMNCLICK => {
-                        if showing_drives() { return 0; } // volumes stay in drive-letter order
-                        let c = (*(lp as *const NMLISTVIEW)).iSubItem as usize;
-                        let asc = if SORT_COL.load(Relaxed) == c { !SORT_ASC.load(Relaxed) } else { true };
-                        SORT_COL.store(c, Relaxed);
-                        SORT_ASC.store(asc, Relaxed);
-                        let n = ST.with_borrow_mut(|st| {
-                            st.rows.retain(|r| !r.hdr);
-                            sort_rows(&mut st.rows, c, asc);
-                            add_headers(&mut st.rows);
-                            st.rows.iter_mut().for_each(|r| r.thumb = -2); // rows moved: thumbnails are asked for again
-                            st.rows.len()
-                        });
-                        reset_thumbs();
-                        put(list, LVM_REDRAWITEMS, 0, n as isize - 1);
-                        let hdr = put(list, LVM_GETHEADER, 0, 0) as HWND;
-                        if !hdr.is_null() { InvalidateRect(hdr, ptr::null(), 1); }
-                        ui::status_dirty(h);
-                    }
-                    LVN_BEGINDRAG => {
-                        let (_, _, paths) = selected();
-                        let paths = match real_paths(&paths) { Ok(p) => p, Err(e) => { warn(h, &e); return 0; } }; // out of a zip: real files first
-                        drag_log(&format!("BEGINDRAG desk={} selected={}", desk(), paths.len()));
-                        if desk() && paths.is_empty() { // only the Recycle Bin: no file for OLE (#261)
-                            let p = (*(lp as *const NMLISTVIEW)).ptAction;
-                            desk::drag_start((p.x, p.y));
-                            desk::drag_icon(h, list);
-                        }
-                        if !paths.is_empty() {
-                            if desk() { let p = (*(lp as *const NMLISTVIEW)).ptAction; desk::drag_start((p.x, p.y)); }
-                            let drag_bmp = if desk() {
-                                let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-                                let sys = ST.with_borrow_mut(|st| {
-                                    let dir = st.dir.clone();
-                                    let r = st.rows.get_mut(usize::try_from(i).ok()?)?;
-                                    if r.icon < 0 { r.icon = icon_of(&dir.join(&r.name), r.dir); }
-                                    Some(r.icon)
-                                }).unwrap_or(-1);
-                                let px = ui::sc((32 * desktop_scale() as i32 + 50) / 100).max(1);
-                                (sys >= 0).then(|| desk_icons::make_drag_hbitmap(sys, px, paths.len()))
-                            } else { None };
-                            let r = sh::drag(h, list as _, &paths, drag_bmp);
-                            drag_log(&format!("drag finished: {r:?}"));
-                            // dropped on the desktop itself: the icons were moved (or went into a folder icon), no reload needed
-                            let handled = desk() && desk::drag_end(h, list);
-                            drag_log(&format!("moved on the desktop: {handled}"));
-                            if !handled { reload(h); }
-                        }
-                    }
-                    LVN_KEYDOWN => {
-                        let vk = (*(lp as *const NMLVKEYDOWN)).wVKey as u32;
-                        let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
-                        let shift = GetKeyState(0x10) < 0; // VK_SHIFT
-                        if desk() && matches!(vk, 0x08 | 0x46 | 0x4D | 0x54 | 0x57 | 0x09 | 0x4C | 0x73) { return 0; } // browsing keys make no sense on the desktop
-                        let (list, dir, paths) = selected();
-                        match vk {
-                            0x08 => { if let Some(p) = up_target(&dir) { load(h, p); } return 0; }
-                            0x1B if jobs::busy() => { jobs::cancel(); return 0; } // Esc stops packing / unpacking
-                            0x2E if !paths.is_empty() && !in_zip() => { let _ = sh::fileop(h, if shift { sh::Op::Erase } else { sh::Op::Delete }, &paths, &dir); }
-                            // Space: a quick look. Pictures open in photoview, videos / text / anything else in its default app
-                            0x20 if !desk() => { if let Some(p) = paths.first().filter(|p| p.is_file()) { activate(h, p.clone(), false); } return 0; }
-                            0x71 if !this_pc(&dir) && !in_zip() => {
-                                let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-                                if i >= 0 { put(list, LVM_EDITLABELW, i as usize, 0); }
-                                return 0; // a reload would close the box
-                            }
-                            0x46 if ctrl => { search_focus(); return 0; } // Ctrl+F: address bar in search mode
-                            0x73 | 0x4C if vk == 0x73 || ctrl => { // F4 / Ctrl+L: address bar
-                                let edit = ST.with_borrow(|st| st.edit);
-                                ShowWindow(edit, SW_SHOW);
-                                SetFocus(edit);
-                                put(edit, EM_SETSEL, 0, -1);
-                                return 0;
-                            }
-                            0x5D if !desk() && !paths.is_empty() => item_menu(h, &dir, &paths, None),
-                            0x43 | 0x58 if ctrl && !paths.is_empty() => { // from a zip: real files in the temp folder, and only a copy (nothing can be cut out of an archive)
-                                match real_paths(&paths) { Ok(p) => { let _ = sh::clip_set(h, &p, vk == 0x58 && !in_zip()); } Err(e) => warn(h, &e) }
-                                return 0;
-                            }
-                            0x41 if ctrl => { // Ctrl+A: select all (state mask LVIS_SELECTED, item -1 = every row)
-                                let mut it: LVITEMW = std::mem::zeroed();
-                                it.stateMask = LVIS_SELECTED;
-                                it.state = LVIS_SELECTED;
-                                put(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize);
-                                return 0;
-                            }
-                            0x56 if ctrl && !this_pc(&dir) => { if !paste(h, &dir) { return 0; } }
-                            // Ctrl+N: another tab, like the + button; Ctrl+Shift+N (and Ctrl+N on the desktop, which has no tabs): a new
-                            // folder with its name box open, as in Explorer
-                            0x4E if ctrl && !shift && !desk() && !this_pc(&dir) => { tab_new(); load(h, cur_dir()); return 0; }
-                            0x4E if ctrl && !this_pc(&dir) => {
-                                let made = new_entry(&dir, t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"), true);
-                                reload(h);
-                                rename_new(made);
-                                return 0;
-                            }
-                            0x48 if ctrl => { SHOW_HIDDEN.fetch_xor(true, Relaxed); } // Ctrl+H: hidden files
-                            0x74 => if showing_drives() { ui::nav_refresh(); }, // F5: reload below
-                            0x4D if ctrl => { toggle_view(h); return 0; } // Ctrl+M: details <-> thumbnails
-                            0x54 if ctrl => { tab_new(); load(h, cur_dir()); return 0; }
-                            0x57 if ctrl => { tab_close(h); return 0; }
-                            0x09 if ctrl => {
-                                let next = ST.with_borrow(|st| (st.active + 1) % st.tabs.len());
-                                tab_select(h, next);
-                                return 0;
-                            }
-                            _ => return 0,
-                        }
-                        reload(h);
-                    }
-                    LVN_BEGINLABELEDITW => {
-                        if showing_drives() { return 1; }
-                        let hdr = ST.with_borrow(|st| usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.hdr));
-                        if hdr || ST.with_borrow(|st| usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.name == BIN)) { return 1; } // a heading or the Recycle Bin cannot be renamed
-                        let e = SendMessageW(ST.with_borrow(|st| st.list), LVM_GETEDITCONTROL, 0, 0) as HWND;
-                        if e != 0 as HWND { LABEL_OLD.store(SetWindowLongPtrW(e, GWLP_WNDPROC, label_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed); }
-                        if desk() { desk_alpha::request_render(list); }
-                    }
-                    LVN_ENDLABELEDITW => {
-                        let it = &(*(lp as *const NMLVDISPINFOW)).item;
-                        if !it.pszText.is_null() {
-                            let new = wstr(it.pszText);
-                            // reject separators so a rename can never move the item
-                            if !new.is_empty() && !new.contains(['\\', '/', ':']) {
-                                let from = ST.with_borrow(|st| usize::try_from(it.iItem).ok().and_then(|i| st.rows.get(i)).map(|r| st.dir.join(&r.name)));
-                                if let Some(from) = from { let _ = sh::rename(h as _, &from, &new); } // the shell reports failures itself
-                                PostMessageW(h, WM_APP, 0, 0); // reload after the edit control is gone
-                            }
-                        }
-                        if desk() { desk_alpha::request_render(list); }
-                    }
-                    _ => {}
-                }
-                0
-            }
+            WM_NOTIFY => on_notify(h, lp),
             WM_SETFOCUS => { SetFocus(ST.with_borrow(|st| st.list)); 0 }
             WM_APP => { reload(h); 0 }
+            WM_RETRY => { retry_rename(h); 0 }
+            WM_RENAMED => { show_renamed(*Box::from_raw(wp as *mut (usize, String))); 0 }
             WM_SELECT => { select_row(&Box::from_raw(wp as *mut String)); 0 }
-            shellwin::WM_SHELL_SELECT => { shell_select(h as isize, *Box::from_raw(lp as *mut PathBuf)); 0 }
-            WM_JOB => {
-                let err = *Box::from_raw(wp as *mut Option<String>);
-                reload(h);
-                ui::status_dirty(h);
-                if let Some(e) = err { MessageBoxW(h, w(&e).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING); }
+            WM_NET => {
+                let (p, ok) = *Box::from_raw(wp as *mut (PathBuf, bool));
+                if ok { load(h, p); } else {
+                    warn(h, &tf!("Не удалось открыть «{}»", "Couldn't open \u{201C}{}\u{201D}", ja: "「{}」を開けませんでした", pt: "Não foi possível abrir \u{201C}{}\u{201D}", zh: "无法打开「{}」", es: "No se pudo abrir «{}»", de: "„{}“ konnte nicht geöffnet werden", fr: "Impossible d’ouvrir « {} »", tr: "\u{201C}{}\u{201D} açılamadı", tw: "無法開啟「{}」", p.to_string_lossy()));
+                }
                 0
             }
-            WM_SEARCH_DONE => {
-                let (era, q, rows, title) = *Box::from_raw(wp as *mut (u32, String, Vec<Row>, String));
-                if era == GEN.load(std::sync::atomic::Ordering::Relaxed) {
-                    let n = rows.len();
-                    ui::set_search(Some(q));
-                    SetWindowTextW(h, w(&title).as_ptr());
-                    let list = ST.with_borrow_mut(|st| { st.rows = rows; st.list });
-                    put(list, LVM_DELETEALLITEMS, 0, 0);
-                    put(list, LVM_SETITEMCOUNT, n, 0);
-                    ui::status_dirty(h);
-                }
+            shellwin::WM_SHELL_SELECT => { shell_select(h as isize, *Box::from_raw(lp as *mut PathBuf)); 0 }
+            WM_JOB => {
+                let done = *Box::from_raw(wp as *mut jobs::JobDone);
+                if done.invalidate_undo { record_unsupported(); }
+                else if let Some(undo) = done.undo { record(undo); }
+                reload(h);
+                ui::status_dirty(h);
+                if let Some(e) = done.err { MessageBoxW(h, w(&e).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING); }
+                actions::drain_queued(h); // a paste that waited for this job
                 0
             }
             WM_NAV => {
@@ -3611,6 +2748,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         if let Some(drive) = drive_at(put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize)) { properties(&drive); }
                     }
                     3 => { let (_, dir, sel) = selected(); properties(&sel.first().cloned().unwrap_or(dir)); }
+                    5 => address_focus(),
                     _ => if let Some(p) = up_target(&cur_dir()) { load(h, p) },
                 }
                 0
@@ -3618,20 +2756,61 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_DIRSIZE => {
                 let (era, name, n) = *Box::from_raw(wp as *mut (u32, String, u64));
                 if era == GEN.load(Relaxed) {
-                    let (list, row) = ST.with_borrow_mut(|st| (st.list, st.rows.iter_mut().position(|r| r.dir && r.name == name).inspect(|&i| st.rows[i].size = n)));
+                    let (list, main, row, known) = ST.with_borrow_mut(|st| {
+                        let dir = st.dir.clone();
+                        let mut row = None;
+                        let mut time = None;
+                        for (i, r) in st.rows.iter_mut().enumerate() {
+                            if r.dir && r.name == name { r.size = n; row = Some(i); time = Some(r.time); break; }
+                        }
+                        if row.is_none() { // a folder of a collapsed date group is not in the list right now
+                            for r in st.hidden.iter_mut().flatten() {
+                                if r.dir && r.name == name { r.size = n; time = Some(r.time); break; }
+                            }
+                        }
+                        (st.list, st.main_list, row, time.map(|t| (dir.join(&name), t)))
+                    });
+                    if let Some((path, time)) = known { remember_size(&path, time, n); } // the next listing shows it at once
                     if let Some(i) = row { put(list, LVM_REDRAWITEMS, i, i as isize); }
+                    if !desk() && !ui::searching() {
+                        ui::folder_size_fits(main, n);
+                        // sorted by Size: sort again once the burst of sizes settles, with the same items selected
+                        if SORT_COL.load(Relaxed) == 3 { SetTimer(h, 12, 120, None); }
+                    }
+                    details::refresh();
                 }
+                0
+            }
+            WM_SEARCH => {
+                on_search_step(h, *Box::from_raw(wp as *mut SearchStep));
                 0
             }
             WM_THUMB => {
                 let (era, row, bmp) = *Box::from_raw(wp as *mut (u32, usize, isize));
-                let (list, himl) = ST.with_borrow(|st| (st.list, st.himl));
-                if era == GEN.load(std::sync::atomic::Ordering::Relaxed) {
-                    let idx = ImageList_Add(himl as _, bmp as _, ptr::null_mut());
+                let (list, himl, ghiml, grouped) = ST.with_borrow(|st| (st.list, st.himl, st.ghiml, st.grouped_icons));
+                // a picture made for the size before a Ctrl+wheel step does not fit the new image list
+                let mut bm: windows_sys::Win32::Graphics::Gdi::BITMAP = std::mem::zeroed();
+                windows_sys::Win32::Graphics::Gdi::GetObjectW(bmp as _, size_of::<windows_sys::Win32::Graphics::Gdi::BITMAP>() as i32, &mut bm as *mut _ as _);
+                if era == GEN.load(std::sync::atomic::Ordering::Relaxed) && bm.bmWidth == thumb() {
+                    // the grouped icon view has its own taller image list, which leaves room above the picture for the heading
+                    let idx = if grouped {
+                        let gb = sh::pad_group(bmp as _);
+                        let i = if gb.is_null() { -1 } else { ImageList_Add(ghiml as _, gb as _, ptr::null_mut()) };
+                        if !gb.is_null() { windows_sys::Win32::Graphics::Gdi::DeleteObject(gb as _); }
+                        i
+                    } else {
+                        ImageList_Add(himl as _, bmp as _, ptr::null_mut())
+                    };
                     let ok = idx >= 0 && ST.with_borrow_mut(|st| st.rows.get_mut(row).map(|r| r.thumb = idx).is_some());
                     if ok { put(list, LVM_REDRAWITEMS, row, row as isize); }
                 }
                 windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp as _);
+                0
+            }
+            WM_DESTHUMB => {
+                let res = *Box::from_raw(wp as *mut desk_thumbs::ThumbResult);
+                let list = ST.with_borrow(|st| st.list);
+                desk_thumbs::on_result(list, res);
                 0
             }
             WM_GO => {
@@ -3647,11 +2826,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     } else if is_this_pc_address(text) || text.eq_ignore_ascii_case(pc_label()) {
                         load(h, THIS_PC.into());
                     } else {
-                        let p = PathBuf::from(text);
-                        // \\server\share that is not open yet: Windows asks for the login (#23)
-                        let s = p.to_string_lossy();
-                        if s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !p.is_dir() { net_connect(h, &p); }
-                        if p.is_dir() || zipx::split_zip(&p).is_some() { load(h, p); } // also a path inside a .zip
+                        open_path(h, PathBuf::from(text));
                     }
                 }
                 SetWindowTextW(edit, w(&address_text(&cur_dir())).as_ptr()); // also undoes a bad path / Esc
@@ -3662,6 +2837,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 desk::context_menu(h, ST.with_borrow(|st| st.list), lp);
                 0
             }
+            // a left press in the list margins starts the drag in the list, like a drag inside the list
+            WM_LBUTTONDOWN if !desk() => {
+                if ui::forward_margin_press(h, wp, lp) { 0 } else { DefWindowProcW(h, m, wp, lp) }
+            }
+            // the list margins belong to the window, not the list: right-clicking them opens the folder's own menu
+            WM_RBUTTONUP if !desk() => {
+                let mut at = POINT { x: lp as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+                ClientToScreen(h, &mut at);
+                bg_menu(h, Some(at));
+                0
+            }
             WM_TIMER if !desk() && wp == 9 => {
                 KillTimer(h, 9);
                 jobs::clear_seek_cache();
@@ -3670,29 +2856,36 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_DESKCHANGED => { SetTimer(h, 8, 300, None); 0 } // debounce
+            WM_CLIPBOARDUPDATE => { PostMessageW(h, clipcue::WM_CLIPCUE, 0, 0); 0 }
+            clipcue::WM_CLIPCUE => { clipcue::refresh(); 0 }
+            WM_TIMER if wp == MOVE_TIMER => { finish_move(h); 0 }
             WM_TIMER if !desk() && wp == 11 => { refresh_if_changed(h); 0 }
+            WM_TIMER if !desk() && wp == 12 => {
+                KillTimer(h, 12);
+                // a name box was open: try again shortly
+                if SORT_COL.load(Relaxed) == 3 && !resort_by_size(ST.with_borrow(|st| st.list)) { SetTimer(h, 12, 300, None); }
+                0
+            }
             // waits out a drag or an open name box
             WM_TIMER if desk() && wp == 8 => {
                 if !desk::dragging() && put(ST.with_borrow(|st| st.list), LVM_GETEDITCONTROL, 0, 0) == 0 {
                     KillTimer(h, 8);
-                    reload(h);
+                    if listing::desk_rows_changed() { reload(h); }
                 }
                 0
             }
             desk::SPAWN_WORKERW if desk() => { desk::spawn_workerw(h); 0 }
             WM_TIMER if desk() && wp == 9 => { KillTimer(h, 9); desk::check_live(h, ST.with_borrow(|st| st.list)); 0 }
+            WM_TIMER if desk() && wp == classic::TIMER => {
+                if !classic::tick() {
+                    KillTimer(h, classic::TIMER);
+                }
+                0
+            }
             WM_TIMER if desk() && wp == 7 => {
                 follow_wallpaper(h);
                 let list = ST.with_borrow(|st| st.list);
-                static LAST_DESK_MARGINS: std::sync::Mutex<(i32, i32, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0));
-                let margins = (desk_top(), desk_bottom(), desk_sides().0, desk_sides().1);
-                let side_changed = {
-                    let mut last = LAST_DESK_MARGINS.lock().unwrap();
-                    let diff = *last != margins;
-                    *last = margins;
-                    diff
-                };
-                if set_desktop_spacing(list) || side_changed { reload(h); }
+                if set_desktop_spacing(list) { reload(h); }
                 desk::check_live(h, list);
                 follow_bin(list);
                 0
@@ -3700,26 +2893,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // Alt+F4 on the desktop or its icon list (Windows passes it up to us) ends up here. Like Explorer's desktop it
             // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
             WM_CLOSE if desk() => { power::ask(); 0 }
-            WM_DESTROY => {
-                if !desk() {
-                    save_place(h);
-                    let himl = ST.with_borrow_mut(|st| std::mem::replace(&mut st.himl, 0));
-                    if himl != 0 { ImageList_Destroy(himl as _); }
-                    let edit = ST.with_borrow(|st| st.edit);
-                    if !edit.is_null() {
-                        let f = SendMessageW(edit, WM_GETFONT, 0, 0) as isize;
-                        if f != 0 { windows_sys::Win32::Graphics::Gdi::DeleteObject(f as _); }
-                    }
-                } else {
-                    let il = DESK_IL.replace(0);
-                    if il != 0 { ImageList_Destroy(il as _); }
-                    let df = DESK_FONT.replace(0);
-                    if df != 0 { windows_sys::Win32::Graphics::Gdi::DeleteObject(df as _); }
-                }
-                shellwin::revoke();
-                PostQuitMessage(0);
-                0
-            }
+            WM_CLOSE if defer_move_close() => 0,
+            WM_DESTROY => { GEN.fetch_add(1, Relaxed); if !desk() && GetWindowLongW(h, GWL_STYLE) as u32 & WS_OVERLAPPEDWINDOW != 0 { save_place(h); } windows_sys::Win32::System::DataExchange::RemoveClipboardFormatListener(h); shellwin::revoke(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
     }
@@ -3738,6 +2913,41 @@ fn namespace_target() -> Option<String> {
 fn bin_wanted() -> bool {
     env::args().any(|a| a == "--bin") || namespace_target().is_some_and(|t| { let l = t.to_lowercase(); l.contains("645ff040-5081-101b-9f08-00aa002f954e") || l.ends_with("recyclebinfolder") })
 }
+
+fn focus_is_text_input(root: HWND) -> bool {
+    unsafe {
+        let focus = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+        if focus.is_null() || (focus != root && IsChild(root, focus) == 0) { return false; }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(focus, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+        let cls = String::from_utf16_lossy(&class[..n.min(class.len())]).to_ascii_lowercase();
+        cls == "edit" || cls.starts_with("richedit") || cls == "scintilla"
+    }
+}
+
+/// The window over its whole monitor without caption and border; again = back where it was.
+unsafe fn toggle_fullscreen(h: HWND) { unsafe {
+    thread_local! { static WAS: std::cell::Cell<Option<WINDOWPLACEMENT>> = const { std::cell::Cell::new(None) }; }
+    let style = GetWindowLongW(h, GWL_STYLE) as u32;
+    if style & WS_OVERLAPPEDWINDOW != 0 {
+        let mut place: WINDOWPLACEMENT = std::mem::zeroed();
+        place.length = size_of::<WINDOWPLACEMENT>() as u32;
+        let mut mi: windows_sys::Win32::Graphics::Gdi::MONITORINFO = std::mem::zeroed();
+        mi.cbSize = size_of_val(&mi) as u32;
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+        if GetWindowPlacement(h, &mut place) == 0 || GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+            return;
+        }
+        WAS.set(Some(place));
+        SetWindowLongW(h, GWL_STYLE, (style & !WS_OVERLAPPEDWINDOW) as i32);
+        let r = mi.rcMonitor;
+        SetWindowPos(h, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    } else if let Some(place) = WAS.take() {
+        SetWindowLongW(h, GWL_STYLE, (style | WS_OVERLAPPEDWINDOW) as i32);
+        SetWindowPlacement(h, &place);
+        SetWindowPos(h, ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    }
+}}
 
 fn main() {
     if env::args().nth(1).as_deref() == Some("--settings") {
@@ -3763,9 +2973,19 @@ fn main() {
         }
         return;
     }
+    let desktop = env::args().nth(1).as_deref() == Some("--desktop");
+    let _desktop_guard = if desktop {
+        match claim_desktop_instance() {
+            Some(g) => Some(g),
+            None => return,
+        }
+    } else {
+        None
+    };
     let new_window = env::args().skip(1).any(|arg| arg == "--new-window");
-    if !bin && !new_window && env::args().nth(1).as_deref() != Some("--desktop") && single_marker().exists() && give_to_open_window() { return; }
+    if !bin && !new_window && !desktop && single_marker().exists() && give_to_open_window() { return; }
     sh::init();
+    if !bin { pins::import_explorer_once(&pins::known_folders()); }
     unsafe {
         // DPI awareness is declared in the manifest. The screen DPI is just the startup default.
         ui::init_scale();
@@ -3775,7 +2995,6 @@ fn main() {
         if bin { sh::init(); return recycle::run(); } // OLE: for dragging out
         let inst = GetModuleHandleW(ptr::null());
         let cls = w("RustExplorer");
-        let desktop = env::args().nth(1).as_deref() == Some("--desktop");
         if desktop {
             // a Progman window of ours up before Explorer's kept a sign-in Explorer from becoming the shell (no Settings, no Win+I)
             winrust_common::settings::wait_for_explorer(std::time::Duration::from_secs(45));
@@ -3785,6 +3004,7 @@ fn main() {
         let bg = if desktop { windows_sys::Win32::Graphics::Gdi::GetSysColorBrush(1) as _ } else { windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(ui::pal().bg) };
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ui::proc), hInstance: inst, lpszClassName: w("RxChrome").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ui::nav_proc), hInstance: inst, lpszClassName: w("RxNav").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(details::proc), hInstance: inst, lpszClassName: w("RxDetails").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: cls.as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), hIcon: LoadIconW(inst, 1 as _), hbrBackground: bg, ..std::mem::zeroed() });
         let browser = if desktop {
             DESKTOP.store(true, Relaxed);
@@ -3805,7 +3025,9 @@ fn main() {
                 SORT_ASC.store(a, Relaxed);
             }
             // where it was last closed, maximized again if it was (#71); a first start gets the default size
-            let win = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), 0 as _, 0 as _, inst, ptr::null());
+            let p = winrust_common::place::centered(ui::sc(1000), ui::sc(660));
+            let win = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, 0 as _, 0 as _, inst, ptr::null());
+            winrust_common::icons::apply(win, 1);
             match saved_place() {
                 // the same API that saved it: rcNormalPosition is in work-area coordinates, which CreateWindow does not use
                 Some((max, r)) => {
@@ -3817,66 +3039,127 @@ fn main() {
                 }
                 None => { ShowWindow(win, SW_SHOWNORMAL); }
             }
+            // a folder opened from another app came up behind the window in front: Windows refused it the foreground (#272)
+            if IsIconic(win) == 0 && GetForegroundWindow() != win { winrust_common::fg::force(win); }
             win
         };
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0 as _, 0, 0) > 0 {
+            let list = ST.with_borrow(|st| st.list);
             // Before translating or dispatching to the focused child: the list, address/search
-            // edit and navigation all share this shortcut, but owned dialogs have their own root.
-            if msg.message == WM_KEYDOWN && msg.wParam == b'W' as usize
+            // edit and navigation all share the close-tab shortcut, but owned dialogs have their own root
+            // and bare/Shift-only bindings must not steal typing in text boxes.
+            if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
                 && !browser.is_null() && GetAncestor(msg.hwnd, GA_ROOT) == browser && IsWindowEnabled(browser) != 0
-                && GetKeyState(VK_CONTROL as i32) < 0
-                && [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().all(|vk| GetKeyState(vk as i32) >= 0)
             {
-                if msg.lParam & (1 << 30) == 0 { tab_close(browser); } // only the first key-down, never auto-repeat
-                continue;
-            }
-            if msg.message == WM_KEYDOWN && !browser.is_null() && GetAncestor(msg.hwnd, GA_ROOT) == browser && IsWindowEnabled(browser) != 0 && msg.lParam & (1 << 30) == 0 {
-                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_F3, VK_F5, VK_F6, VK_TAB};
-                let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
-                let shift = GetKeyState(VK_SHIFT as i32) < 0;
-                let alt = GetKeyState(VK_MENU as i32) < 0;
-                let editing = ST.with_borrow(|st| GetFocus() == st.edit || put(st.list, LVM_GETEDITCONTROL, 0, 0) != 0);
-                if (msg.wParam == VK_F3 as usize && !ctrl && !shift && !alt && !editing)
-                    || (msg.wParam == b'P' as usize && ctrl && shift && !alt)
+                let mods = winrust_common::shortcuts::current_mods();
+                if handlers::allow_close_tab_globally(msg.hwnd == list, mods)
+                    && winrust_common::shortcuts::get(winrust_common::shortcuts::Action::ExplorerCloseTab).matches(mods, msg.wParam as u32)
                 {
-                    split_toggle(browser);
+                    if msg.lParam & (1 << 30) == 0 { tab_close(browser); }
                     continue;
                 }
-                if msg.wParam == VK_TAB as usize && !ctrl && !shift && !alt && !editing && ST.with_borrow(|st| st.pane2.is_some()) {
-                    switch_pane(browser);
+            }
+            // F11 (configurable): the whole screen and back, as in Explorer (#779)
+            if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
+                && !browser.is_null() && GetAncestor(msg.hwnd, GA_ROOT) == browser
+            {
+                let mods = winrust_common::shortcuts::current_mods();
+                let vk = msg.wParam as u32;
+                if winrust_common::shortcuts::get(winrust_common::shortcuts::Action::ExplorerFullscreen).matches(mods, vk)
+                    && handlers::allow_fullscreen_key(focus_is_text_input(browser), mods, vk)
+                {
+                    if msg.lParam & (1 << 30) == 0 {
+                        toggle_fullscreen(browser);
+                    }
                     continue;
                 }
-                if (msg.wParam == VK_F5 as usize || msg.wParam == VK_F6 as usize) && !ctrl && !shift && !alt && !editing && ST.with_borrow(|st| st.pane2.is_some()) {
-                    pane_transfer(browser, msg.wParam == VK_F6 as usize);
+            }
+            // Ctrl+wheel over the folder area (items, empty space and margins): bigger or smaller, as in Explorer
+            if msg.message == WM_MOUSEWHEEL && msg.wParam & 0x0008 != 0 { // 8 = MK_CONTROL
+                let list = ST.with_borrow(|st| st.list);
+                if msg.hwnd == list || ui::over_list_area(list, msg.lParam) {
+                    zoom(GetAncestor(msg.hwnd, GA_ROOT), (msg.wParam >> 16) as u16 as i16 as i32);
                     continue;
+                }
+            }
+            if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
+                let mods = winrust_common::shortcuts::current_mods();
+                let is_undo = winrust_common::shortcuts::get(winrust_common::shortcuts::Action::ExplorerUndo).matches(mods, msg.wParam as u32);
+                let is_redo = winrust_common::shortcuts::get(winrust_common::shortcuts::Action::ExplorerRedo).matches(mods, msg.wParam as u32);
+                if is_undo || is_redo {
+                    let root = GetAncestor(msg.hwnd, GA_ROOT);
+                    let target = if !browser.is_null() { browser } else if desk() { FindWindowW(w("Progman").as_ptr(), w("rs-desktop").as_ptr()) } else { ptr::null_mut() };
+                    if !target.is_null() && root == target && IsWindowEnabled(target) != 0 && !focus_is_text_input(target) {
+                        if msg.lParam & (1 << 30) == 0 {
+                            if is_undo { undo_last(target); } else { redo_last(target); }
+                        } // first key-down only; edit boxes keep native text undo/redo
+                        continue;
+                    }
                 }
             }
             if desk() && desk::context_key(&msg) { continue; }
-            // Alt+Left / Right / Up / Enter arrive as WM_SYSKEYDOWN at the list, which never reports them: handle them here
-            if msg.message == WM_SYSKEYDOWN && !desk() {
-                let act = match msg.wParam { 0x25 => 1, 0x27 => 2, 0x0D => 3, 0x26 => 4, _ => 0 };
+            // Shift+F10 arrives as WM_SYSKEYDOWN, which the list never reports as LVN_KEYDOWN: open the same menu as VK_APPS.
+            // Only the list or the window itself: while an edit has focus its own menu must stay untouched (#670).
+            if !desk() && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) && msg.wParam == 0x79 /* VK_F10 */
+                && msg.lParam & (1 << 30) == 0
+            {
+                let mods = winrust_common::shortcuts::current_mods();
+                let shift_f10_free = !winrust_common::shortcuts::ALL.iter().any(|&a| {
+                    a.tool() == winrust_common::shortcuts::Tool::Explorer
+                        && winrust_common::shortcuts::get(a).matches(winrust_common::shortcuts::MOD_SHIFT, 0x79)
+                });
+                let root = GetAncestor(msg.hwnd, GA_ROOT);
+                if mods == winrust_common::shortcuts::MOD_SHIFT && shift_f10_free && (msg.hwnd == list || msg.hwnd == root) {
+                    keyboard_menu(root, list);
+                    continue;
+                }
+            }
+            if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) && msg.hwnd == list {
+                let mods = winrust_common::shortcuts::current_mods();
+                if handlers::handle_list_key(GetAncestor(msg.hwnd, GA_ROOT), msg.wParam as u32, mods) {
+                    continue;
+                }
+                if msg.message == WM_SYSKEYDOWN && !desk() && msg.wParam == 0x26 {
+                    use winrust_common::shortcuts::{ALL, get, Action, Tool, MOD_ALT};
+                    let alt_up_free = !ALL.iter().any(|&a| a.tool() == Tool::Explorer && get(a).matches(MOD_ALT, 0x26));
+                    if !get(Action::ExplorerParent).is_none() && mods == MOD_ALT && alt_up_free {
+                        PostMessageW(GetAncestor(msg.hwnd, GA_ROOT), WM_NAV, 4, 0);
+                        continue;
+                    }
+                }
+            } else if msg.message == WM_SYSKEYDOWN && !desk() {
+                // Alt+Left / Right / Up / Enter / D arrive as WM_SYSKEYDOWN at the list, which never reports them: handle them here
+                use winrust_common::shortcuts::{ALL, current_mods, get, Action, Tool, MOD_ALT};
+                let (vk, mods) = (msg.wParam as u32, current_mods());
+                let alt_d_free = !ALL.iter().any(|&a| a.tool() == Tool::Explorer && get(a).matches(MOD_ALT, 0x44));
+                let alt_up_free = !ALL.iter().any(|&a| a.tool() == Tool::Explorer && get(a).matches(MOD_ALT, 0x26));
+                let act = if get(Action::ExplorerBack).matches(mods, vk) {
+                    1
+                } else if get(Action::ExplorerForward).matches(mods, vk) {
+                    2
+                } else if get(Action::ExplorerProperties).matches(mods, vk) {
+                    3
+                } else if vk == 0x26 && mods == MOD_ALT && !get(Action::ExplorerParent).is_none() && alt_up_free {
+                    4
+                } else if vk == 0x44 && mods == MOD_ALT && alt_d_free {
+                    5
+                } else {
+                    0
+                };
                 if act != 0 { PostMessageW(GetAncestor(msg.hwnd, GA_ROOT), WM_NAV, act, 0); continue; }
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
+    undo::wait_for_deletes();
 }
-
-
 #[cfg(test)]
 mod tests {
     #[test]
-    fn sha256_matches_standard_vector() {
-        assert_eq!(
-            super::sha256_bytes(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            super::sha256_bytes(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
+    fn copy_as_path_quotes_each_on_its_own_line() {
+        assert_eq!(super::path_text(&[r"C:\a b\x.txt".into(), r"C:\y".into()]), "\"C:\\a b\\x.txt\"\r\n\"C:\\y\"");
     }
 
     #[test]
@@ -3932,6 +3215,26 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_wheel_steps_through_the_desktop_sizes() {
+        use super::desktop_size_step as step;
+        assert_eq!(step(100, true), 125);
+        assert_eq!(step(125, true), 125); // stays at the ends
+        assert_eq!(step(85, false), 75);
+        assert_eq!(step(75, false), 75);
+        assert_eq!(step(42, true), 125); // an unknown size counts as 100
+    }
+
+    #[test]
+    fn a_wheel_step_needs_a_whole_notch() {
+        use super::wheel_steps as steps;
+        assert_eq!(steps(0, 120), (1, 0));
+        assert_eq!(steps(0, -240), (-2, 0));
+        assert_eq!(steps(0, 40), (0, 40)); // touchpad: a third of a notch
+        assert_eq!(steps(80, 40), (1, 0));
+        assert_eq!(steps(80, -40), (0, -40)); // the other way starts again
+    }
+
+    #[test]
     fn desktop_icons_render_in_a_custom_size_list() {
         unsafe {
             let _ = super::InitCommonControlsEx(&super::INITCOMMONCONTROLSEX {
@@ -3943,7 +3246,7 @@ mod tests {
             super::DESK_IL.set(list as isize);
             let index = super::desktop_icon(0);
             assert!(index >= 0);
-            let icon = super::ImageList_GetIcon(list, index, super::ILD_NORMAL as u32);
+            let icon = super::ImageList_GetIcon(list, index, super::ILD_NORMAL);
             assert!(!icon.is_null());
             super::DestroyIcon(icon);
             super::ImageList_Destroy(list);
@@ -4024,7 +3327,7 @@ mod tests {
         sh::init();
         let f = std::env::temp_dir().join("rx-menu-dump.txt");
         std::fs::write(&f, "x").unwrap();
-        let menu = sh::menu_dump(&[f.clone()]);
+        let menu = sh::menu_dump(std::slice::from_ref(&f));
         let _ = std::fs::remove_file(f);
         println!("{}", menu.join("
 "));
@@ -4034,7 +3337,7 @@ mod tests {
 
     use super::*;
 
-    fn r(name: &str, dir: bool, size: u64, time: u64) -> Row { Row { name: name.into(), dir, size, time, icon: -1, thumb: -2 , hdr: false } }
+    fn r(name: &str, dir: bool, size: u64, time: u64) -> Row { Row { name: name.into(), dir, size, time, icon: -1, thumb: -2 , hdr: false, grp: -1 } }
     fn names(v: &[Row]) -> Vec<&str> { v.iter().map(|r| r.name.as_str()).collect() }
 
     /// A folder name full of what cmd and PowerShell treat as code: both consoles must land in it and run nothing else.
@@ -4048,9 +3351,9 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         let sys = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
         let ds = d.to_string_lossy().into_owned();
-        let out = std::process::Command::new(sys.join("cmd.exe")).raw_arg(format!("{} && cd", cmd_args(&ds))).stdin(std::process::Stdio::null()).output().unwrap();
+        let out = std::process::Command::new(sys.join("cmd.exe")).creation_flags(0x0800_0000).raw_arg(format!("{} && cd", cmd_args(&ds))).stdin(std::process::Stdio::null()).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).lines().find(|l| !l.trim().is_empty()).map(str::trim), Some(ds.as_str()));
-        let out = std::process::Command::new(sys.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+        let out = std::process::Command::new(sys.join(r"WindowsPowerShell\v1.0\powershell.exe")).creation_flags(0x0800_0000)
             .raw_arg(format!("-NoProfile -Command \"{}; (Get-Location).Path\"", ps_cd(&ds)))
             .stdin(std::process::Stdio::null()).output().unwrap();
         let _ = fs::remove_dir(&d);
@@ -4059,30 +3362,106 @@ mod tests {
     }
 
     #[test]
-    fn desktop_rows_show_file_names_without_shortcut_extensions() {
+    fn copy_as_path_quotes_every_selection_and_joins_with_crlf() {
+        assert_eq!(path_text(&[]), "");
+        assert_eq!(path_text(&[PathBuf::from(r"C:\Users\me\note.txt")]), r#""C:\Users\me\note.txt""#);
+        assert_eq!(
+            path_text(&[
+                PathBuf::from(r"C:\Program Files\WinRust\topbar.exe"),
+                PathBuf::from(r"D:\日本語\doc 1.pdf"),
+            ]),
+            "\"C:\\Program Files\\WinRust\\topbar.exe\"\r\n\"D:\\日本語\\doc 1.pdf\"",
+        );
+    }
+
+    #[test]
+    fn rows_hide_shortcut_extensions_everywhere_and_desktop_trims_paths() {
         assert_eq!(shown_name(r"C:\Users\Public\Desktop\Steam.lnk", true), "Steam");
         assert_eq!(shown_name("Notes.txt", true), "Notes.txt");
         assert_eq!(shown_name(super::BIN, true), "Корзина");
         assert_eq!(shown_name(r"C:\x\Game.URL", true), "Game");
-        assert_eq!(shown_name(r"C:\x\Steam.lnk", false), r"C:\x\Steam.lnk");
+        assert_eq!(shown_name("Steam.lnk", false), "Steam");
+        assert_eq!(shown_name("Game.URL", false), "Game");
+        assert_eq!(shown_name("Legacy.pif", false), "Legacy");
+        assert_eq!(shown_name("Notes.txt", false), "Notes.txt");
+        assert_eq!(shown_name(r"C:\x\Steam.lnk", false), r"C:\x\Steam");
+        assert_eq!(shown_name(".lnk", false), ".lnk");
+        assert_eq!(shown_name(r"C:\x\.lnk", false), r"C:\x\.lnk");
+        assert_eq!(shown_name("日本語.lnk", false), "日本語");
+        assert_eq!(shown_name("日本語", false), "日本語");
     }
 
     #[test]
     fn folders_first_then_by_the_chosen_column() {
         let mut v = vec![r("b.txt", false, 5, 1), r("A", true, 0, 2), r("a.txt", false, 9, 3)];
-        sort_rows(&mut v, 0, true);
+        sort_rows(&mut v, 0, true, false);
         assert_eq!(names(&v), ["A", "a.txt", "b.txt"]);
-        sort_rows(&mut v, 3, false); // biggest first, the folder still on top
+        sort_rows(&mut v, 3, false, false); // biggest first, the folder still on top
         assert_eq!(names(&v), ["A", "a.txt", "b.txt"]);
-        sort_rows(&mut v, 1, true); // oldest first
+        sort_rows(&mut v, 1, true, false); // oldest first
         assert_eq!(names(&v), ["A", "b.txt", "a.txt"]);
     }
 
     #[test]
     fn search_hit_paths_sort_by_file_name() {
         let mut v = vec![r("C:\\z\\b.txt", false, 1, 1), r("D:\\a\\a.txt", false, 1, 1)];
-        sort_rows(&mut v, 0, true);
+        sort_rows(&mut v, 0, true, false);
         assert_eq!(names(&v), ["D:\\a\\a.txt", "C:\\z\\b.txt"]);
+    }
+
+    #[test]
+    fn numbers_in_names_sort_by_value_like_explorer() {
+        let mut v: Vec<Row> = ["10", "2", "1", "100", "11", "01", "1-10", "1-2", "a10", "a2", "a1", "b", "A", "img10", "img2", "file 10", "file 2", "x.txt", "x (1).txt"].iter().map(|n| r(n, false, 0, 0)).collect();
+        sort_rows(&mut v, 0, true, false);
+        assert_eq!(names(&v), ["01", "1", "1-2", "1-10", "2", "10", "11", "100", "A", "a1", "a2", "a10", "b", "file 2", "file 10", "img2", "img10", "x (1).txt", "x.txt"]);
+        sort_rows(&mut v, 0, false, false); // newest first: the same order reversed
+        assert_eq!(names(&v), ["x.txt", "x (1).txt", "img10", "img2", "file 10", "file 2", "b", "a10", "a2", "a1", "A", "100", "11", "10", "2", "1-10", "1-2", "1", "01"]);
+    }
+
+    /// `StrCmpLogicalW` answers in a circle for these ("11" < "²" < "9" < "11"): the order depended on where the rows started, or the sort panicked.
+    #[test]
+    fn names_with_superscript_digits_have_one_order() {
+        let all: Vec<String> = (0..40).flat_map(|i| [format!("{i}.txt"), format!("{i} m².txt"), format!("²{i}.txt"), format!("{i}²{}.txt", 40 - i)]).collect();
+        let sorted = |by: usize| {
+            let mut v: Vec<Row> = (0..all.len()).map(|i| r(&all[(i * by + by) % all.len()], false, 0, 0)).collect();
+            sort_rows(&mut v, 0, true, false);
+            v.into_iter().map(|r| r.name).collect::<Vec<_>>()
+        };
+        let one = sorted(1);
+        assert_eq!(one.len(), 160);
+        for by in [3, 7, 11, 13, 17, 19, 23, 159] { assert_eq!(sorted(by), one); } // none shares a factor with 160: every name once
+        let mut v: Vec<Row> = ["zoo", "\u{e9}t\u{e9} 10", "eta", "\u{e9}t\u{e9} 2", ""].iter().map(|n| r(n, false, 0, 0)).collect();
+        sort_rows(&mut v, 0, true, false);
+        assert_eq!(names(&v), ["", "eta", "\u{e9}t\u{e9} 2", "\u{e9}t\u{e9} 10", "zoo"]);
+        let (a, b) = ("a".repeat(5000) + "2", "a".repeat(5000) + "10"); // longer than the first buffer
+        assert!(name_key(&a) < name_key(&b) && !name_key(&a).is_empty());
+    }
+
+    #[test]
+    fn date_groups_follow_the_calendar() {
+        // a Wednesday: the week starts on Monday the 14th, the month on the 1st, last month on the 1st before it, the year on Jan 1st
+        let c = BucketCtx { today: 1000, off: 0, week_start: 998, last_week_start: 991, month_start: 990, prev_month_start: 965, year_start: 900 };
+        assert_eq!([1001, 1000, 999, 998, 995, 997, 991, 990, 989, 965, 964, 900, 899].map(|d| bucket_of_day(d, &c)), [0, 0, 1, 2, 3, 3, 3, 4, 5, 5, 6, 6, 7]);
+        // the same bucket on a Monday: Sunday the 6th is already last week, Saturday the 5th and earlier this month
+        let monday = BucketCtx { today: 1000, week_start: 1000, last_week_start: 993, ..c };
+        assert_eq!(bucket_of_day(998, &monday), 3);
+        assert_eq!(bucket_of_day(993, &monday), 3);
+        assert_eq!(bucket_of_day(992, &monday), 4);
+    }
+
+    #[test]
+    fn date_headings_gather_rows_into_their_groups_and_fold_away() {
+        bucket_refresh();
+        let c = BCTX.get();
+        let at = |day: i64| (day * DAY - c.off) as u64; // local midnight of that day, as FILETIME ticks
+        let mut v = vec![r("today", false, 0, at(c.today)), r("yesterday", false, 0, at(c.today - 1)), r("old", false, 0, at(c.today - 400))];
+        let hidden = insert_headers(&mut v, 0);
+        assert_eq!(names(&v), ["?Сегодня", "today", "?Вчера", "yesterday", "?Давно", "old"]);
+        assert!(hidden.iter().all(|h| h.is_empty()));
+        let mut v = vec![r("a", false, 0, at(c.today)), r("b", false, 0, at(c.today)), r("c", false, 0, at(c.today - 1))];
+        let hidden = insert_headers(&mut v, 1); // the Today group starts folded
+        assert_eq!(names(&v), ["?Сегодня", "?Вчера", "c"]);
+        assert_eq!(names(&hidden[0]), ["a", "b"]);
     }
 
     #[test]
@@ -4144,14 +3523,6 @@ mod search_tests {
         assert_eq!(super::flip_layout("сфкпщ"), "cargo");
         assert_eq!(super::flip_layout("ljrevtyns"), "документы");
         assert_eq!(super::flip_layout("Ыфму"), "Save");
-    }
-
-    #[test]
-    fn shown_name_and_find_row_handle_unicode_and_empty_lists() {
-        // Non-ASCII character whose lowercase UTF-8 byte length differs must not panic on .lnk stripping.
-        assert_eq!(super::shown_name(r"C:\Desk\AppK.lnk", true), "AppK");
-        assert_eq!(super::shown_name(r"C:\Desk\Link.url", true), "Link");
-        assert_eq!(super::find_row(0, 0, "abc", |_| None), None);
     }
 }
 

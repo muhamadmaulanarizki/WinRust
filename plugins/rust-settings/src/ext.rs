@@ -11,7 +11,7 @@ use windows_sys::Win32::{
     Foundation::*,
     NetworkManagement::Rras::*,
     Networking::WinInet::{INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW},
-    System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
+    System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
 };
 
 fn utf16(s: &[u16]) -> String {
@@ -152,7 +152,7 @@ pub fn dial(name: &str, pbk: Option<&str>) -> Result<(), String> {
             if !h.is_null() {
                 RasHangUpW(h);
             }
-            return Err(if rc == ERROR_AUTHENTICATION_FAILURE as u32 || saved == 0 { t!("Нет сохранённого пароля: введите его один раз в параметрах VPN Windows", "No saved password: enter it once in Windows' VPN settings", ja: "保存されたパスワードがありません。Windows の VPN 設定で一度入力してください", pt: "Nenhuma senha salva: digite-a uma vez nas configurações de VPN do Windows", zh: "没有保存的密码：请先在 Windows 的 VPN 设置中输入一次", es: "No hay contraseña guardada: introdúcela una vez en la configuración de VPN de Windows", de: "Kein gespeichertes Kennwort: Geben Sie es einmal in den VPN-Einstellungen von Windows ein", fr: "Aucun mot de passe enregistré : saisissez-le une fois dans les paramètres VPN de Windows", tr: "Kayıtlı parola yok: Windows VPN ayarlarından bir kez gir", tw: "沒有已儲存的密碼：請先在 Windows VPN 設定中輸入一次").into() } else { ras_error(rc) });
+            return Err(if rc == ERROR_AUTHENTICATION_FAILURE || saved == 0 { t!("Нет сохранённого пароля: введите его один раз в параметрах VPN Windows", "No saved password: enter it once in Windows' VPN settings", ja: "保存されたパスワードがありません。Windows の VPN 設定で一度入力してください", pt: "Nenhuma senha salva: digite-a uma vez nas configurações de VPN do Windows", zh: "没有保存的密码：请先在 Windows 的 VPN 设置中输入一次", es: "No hay contraseña guardada: introdúcela una vez en la configuración de VPN de Windows", de: "Kein gespeichertes Kennwort: Geben Sie es einmal in den VPN-Einstellungen von Windows ein", fr: "Aucun mot de passe enregistré : saisissez-le une fois dans les paramètres VPN de Windows", tr: "Kayıtlı parola yok: Windows VPN ayarlarından bir kez gir", tw: "沒有已儲存的密碼：請先在 Windows VPN 設定中輸入一次").into() } else { ras_error(rc) });
         }
         Ok(())
     }
@@ -168,6 +168,11 @@ pub fn hang_up(name: &str) -> bool {
 
 /// u64::MAX: not measured yet.
 pub static TEMP_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
+
+const BIN_UNSET: u64 = u64::MAX;
+const BIN_BUSY: u64 = u64::MAX - 1;
+/// BIN_UNSET: not measured yet; BIN_BUSY: query in flight off the UI thread (#720).
+pub static BIN_BYTES: AtomicU64 = AtomicU64::new(BIN_UNSET);
 
 fn old_enough(m: &std::fs::Metadata, min_age: Duration) -> bool {
     m.modified().ok().and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|a| a >= min_age)
@@ -232,9 +237,13 @@ pub fn clean_temp(done: impl FnOnce(String) + Send + 'static) {
     });
 }
 
+fn measuring_text() -> String {
+    t!("считаю…", "measuring…", ja: "測定中…", pt: "medindo…", zh: "正在计算…", es: "midiendo…", de: "wird gemessen …", fr: "mesure…", tr: "ölçülüyor…", tw: "正在計算…").into()
+}
+
 pub fn temp_text() -> String {
     match TEMP_BYTES.load(Relaxed) {
-        u64::MAX => t!("считаю…", "measuring…", ja: "測定中…", pt: "medindo…", zh: "正在计算…", es: "midiendo…", de: "wird gemessen …", fr: "mesure…", tr: "ölçülüyor…", tw: "正在計算…").into(),
+        u64::MAX => measuring_text(),
         b => crate::power::size(b),
     }
 }
@@ -247,10 +256,47 @@ pub fn bin_bytes() -> u64 {
     if unsafe { SHQueryRecycleBinW(null(), &mut i) } == 0 { i.i64Size.max(0) as u64 } else { 0 }
 }
 
+fn begin_bin(slot: &AtomicU64) -> bool {
+    slot.compare_exchange(BIN_UNSET, BIN_BUSY, Relaxed, Relaxed).is_ok()
+}
+
+fn finish_bin(slot: &AtomicU64, bytes: u64) -> bool {
+    slot.compare_exchange(BIN_BUSY, bytes.min(BIN_BUSY - 1), Relaxed, Relaxed).is_ok()
+}
+
+/// Measures the recycle bin in a thread: SHQueryRecycleBinW walks every drive and can stall on an empty card reader (#720).
+/// Starts at most one query; a stale result is dropped if `empty_bin` cleared the bin meanwhile.
+pub fn measure_bin(done: impl FnOnce() + Send + 'static) {
+    if !begin_bin(&BIN_BYTES) {
+        return;
+    }
+    std::thread::spawn(move || {
+        if finish_bin(&BIN_BYTES, bin_bytes()) {
+            done();
+        }
+    });
+}
+
+fn format_bin(raw: u64) -> String {
+    match raw {
+        BIN_UNSET | BIN_BUSY => measuring_text(),
+        0 => t!("пуста", "empty", ja: "空", pt: "vazia", zh: "空", es: "vacía", de: "leer", fr: "vide", tr: "boş", tw: "空白").into(),
+        b => crate::power::size(b),
+    }
+}
+
+pub fn bin_text() -> String {
+    format_bin(BIN_BYTES.load(Relaxed))
+}
+
 /// Empties the recycle bin; Windows asks for the confirmation itself. Returns false when it was refused or cancelled.
 pub fn empty_bin(hwnd: HWND) -> bool {
     use windows_sys::Win32::UI::Shell::*;
-    unsafe { SHEmptyRecycleBinW(hwnd, null(), SHERB_NOSOUND) == 0 }
+    let ok = unsafe { SHEmptyRecycleBinW(hwnd, null(), SHERB_NOSOUND) == 0 };
+    if ok {
+        BIN_BYTES.store(0, Relaxed);
+    }
+    ok
 }
 
 // ---- night light ----
@@ -261,80 +307,25 @@ const NIGHT: &str = r"Software\WinRust\NightLight";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// The strengths on offer: Kelvin (0 = off).
-pub const NIGHT_STEPS: [u32; 5] = [0, 5500, 4800, 4200, 3600];
-pub const NIGHT_WARMTH: [u32; 4] = [5500, 4800, 4200, 3600];
-pub const NIGHT_START_HOURS: [u32; 7] = [17, 18, 19, 20, 21, 22, 23];
-pub const NIGHT_END_HOURS: [u32; 6] = [5, 6, 7, 8, 9, 10];
+pub const NIGHT_STEPS: [u32; 6] = [0, 5500, 4800, 4200, 3600, 2500];
 
 pub fn night_kelvin() -> u32 {
     sys::dword(HKEY_CURRENT_USER, NIGHT, "Kelvin").unwrap_or(0)
 }
 
-pub fn night_sched() -> bool {
-    sys::dword(HKEY_CURRENT_USER, NIGHT, "SchedOn").unwrap_or(0) != 0
-}
-
-pub fn night_hours() -> (u32, u32) {
-    let s = sys::dword(HKEY_CURRENT_USER, NIGHT, "StartHour").unwrap_or(21).min(23);
-    let e = sys::dword(HKEY_CURRENT_USER, NIGHT, "EndHour").unwrap_or(7).min(23);
-    (s, e)
-}
-
-pub fn night_sched_kelvin() -> u32 {
-    match sys::dword(HKEY_CURRENT_USER, NIGHT, "SchedKelvin").unwrap_or(4200) {
-        0 => 4200,
-        k => k,
-    }
-}
-
-pub fn night_start_text() -> String {
-    format!("{:02}:00", night_hours().0)
-}
-
-pub fn night_end_text() -> String {
-    format!("{:02}:00", night_hours().1)
-}
-
-pub fn night_sched_kelvin_text() -> String {
-    format!("{} K", night_sched_kelvin())
-}
-
 pub fn night_text() -> String {
     match night_kelvin() {
-        0 => t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關閉", id: "Mati").into(),
+        0 => t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關閉").into(),
         k => format!("{k} K"),
     }
 }
 
-pub fn scheduled_active(now_min: u32, start_h: u32, end_h: u32) -> bool {
-    let (s, e) = ((start_h % 24) * 60, (end_h % 24) * 60);
-    if s == e {
-        false
-    } else if s < e {
-        now_min >= s && now_min < e
-    } else {
-        now_min >= s || now_min < e
-    }
-}
-
-pub fn effective_night_kelvin(manual_k: u32, sched_on: bool, now_min: u32, start_h: u32, end_h: u32, sched_k: u32) -> u32 {
-    if manual_k > 0 {
-        manual_k
-    } else if sched_on && scheduled_active(now_min, start_h, end_h) {
-        sched_k.max(1000)
-    } else {
-        0
-    }
-}
-
-fn now_minutes() -> u32 {
-    let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
-    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
-    t.wHour as u32 * 60 + t.wMinute as u32
-}
-
-fn ensure_night_helper() {
-    if night_kelvin() > 0 || night_sched() {
+/// Switches the filter: the helper starts (and starts with Windows) while it is on, and puts the colours back when it is off.
+pub fn set_night(k: u32) {
+    sys::set_hkcu_dword(NIGHT, "Kelvin", k);
+    if k > 0 {
+        // the strength chosen last: the bar's Night light tile turns the filter back on at it, not at a fixed 4800 K
+        sys::set_hkcu_dword(NIGHT, "LastKelvin", k);
         if let Ok(exe) = std::env::current_exe() {
             sys::set_hkcu_string(RUN, "WinRustNightLight", &format!("\"{}\" --nightlight", exe.display()));
             use std::os::windows::process::CommandExt;
@@ -342,28 +333,6 @@ fn ensure_night_helper() {
         }
     } else {
         sys::set_hkcu_string(RUN, "WinRustNightLight", "");
-    }
-}
-
-/// Switches the filter: the helper starts (and starts with Windows) while manual or schedule is on, and puts the colours back when off.
-pub fn set_night(k: u32) {
-    sys::set_hkcu_dword(NIGHT, "Kelvin", k);
-    ensure_night_helper();
-}
-
-pub fn set_night_sched(on: bool) {
-    sys::set_hkcu_dword(NIGHT, "SchedOn", on as u32);
-    ensure_night_helper();
-}
-
-pub fn set_night_hours(start_h: u32, end_h: u32) {
-    sys::set_hkcu_dword(NIGHT, "StartHour", start_h % 24);
-    sys::set_hkcu_dword(NIGHT, "EndHour", end_h % 24);
-}
-
-pub fn set_night_sched_kelvin(k: u32) {
-    if k > 0 {
-        sys::set_hkcu_dword(NIGHT, "SchedKelvin", k);
     }
 }
 
@@ -377,7 +346,12 @@ pub fn gains(kelvin: u32) -> [f32; 3] {
 }
 
 fn ramp(k: u32) -> [[u16; 256]; 3] {
-    let g = if k == 0 { [1.0; 3] } else { gains(k) };
+    ramp_toward(k, 1.0)
+}
+
+/// `k`'s ramp taken only `share` (0..=1) of the way from neutral.
+fn ramp_toward(k: u32, share: f32) -> [[u16; 256]; 3] {
+    let g = if k == 0 { [1.0; 3] } else { gains(k).map(|c| 1.0 - share * (1.0 - c)) };
     let mut r = [[0u16; 256]; 3];
     for (c, ch) in r.iter_mut().enumerate() {
         for (i, v) in ch.iter_mut().enumerate() {
@@ -387,9 +361,12 @@ fn ramp(k: u32) -> [[u16; 256]; 3] {
     r
 }
 
-fn apply_ramp(k: u32) {
-    use windows_sys::Win32::{Graphics::Gdi::*, UI::ColorSystem::SetDeviceGammaRamp};
-    let r = ramp(k);
+type GammaRamp = [[u16; 256]; 3];
+type DisplayName = [u16; 32];
+
+/// Calls `f` with the device name and context of each display on the desktop.
+fn each_display(mut f: impl FnMut(DisplayName, windows_sys::Win32::Graphics::Gdi::HDC)) {
+    use windows_sys::Win32::Graphics::Gdi::*;
     for i in 0.. {
         let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
         dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
@@ -402,15 +379,80 @@ fn apply_ramp(k: u32) {
         unsafe {
             let dc = CreateDCW(wide("DISPLAY").as_ptr(), dd.DeviceName.as_ptr(), null(), null());
             if !dc.is_null() {
-                SetDeviceGammaRamp(dc, r.as_ptr() as _);
+                f(dd.DeviceName, dc);
                 DeleteDC(dc);
             }
         }
     }
 }
 
-/// The helper process: re-applies the filter every few seconds (a mode change or sleep resets it) and leaves, with the colours
-/// back, once the setting is off. A second copy exits at once.
+/// Try the requested ramp, then back off to the strongest reported successful ramp if rejected.
+fn apply_ramp(k: u32, write: &mut impl FnMut(&GammaRamp) -> bool) -> Option<GammaRamp> {
+    let r = ramp(k);
+    if write(&r) {
+        return Some(r);
+    }
+    if k == 0 {
+        return None;
+    }
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..7 {
+        let mid = (lo + hi) / 2.0;
+        if write(&ramp_toward(k, mid)) { lo = mid } else { hi = mid }
+    }
+    let accepted = ramp_toward(k, lo);
+    write(&accepted).then_some(accepted)
+}
+
+#[derive(Default)]
+struct DisplayRamp {
+    kelvin: Option<u32>,
+    written: Option<GammaRamp>,
+    shown: Option<GammaRamp>,
+    attempted: Duration,
+}
+
+impl DisplayRamp {
+    fn update(&mut self, k: u32, now: Duration, mut read: impl FnMut() -> Option<GammaRamp>, mut write: impl FnMut(&GammaRamp) -> bool) {
+        let before = read();
+        let changed = self.kelvin != Some(k);
+        if !changed {
+            let retry = now.saturating_sub(self.attempted) >= Duration::from_secs(3);
+            let needs_write = if self.written.is_none() {
+                retry // If the driver rejected even neutral, retry at the slow cadence.
+            } else {
+                match (self.shown, before) {
+                    (Some(shown), Some(current)) => shown != current,
+                    _ => retry,
+                }
+            };
+            if !needs_write {
+                return;
+            }
+            if let Some(r) = &self.written {
+                if write(r) {
+                    self.shown = confirmed_ramp(before, read(), r);
+                    self.attempted = now;
+                    return;
+                }
+            }
+        }
+        self.kelvin = Some(k);
+        self.attempted = now;
+        self.written = apply_ramp(k, &mut write);
+        self.shown = self.written.as_ref().and_then(|r| confirmed_ramp(before, read(), r));
+    }
+}
+
+/// A successful setter can silently leave the prior ramp unchanged. Accept a
+/// changed readback (the driver may round it) or an exact match, but retry
+/// an unconfirmed write at the slow cadence.
+fn confirmed_ramp(before: Option<GammaRamp>, after: Option<GammaRamp>, requested: &GammaRamp) -> Option<GammaRamp> {
+    after.filter(|shown| shown == requested || before.is_some_and(|previous| previous != *shown))
+}
+
+/// The helper process keeps the filter on, using remembered ramps to recover after resets without visibly probing
+/// again. It leaves with normal colours when the setting is turned off. A second copy exits at once.
 pub fn night_helper() {
     use windows_sys::Win32::System::Threading::CreateMutexW;
     unsafe {
@@ -419,16 +461,156 @@ pub fn night_helper() {
             return;
         }
     }
+    use std::collections::BTreeMap;
+    use windows_sys::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
+    let start = std::time::Instant::now();
+    let mut displays = BTreeMap::<DisplayName, DisplayRamp>::new();
     loop {
-        let manual = night_kelvin();
-        let sched = night_sched();
-        let (sh, eh) = night_hours();
-        let k = effective_night_kelvin(manual, sched, now_minutes(), sh, eh, night_sched_kelvin());
-        apply_ramp(k);
-        if manual == 0 && !sched {
+        let k = night_kelvin();
+        let now = start.elapsed();
+        let mut connected = Vec::new();
+        each_display(|name, dc| {
+            connected.push(name);
+            displays.entry(name).or_default().update(
+                k,
+                now,
+                || unsafe {
+                    let mut r = [[0u16; 256]; 3];
+                    (GetDeviceGammaRamp(dc, r.as_mut_ptr() as _) != 0).then_some(r)
+                },
+                |r| unsafe { SetDeviceGammaRamp(dc, r.as_ptr() as _) != 0 },
+            );
+        });
+        displays.retain(|name, _| connected.contains(name));
+        if k == 0 {
             return;
         }
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod night_ramp_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct Driver {
+        current: GammaRamp,
+        minimum_blue: u16,
+        readable: bool,
+        ignores_writes: bool,
+        writes: Vec<GammaRamp>,
+    }
+
+    impl Driver {
+        fn new(minimum_blue: u16, readable: bool) -> Self {
+            Self { current: ramp(0), minimum_blue, readable, ignores_writes: false, writes: vec![] }
+        }
+
+        fn tick(driver: &RefCell<Self>, state: &mut DisplayRamp, k: u32, elapsed_ms: u64) {
+            state.update(
+                k,
+                Duration::from_millis(elapsed_ms),
+                || {
+                    let d = driver.borrow();
+                    d.readable.then_some(d.current)
+                },
+                |r| {
+                    let mut d = driver.borrow_mut();
+                    d.writes.push(*r);
+                    if r[2][255] < d.minimum_blue {
+                        return false;
+                    }
+                    if d.ignores_writes {
+                        return true;
+                    }
+                    d.current = *r;
+                    // Some drivers round the value they accepted.
+                    d.current[2][255] &= !1;
+                    true
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn stable_readable_display_does_not_spend_each_tick_probing_and_resets_reuse_one_write() {
+        let driver = RefCell::new(Driver::new(32859, true));
+        let mut state = DisplayRamp::default();
+        Driver::tick(&driver, &mut state, 2500, 0);
+        assert_eq!(driver.borrow().writes.len(), 9);
+        assert_eq!([driver.borrow().current[1][255], driver.borrow().current[2][255]], [48584, 32860]);
+        let cached = state.written.unwrap();
+        driver.borrow_mut().writes.clear();
+        for elapsed_ms in (250..=30_000).step_by(250) {
+            Driver::tick(&driver, &mut state, 2500, elapsed_ms);
+        }
+        assert!(driver.borrow().writes.is_empty());
+        driver.borrow_mut().current = ramp(0);
+        Driver::tick(&driver, &mut state, 2500, 30_250);
+        assert_eq!(driver.borrow().writes.as_slice(), &[cached]);
+    }
+
+    #[test]
+    fn unreadable_display_retries_the_cached_ramp_and_does_not_touch_a_readable_neighbor() {
+        let left = RefCell::new(Driver::new(32859, true));
+        let right = RefCell::new(Driver::new(32859, false));
+        let (mut l, mut r) = (DisplayRamp::default(), DisplayRamp::default());
+        Driver::tick(&left, &mut l, 2500, 0);
+        Driver::tick(&right, &mut r, 2500, 0);
+        left.borrow_mut().writes.clear();
+        right.borrow_mut().writes.clear();
+        Driver::tick(&left, &mut l, 2500, 2999);
+        Driver::tick(&right, &mut r, 2500, 2999);
+        assert!(right.borrow().writes.is_empty());
+        Driver::tick(&left, &mut l, 2500, 3000);
+        Driver::tick(&right, &mut r, 2500, 3000);
+        assert!(left.borrow().writes.is_empty());
+        assert_eq!(right.borrow().writes.as_slice(), &[r.written.unwrap()]);
+    }
+
+    #[test]
+    fn silent_success_uses_slow_cached_retry_until_readback_confirms_the_change() {
+        let driver = RefCell::new(Driver::new(32859, true));
+        driver.borrow_mut().ignores_writes = true;
+        let mut state = DisplayRamp::default();
+        Driver::tick(&driver, &mut state, 2500, 0);
+        let cached = state.written.unwrap();
+        assert!(state.shown.is_none());
+        driver.borrow_mut().writes.clear();
+        for elapsed in (250..3000).step_by(250) {
+            Driver::tick(&driver, &mut state, 2500, elapsed);
+        }
+        assert!(driver.borrow().writes.is_empty());
+        Driver::tick(&driver, &mut state, 2500, 3000);
+        assert_eq!(driver.borrow().writes.as_slice(), &[cached]);
+        assert!(state.shown.is_none());
+        driver.borrow_mut().ignores_writes = false;
+        Driver::tick(&driver, &mut state, 2500, 6000);
+        assert_eq!(driver.borrow().writes.as_slice(), &[cached, cached]);
+        assert_eq!(state.shown, Some(driver.borrow().current));
+        Driver::tick(&driver, &mut state, 2500, 9000);
+        assert_eq!(driver.borrow().writes.as_slice(), &[cached, cached]);
+    }
+
+    #[test]
+    fn rejected_cached_ramp_is_reprobed_and_strength_changes_use_fresh_ramps() {
+        let driver = RefCell::new(Driver::new(32859, true));
+        let mut state = DisplayRamp::default();
+        Driver::tick(&driver, &mut state, 2500, 0);
+        {
+            let mut d = driver.borrow_mut();
+            d.minimum_blue = 40_000;
+            d.current = ramp(0);
+            d.writes.clear();
+        }
+        Driver::tick(&driver, &mut state, 2500, 250);
+        assert_eq!(driver.borrow().writes.len(), 10);
+        assert!(state.written.unwrap()[2][255] >= 40_000);
+        driver.borrow_mut().writes.clear();
+        Driver::tick(&driver, &mut state, 5500, 500);
+        Driver::tick(&driver, &mut state, 0, 750);
+        assert_eq!(driver.borrow().writes.as_slice(), &[ramp(5500), ramp(0)]);
     }
 }
 
@@ -437,31 +619,133 @@ pub fn night_helper() {
 #[derive(Clone)]
 pub struct App {
     pub name: String,
+    pub search_name: String,
     pub version: String,
     pub uninstall: String,
     pub date: String, // "YYYYMMDD", empty when the program did not say
     pub kb: u32,
+    /// (file, index) of the program's icon, as Windows' own list finds it; None: the generic program icon.
+    pub icon: Option<(String, i32)>,
+}
+
+/// `%NAME%` replaced by the environment variable; an unknown one is left as it is.
+fn expand(s: &str) -> String {
+    let (mut out, mut rest) = (String::new(), s);
+    while let Some(a) = rest.find('%') {
+        let Some(b) = rest[a + 1..].find('%') else { break };
+        let name = &rest[a + 1..a + 1 + b];
+        match std::env::var(name) {
+            Ok(v) if !name.is_empty() => {
+                out.push_str(&rest[..a]);
+                out.push_str(&v);
+            }
+            _ => out.push_str(&rest[..a + 2 + b]),
+        }
+        rest = &rest[a + 2 + b..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// "path,index" split at a trailing integer; a comma inside a folder name is no index.
+fn split_index(s: &str) -> (&str, &str) {
+    match s.rsplit_once(',') {
+        Some((p, i)) if i.trim().parse::<i32>().is_ok() => (p, i),
+        _ => (s, ""),
+    }
+}
+
+/// A DisplayIcon or ProductIcon value: a path, quoted or not, optionally followed by ",index" (negative: a resource id),
+/// also written with the index inside the quotes.
+pub fn icon_spec(s: &str) -> Option<(String, i32)> {
+    let s = s.trim();
+    let (path, rest) = if let Some(q) = s.strip_prefix('"') {
+        let end = q.find('"')?;
+        let after = q[end + 1..].trim().trim_start_matches(',');
+        if after.trim().is_empty() { split_index(&q[..end]) } else { (&q[..end], after) }
+    } else {
+        split_index(s)
+    };
+    let index = rest.trim().parse().unwrap_or(0);
+    let path = expand(path.trim());
+    (!path.is_empty()).then_some((path, index))
+}
+
+/// The exe an uninstall command starts, unless it is a generic host (msiexec, rundll32 ...) whose icon says nothing.
+pub fn uninstaller_exe(cmd: &str) -> Option<String> {
+    let c = cmd.trim();
+    let exe = if let Some(q) = c.strip_prefix('"') {
+        &q[..q.find('"')?]
+    } else {
+        &c[..c.to_ascii_lowercase().find(".exe")? + 4]
+    };
+    let name = Path::new(exe).file_name()?.to_string_lossy().to_ascii_lowercase();
+    if ["msiexec.exe", "rundll32.exe", "cmd.exe", "powershell.exe", "wscript.exe", "cscript.exe"].contains(&name.as_str()) {
+        return None;
+    }
+    Some(expand(exe))
+}
+
+/// Windows Installer's packed form of a product code ({GUID}): the key name under Installer\Products.
+pub fn packed_guid(code: &str) -> Option<String> {
+    let h: Vec<char> = code.trim_start_matches('{').trim_end_matches('}').chars().filter(|&c| c != '-').collect();
+    if h.len() != 32 || !h.iter().all(char::is_ascii_hexdigit) || code.len() != 38 {
+        return None;
+    }
+    let mut s: String = [0..8, 8..12, 12..16].into_iter().flat_map(|r| h[r].iter().rev().copied().collect::<Vec<_>>()).collect();
+    for i in (16..32).step_by(2) {
+        s.push(h[i + 1]);
+        s.push(h[i]);
+    }
+    Some(s.to_ascii_uppercase())
+}
+
+/// The icon Windows' list shows: DisplayIcon, else the icon an MSI package registered, else the uninstaller's own.
+fn app_icon(root: HKEY, key: &str, sub: &str, cmd: &str) -> Option<(String, i32)> {
+    let msi = || {
+        let p = packed_guid(sub)?;
+        sys::string_long(HKEY_LOCAL_MACHINE, &format!(r"SOFTWARE\Classes\Installer\Products\{p}"), "ProductIcon")
+            .or_else(|| sys::string_long(HKEY_CURRENT_USER, &format!(r"Software\Microsoft\Installer\Products\{p}"), "ProductIcon"))
+    };
+    // a source whose file is missing gives way to the next one; network paths are skipped, so that drawing the list
+    // never waits for a share that is offline
+    let usable = |(f, i): (String, i32)| (!f.starts_with(r"\\") && Path::new(&f).is_file()).then_some((f, i));
+    sys::string_long(root, key, "DisplayIcon")
+        .and_then(|s| icon_spec(&s))
+        .and_then(usable)
+        .or_else(|| msi().and_then(|s| icon_spec(&s)).and_then(usable))
+        .or_else(|| uninstaller_exe(cmd).map(|e| (e, 0)).and_then(usable))
 }
 
 /// The programs of the classic list (HKLM 64/32-bit and HKCU), by name; components and updates are left out.
 pub fn programs() -> Vec<App> {
+    use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW};
+    // Read all fields through one handle per program, including early exits for hidden entries.
+    struct Key(HKEY);
+    impl Drop for Key {
+        fn drop(&mut self) { unsafe { RegCloseKey(self.0) }; }
+    }
     let base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
     let wow = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
     let mut out: Vec<App> = vec![];
     for (root, path) in [(HKEY_LOCAL_MACHINE, base), (HKEY_LOCAL_MACHINE, wow), (HKEY_CURRENT_USER, base)] {
         for sub in sys::subkeys(root, path) {
-            let key = format!(r"{path}\{sub}");
-            let Some(name) = sys::string_long(root, &key, "DisplayName").filter(|n| !n.trim().is_empty()) else { continue };
-            let Some(cmd) = sys::string_long(root, &key, "UninstallString").filter(|c| !c.trim().is_empty()) else { continue };
-            if sys::dword(root, &key, "SystemComponent") == Some(1) || sys::string_long(root, &key, "ParentKeyName").is_some() {
+            let mut h = null_mut();
+            let path = wide(&format!(r"{path}\{sub}"));
+            if unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_QUERY_VALUE, &mut h) } != ERROR_SUCCESS { continue; }
+            let key = Key(h);
+            let Some(name) = sys::string_long(key.0, "", "DisplayName").filter(|n| !n.trim().is_empty()) else { continue };
+            let Some(cmd) = sys::string_long(key.0, "", "UninstallString").filter(|c| !c.trim().is_empty()) else { continue };
+            if sys::dword(key.0, "", "SystemComponent") == Some(1) || sys::string_long(key.0, "", "ParentKeyName").is_some() {
                 continue;
             }
             if !out.iter().any(|a| a.name == name) {
-                out.push(App { date: sys::string(root, &key, "InstallDate").unwrap_or_default(), kb: sys::dword(root, &key, "EstimatedSize").unwrap_or(0), version: sys::string_long(root, &key, "DisplayVersion").unwrap_or_default(), name, uninstall: cmd });
+                let icon = app_icon(key.0, "", &sub, &cmd);
+                out.push(App { date: sys::string(key.0, "", "InstallDate").unwrap_or_default(), kb: sys::dword(key.0, "", "EstimatedSize").unwrap_or(0), version: sys::string_long(key.0, "", "DisplayVersion").unwrap_or_default(), search_name: name.to_lowercase(), name, uninstall: cmd, icon });
             }
         }
     }
-    out.sort_by_key(|a| a.name.to_lowercase());
+    out.sort_by(|a, b| a.search_name.cmp(&b.search_name));
     out
 }
 
@@ -504,6 +788,11 @@ mod tests {
         assert_eq!(r[0][255], 65535);
         assert!(r[2][255] < r[0][255]);
         assert_eq!(ramp(0)[2][255], 65535);
+        // part of the way: between neutral and the full filter
+        let (full, half) = (ramp(2500)[2][255], ramp_toward(2500, 0.5)[2][255]);
+        assert!(full < half && half < 65535);
+        assert_eq!(ramp_toward(2500, 0.0)[2][255], 65535);
+        assert_eq!(ramp_toward(2500, 1.0), ramp(2500));
     }
 
     #[test]
@@ -520,15 +809,33 @@ mod tests {
     }
 
     #[test]
-    fn night_schedule_wraps_past_midnight_and_same_day() {
-        assert!(scheduled_active(22 * 60, 21, 7));
-        assert!(scheduled_active(2 * 60, 21, 7));
-        assert!(!scheduled_active(12 * 60, 21, 7));
-        assert!(scheduled_active(19 * 60, 18, 22));
-        assert!(!scheduled_active(22 * 60, 18, 22));
-        assert_eq!(effective_night_kelvin(4800, true, 12 * 60, 21, 7, 3600), 4800);
-        assert_eq!(effective_night_kelvin(0, true, 23 * 60, 21, 7, 3600), 3600);
-        assert_eq!(effective_night_kelvin(0, true, 12 * 60, 21, 7, 3600), 0);
+    fn program_icons_are_read_like_windows_list() {
+        let s = |p: &str, i| Some((p.to_string(), i));
+        assert_eq!(icon_spec(r"C:\Apps\a.exe"), s(r"C:\Apps\a.exe", 0));
+        assert_eq!(icon_spec(r"C:\Apps\a.exe,3"), s(r"C:\Apps\a.exe", 3));
+        assert_eq!(icon_spec(r#""C:\Program Files\b\b.exe",-101"#), s(r"C:\Program Files\b\b.exe", -101));
+        assert_eq!(icon_spec(r#""C:\Program Files\b\b.ico""#), s(r"C:\Program Files\b\b.ico", 0));
+        assert_eq!(icon_spec(r"C:\a,b\c.ico"), s(r"C:\a,b\c.ico", 0)); // a comma in a folder name is no index
+        assert_eq!(icon_spec(r"%RS_ICON_TEST_UNSET%\x.ico"), s(r"%RS_ICON_TEST_UNSET%\x.ico", 0));
+        assert_eq!(icon_spec(r#""C:\Apps\a.exe,2""#), s(r"C:\Apps\a.exe", 2)); // the index inside the quotes
+        assert_eq!(icon_spec("  "), None);
+        assert!(!expand("%SystemRoot%").contains('%'));
+    }
+
+    #[test]
+    fn the_uninstaller_icon_is_used_only_for_its_own_exe() {
+        assert_eq!(uninstaller_exe(r#""C:\Program Files\EqualizerAPO\Uninstall.exe""#).as_deref(), Some(r"C:\Program Files\EqualizerAPO\Uninstall.exe"));
+        assert_eq!(uninstaller_exe(r"C:\Apps\x\unins000.EXE /SILENT").as_deref(), Some(r"C:\Apps\x\unins000.EXE"));
+        assert_eq!(uninstaller_exe("MsiExec.exe /X{1D8E6291-B0D5-35EC-8441-6616F567A0F7}"), None);
+        assert_eq!(uninstaller_exe(r"rundll32.exe C:\x.dll,Uninstall"), None);
+        assert_eq!(uninstaller_exe("uninstall"), None);
+    }
+
+    #[test]
+    fn msi_product_codes_pack_like_windows_installer() {
+        assert_eq!(packed_guid("{90120000-0030-0000-0000-0000000FF1CE}").as_deref(), Some("00002109030000000000000000F01FEC"));
+        assert_eq!(packed_guid("WinRust"), None);
+        assert_eq!(packed_guid("{90120000-0030-0000-0000-0000000FF1C}"), None);
     }
 }
 
@@ -543,5 +850,36 @@ mod live {
         println!("proxy: {} | pac: {}", proxy_text(), pac_text());
         println!("programs: {}", programs().len());
         println!("bin: {} bytes, night: {}", bin_bytes(), night_text());
+    }
+}
+
+#[cfg(test)]
+mod bin_tests {
+    use super::*;
+
+    #[test]
+    fn measure_runs_once_and_does_not_overwrite_emptied_bin() {
+        let slot = AtomicU64::new(BIN_UNSET);
+        assert!(begin_bin(&slot));
+        assert!(!begin_bin(&slot), "already measuring");
+        assert!(finish_bin(&slot, 4096));
+        assert_eq!(slot.load(Relaxed), 4096);
+        assert!(!begin_bin(&slot), "already cached");
+
+        // emptying while a slow query is in flight wins over the stale result
+        let raced = AtomicU64::new(BIN_UNSET);
+        assert!(begin_bin(&raced));
+        raced.store(0, Relaxed);
+        assert!(!finish_bin(&raced, 999_999));
+        assert_eq!(raced.load(Relaxed), 0);
+        assert!(!begin_bin(&raced), "emptied bin stays cached at 0");
+    }
+
+    #[test]
+    fn bin_label_matches_sentinel_and_size_states() {
+        assert_eq!(format_bin(BIN_UNSET), "считаю…");
+        assert_eq!(format_bin(BIN_BUSY), "считаю…");
+        assert_eq!(format_bin(0), "пуста");
+        assert_eq!(format_bin(2048), crate::power::size(2048));
     }
 }
