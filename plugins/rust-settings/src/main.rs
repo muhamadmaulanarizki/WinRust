@@ -528,8 +528,8 @@ fn bars(q: u32) -> u32 {
 fn wifi_note(n: &wifi::Net) -> String {
     use wifi::Sec::*;
     match (n.connected, &n.profile, n.sec) {
-        (true, ..) => t!("Подключено  ·  правый клик: отключить, забыть", "Connected  ·  right click: disconnect, forget", ja: "接続済み  ·  右クリック: 切断、削除", pt: "Conectado  ·  botão direito: desconectar, esquecer", zh: "已连接  ·  右键：断开、忘记", es: "Conectado  ·  clic derecho: desconectar, olvidar", de: "Verbunden  ·  Rechtsklick: trennen, entfernen", fr: "Connecté  ·  clic droit : déconnecter ou oublier", tr: "Bağlı · sağ tık: bağlantıyı kes, unut", tw: "已連線  ·  按右鍵：中斷連線、忘記網路").into(),
-        (_, Some(_), _) => t!("Сохранена", "Saved", ja: "保存済み", pt: "Salva", zh: "已保存", es: "Guardada", de: "Gespeichert", fr: "Enregistré", tr: "Kaydedildi", tw: "已儲存").into(),
+        (true, ..) => t!("Подключено  ·  правый клик: отключить, забыть", "Connected  ·  right click: disconnect, forget", ja: "接続済み  ·  右クリック: 切断、削除", pt: "Conectado  ·  botão direito: desconectar, esquecer", zh: "已连接  ·  右键：断开、忘记", es: "Conectado  ·  clic derecho: desconectar, olvidar", de: "Verbunden  ·  Rechtsklick: trennen, entfernen", fr: "Connecté  ·  clic droit : déconnecter ou oublier", tr: "Bağlı · sağ tık: bağlantıyı kes, unut", tw: "已連線  ·  按右鍵：中斷連線、忘記網路", id: "Terhubung  ·  klik kanan: putus, lihat password, lupakan").into(),
+        (_, Some(_), _) => t!("Сохранена", "Saved", ja: "保存済み", pt: "Salva", zh: "已保存", es: "Guardada", de: "Gespeichert", fr: "Enregistré", tr: "Kaydedildi", tw: "已儲存", id: "Tersimpan").into(),
         (_, _, None) if n.eap.is_some() => t!("Корпоративная (802.1X)  ·  имя и пароль", "Enterprise (802.1X)  ·  user name and password", ja: "エンタープライズ (802.1X)  ·  ユーザー名とパスワード", pt: "Empresarial (802.1X)  ·  nome de usuário e senha", zh: "企业级 (802.1X)  ·  用户名和密码", es: "Empresarial (802.1X)  ·  nombre de usuario y contraseña", de: "Unternehmen (802.1X)  ·  Benutzername und Kennwort", fr: "Entreprise (802.1X)  ·  nom d’utilisateur et mot de passe", tr: "Kurumsal (802.1X) · kullanıcı adı ve parola", tw: "企業版 (802.1X)  ·  使用者名稱與密碼").into(),
         (_, _, None) => t!("Корпоративная, сертификатом: не поддерживается", "Enterprise with certificates: not supported", ja: "証明書を使うエンタープライズ: 非対応", pt: "Empresarial com certificados: sem suporte", zh: "证书认证的企业级网络：不支持", es: "Empresarial con certificados: no compatible", de: "Unternehmen mit Zertifikaten: nicht unterstützt", fr: "Entreprise avec certificats : non pris en charge", tr: "Sertifikalı kurumsal ağ: desteklenmiyor", tw: "不支援使用憑證的企業網路").into(),
         (_, _, Some(Open | Owe)) => t!("Открытая сеть", "Open network", ja: "オープン ネットワーク", pt: "Rede aberta", zh: "开放网络", es: "Red abierta", de: "Offenes Netzwerk", fr: "Réseau ouvert", tr: "Açık ağ", tw: "開放式網路").into(),
@@ -1942,9 +1942,17 @@ unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
         });
         let Some(n) = hit else { return };
         let Some(profile) = n.profile.clone() else { return };
-        let (on, off, forget) = (wide(t!("Подключить", "Connect", ja: "接続", pt: "Conectar", zh: "连接", es: "Conectar", de: "Verbinden", fr: "Connecter", tr: "Bağlan", tw: "連線")), wide(t!("Отключить", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接", es: "Desconectar", de: "Trennen", fr: "Déconnecter", tr: "Bağlantıyı kes", tw: "中斷連線")), wide(t!("Забыть сеть", "Forget network", ja: "ネットワークを削除", pt: "Esquecer rede", zh: "忘记网络", es: "Olvidar red", de: "Netzwerk entfernen", fr: "Oublier le réseau", tr: "Ağı unut", tw: "忘記網路")));
+        let (on, off, show_pw, forget) = (
+            wide(t!("Подключить", "Connect", ja: "接続", pt: "Conectar", zh: "连接", es: "Conectar", de: "Verbinden", fr: "Connecter", tr: "Bağlan", tw: "連線", id: "Hubungkan")),
+            wide(t!("Отключить", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接", es: "Desconectar", de: "Trennen", fr: "Déconnecter", tr: "Bağlantıyı kes", tw: "中斷連線", id: "Putuskan")),
+            wide(t!("Показать пароль", "Show password", id: "Lihat password")),
+            wide(t!("Забыть сеть", "Forget network", ja: "ネットワークを削除", pt: "Esquecer rede", zh: "忘记网络", es: "Olvidar red", de: "Netzwerk entfernen", fr: "Oublier le réseau", tr: "Ağı unut", tw: "忘記網路", id: "Lupakan jaringan")),
+        );
         let m = CreatePopupMenu();
         AppendMenuW(m, MF_STRING, 1, if n.connected { off.as_ptr() } else { on.as_ptr() });
+        if n.sec.is_none_or(|s| s.needs_key()) {
+            AppendMenuW(m, MF_STRING, 3, show_pw.as_ptr());
+        }
         AppendMenuW(m, MF_STRING, 2, forget.as_ptr());
         let mut pt = POINT { x, y };
         ClientToScreen(hwnd, &mut pt);
@@ -1954,10 +1962,53 @@ unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
             1 if n.connected => drop(wifi::disconnect()),
             1 => wifi_click(hwnd, n),
             2 => drop(wifi::forget(&profile)),
+            3 => {
+                let title = wide(&format!("Wi-Fi · {}", n.ssid));
+                match wifi::profile_key(&n.iface, &profile) {
+                    Some(key) => {
+                        copy_clip_text(&key);
+                        let body = wide(&format!(
+                            "{}: {key}\n\n{}",
+                            t!("Пароль", "Password", id: "Password"),
+                            t!("Скопировано в буфер обмена.", "Copied to clipboard.", id: "Sudah disalin ke clipboard.")
+                        ));
+                        MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+                    }
+                    None => {
+                        let body = wide(t!(
+                            "Не удалось получить пароль. Возможно, это открытая или корпоративная сеть, либо нужны права администратора.",
+                            "Could not retrieve the password. This may be an open/enterprise network or require administrator rights.",
+                            id: "Password tidak dapat diambil. Mungkin jaringan terbuka/enterprise atau membutuhkan hak Administrator."
+                        ));
+                        MessageBoxW(hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
+                    }
+                }
+                return;
+            }
             _ => return,
         }
         SetTimer(hwnd, 2, 1500, None);
         InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+unsafe fn copy_clip_text(text: &str) {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    let w = wide(text);
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return;
+        }
+        EmptyClipboard();
+        let g = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
+        if !g.is_null() {
+            std::ptr::copy_nonoverlapping(w.as_ptr(), GlobalLock(g) as *mut u16, w.len());
+            GlobalUnlock(g);
+            if SetClipboardData(13, g as _).is_null() {
+                GlobalFree(g);
+            }
+        }
+        CloseClipboard();
     }
 }
 

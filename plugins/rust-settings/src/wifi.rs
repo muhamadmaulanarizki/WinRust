@@ -248,6 +248,41 @@ pub fn forget(profile: &str) -> bool {
     open_all().is_some_and(|(c, guids)| guids.iter().fold(false, |any, g| unsafe { WlanDeleteProfile(c.0, g, wide(profile).as_ptr(), null()) == 0 } || any))
 }
 
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Extracts `<keyMaterial>...</keyMaterial>` from a WLAN profile XML returned with `WLAN_PROFILE_GET_PLAINTEXT_KEY`.
+pub fn parse_key_material(xml: &str) -> Option<String> {
+    if xml.contains("<protected>true</protected>") {
+        return None;
+    }
+    let start = xml.find("<keyMaterial>")? + "<keyMaterial>".len();
+    let end = xml[start..].find("</keyMaterial>")? + start;
+    let key = xml_unescape(&xml[start..end]);
+    (!key.is_empty()).then_some(key)
+}
+
+/// Reads the saved Wi-Fi password (plaintext key) for `profile` using `WlanGetProfile` (`WLAN_PROFILE_GET_PLAINTEXT_KEY`).
+pub fn profile_key(iface: &GUID, profile: &str) -> Option<String> {
+    let (c, _) = open_all()?;
+    let mut xml_ptr: windows_sys::core::PWSTR = null_mut();
+    let mut flags = WLAN_PROFILE_GET_PLAINTEXT_KEY;
+    let mut access = 0u32;
+    let rc = unsafe { WlanGetProfile(c.0, iface, wide(profile).as_ptr(), null(), &mut xml_ptr, &mut flags, &mut access) };
+    if rc != 0 || xml_ptr.is_null() {
+        return None;
+    }
+    let len = unsafe { (0..).take_while(|&i| *xml_ptr.add(i) != 0).count() };
+    let xml = unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(xml_ptr, len)) };
+    unsafe { WlanFreeMemory(xml_ptr as _) };
+    parse_key_material(&xml)
+}
+
 /// Windows' own (localized) text for a WLAN reason code.
 pub fn reason_text(code: u32) -> String {
     let mut buf = [0u16; 512];
@@ -466,6 +501,15 @@ mod tests {
         assert!(x.contains("<nonBroadcast>true</nonBroadcast>") && x.contains("<authentication>WPA2PSK</authentication><encryption>AES</encryption>"));
         let o = profile_xml("open", b"open", Sec::Open, "", "", false);
         assert!(!o.contains("sharedKey") && !o.contains("nonBroadcast") && o.contains("<encryption>none</encryption>"));
+    }
+
+    #[test]
+    fn extracts_and_unescapes_key_material() {
+        let xml = "<sharedKey><protected>false</protected><keyMaterial>p&amp;ss&lt;1&gt;</keyMaterial></sharedKey>";
+        assert_eq!(parse_key_material(xml).as_deref(), Some("p&ss<1>"));
+        let enc = "<sharedKey><protected>true</protected><keyMaterial>010000</keyMaterial></sharedKey>";
+        assert_eq!(parse_key_material(enc), None);
+        assert_eq!(parse_key_material("<WLANProfile></WLANProfile>"), None);
     }
 }
 
