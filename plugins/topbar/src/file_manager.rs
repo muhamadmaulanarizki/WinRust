@@ -7,8 +7,19 @@ pub(super) const NAME: &str = "Rust Explorer";
 pub(super) const UNPINNED: &str = "winrust:file-manager|";
 const EXPLORER_AUMID: &str = "microsoft.windows.explorer";
 
+static HAS_REPLACEMENT: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     pub(super) static INSTALLED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+pub(super) fn set_replacement(replacement: Option<PathBuf>) {
+    HAS_REPLACEMENT.store(replacement.is_some(), Relaxed);
+    INSTALLED.set(replacement);
+}
+
+pub(super) fn has_replacement() -> bool {
+    HAS_REPLACEMENT.load(Relaxed)
 }
 
 pub(super) fn replacement() -> Option<PathBuf> {

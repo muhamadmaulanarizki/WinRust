@@ -366,7 +366,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             if let Some(act) = match_shell_hook(&sc::cached_table(), cur, k.vkCode) {
                 if !sc::is_modifier_vk(k.vkCode) {
                     let files_default = sc::cached(Action::ShellOpenFiles) == Action::ShellOpenFiles.default();
-                    if owns_shell_hook(act, files_default, file_manager::replacement().is_some()) {
+                    if owns_shell_hook(act, files_default, file_manager::has_replacement()) {
                         if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
                             eat_win();
                             match act {
