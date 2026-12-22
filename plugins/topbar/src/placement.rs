@@ -124,11 +124,18 @@ pub(super) unsafe fn set_work_area(mut want: RECT) {
         SystemParametersInfoW(SPI_SETWORKAREA, 0, &mut want as *mut _ as *mut _, 0);
         PostMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA as usize, 0);
     }
+    // the desktop icon list too: with the bar on the top edge Explorer only keeps new icons (a file saved to the
+    // Desktop) inside the work area when it knows it, otherwise they land behind the bar
+    desk_icons::apply(want);
     let refit_all = DISPLAY_AT.get() != 0 && now_ms().saturating_sub(DISPLAY_AT.get()) < 2500;
     if changed || refit_all {
         let wf = WorkFit { mon, screen: mi.rcMonitor, old: cur, want, refit_all };
         EnumWindows(Some(fit_maximized), &wf as *const WorkFit as isize);
     }
+}
+
+fn cached_work((left, top, right, bottom): (i32, i32, i32, i32)) -> Option<RECT> {
+    (left < right && top < bottom).then_some(RECT { left, top, right, bottom })
 }
 
 /// Restores the main bar's work area after Explorer overwrites it. If the bar's monitor changed, re-places the bar;
@@ -139,9 +146,8 @@ pub(super) unsafe fn fix_work_area_drift(hwnd: HWND) {
         place(hwnd);
         return;
     }
-    let (left, top, right, bottom) = BAR_WORK.get();
-    if left >= 0 {
-        set_work_area(RECT { left, top, right, bottom });
+    if let Some(want) = cached_work(BAR_WORK.get()) {
+        set_work_area(want);
     }
     // the other monitors too: after a restart Explorer's hidden secondary taskbars gave their strips back after our bars
     // had claimed theirs, and only the primary was put right, so maximized windows went under the side bars for good
@@ -150,13 +156,12 @@ pub(super) unsafe fn fix_work_area_drift(hwnd: HWND) {
 
 /// Explorer and display changes can reset the work area after the bar has already claimed its edge.
 pub(super) unsafe fn work_area_drifted() -> bool {
-    let want = BAR_WORK.get();
-    if want.0 < 0 { return false; }
+    let Some(want) = cached_work(BAR_WORK.get()) else { return false };
     let mut mi: MONITORINFO = zeroed();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
-    let hmon = MonitorFromRect(&RECT { left: want.0, top: want.1, right: want.2, bottom: want.3 }, MONITOR_DEFAULTTONEAREST);
+    let hmon = MonitorFromRect(&want, MONITOR_DEFAULTTONEAREST);
     let main = (GetMonitorInfoW(hmon, &mut mi) != 0)
-        .then_some(([want.0, want.1, want.2, want.3], [mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom]));
+        .then_some(([want.left, want.top, want.right, want.bottom], [mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom]));
     second::drifted(main) // and every other monitor: a fullscreen app can reset one without touching the bar's (#601)
 }
 
@@ -213,7 +218,7 @@ pub(super) unsafe extern "system" fn fit_maximized(h: HWND, lp: isize) -> i32 {
         return 1;
     }
     let style = GetWindowLongW(h, GWL_STYLE) as u32;
-    if covers_monitor(r, wf.screen, style & WS_CAPTION == WS_CAPTION, true) {
+    if covers_monitor(r, wf.screen, style & WS_CAPTION == WS_CAPTION, true, || None) {
         return 1; // borderless fullscreen window with WS_MAXIMIZE set: leave it alone
     }
     let pad = GetSystemMetrics(SM_CXPADDEDBORDER);
@@ -297,4 +302,11 @@ pub(super) unsafe fn fit_restored(w: HWND) {
     }
     let work = mi.rcWork;
     SetWindowPos(w, null_mut(), work.left, work.top, work.right - work.left, work.bottom - work.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+}
+
+#[cfg(test)]
+#[test]
+fn negative_monitor_coordinates_are_not_an_empty_reservation() {
+    assert!(cached_work((-1920, 40, 0, 1080)).is_some());
+    assert!(cached_work((-1, -1, -1, -1)).is_none());
 }

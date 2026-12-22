@@ -91,10 +91,9 @@ pub(super) unsafe fn fit_content_w() -> Option<i32> {
     if !fit::keep_natural_widths(opt(Opt::FitContent) != 0, floating_bar()) || vert() {
         return None;
     }
-    let size = i18n::style::bar_size() as usize % 4;
-    let label_max = sc(160 + [-12, 0, 20, -24][size]);
+    let (_, _, label_max) = bar_button_limits();
     let start_left = i18n::style::start_left();
-    let gap = sc(4);
+    let gap = bar_gap();
     let (compact_n, labeled_n) = if show_labels() {
         let n = primary_n();
         BTNS.with_borrow(|buttons| {
@@ -113,9 +112,10 @@ pub(super) unsafe fn fit_content_w() -> Option<i32> {
     let compact_w = fit::compact_width(icon_px(), icon_air());
     let left = sc(GEAR_X.0)
         + if start_left { compact_w + gap } else { 0 }
-        + if opt(Opt::NoGear) == 0 { sc(GEAR_X.1 + 6) } else { 0 };
+        + if gear_on_bar() { sc(GEAR_X.1 + 6) } else { 0 };
     let right = sc(6) + clock_w() + sc(4) + sc(32) * power_keys().len() as i32
-        + sc(4) + sys_w() + widgets::width() + argus::width() + sc(24) * tray_count() as i32 + sc(16);
+        + sc(4) + sys_w() + widgets::width() + argus::width() + sc(24) * tray_count() as i32 + sc(16)
+        + sc(i32::from(win7() && !vert()) * showdesk_w()); // the strip is right of the clock (buttons.rs layout)
     Some(fit::content_width(compact_n, labeled_n, gap, compact_w, label_max, left, right))
 }
 
@@ -136,12 +136,13 @@ pub(super) unsafe fn pop_room() -> i32 {
 }
 
 pub(super) fn display_scale() -> f32 {
-    let s = SCALE.get();
-    if (s - 1.0).abs() > 0.001 {
-        s
-    } else {
-        f32::from_bits(SCALE_BITS.load(Relaxed))
-    }
+    pick_scale(SCALE.get(), f32::from_bits(SCALE_BITS.load(Relaxed)))
+}
+
+/// This thread's scale; a thread that never set one (a worker, 0.0) takes the main bar's. A monitor at 100% is a scale
+/// too: taking it for "not set" drew its bar at the primary monitor's scale (#1267).
+fn pick_scale(own: f32, shared: f32) -> f32 {
+    if own > 0.0 { own } else { shared }
 }
 
 pub(super) fn sc(v: i32) -> i32 {
@@ -179,7 +180,8 @@ pub(super) fn sys_w() -> i32 {
     if mac_dock() {
         return unsafe { mac::status().0.w }; // the Oxid dock lays the group out by its symbols' ink
     }
-    sc(lang_slot() + SYS_WIFI + SYS_VOL + SYS_END + if BAT.get().0 >= 0 { SYS_BAT } else { 0 })
+    let devs = if vert() { 0 } else { SYS_DEV * devbat::list().len() as i32 }; // the side bar is too narrow for them
+    sc(lang_slot() + SYS_WIFI + SYS_VOL + SYS_END + devs + if BAT.get().0 >= 0 { SYS_BAT } else { 0 })
 }
 
 /// Width and height of `s` in the font `f` of `dc`.
@@ -191,10 +193,15 @@ pub(super) unsafe fn text_size(dc: HDC, f: HFONT, s: &str) -> (i32, i32) {
 /// The clock cell: the wider of the time and the date in the bar's own fonts (the ones it paints them with), with the
 /// same air on both sides, so a narrow clock ("9:05") and a wide date sit the same in it.
 pub(super) fn clock_w() -> i32 {
+    clock_width_for(mac_dock())
+}
+
+// Secondary bars always paint the two-line clock, even if the primary uses the dock.
+pub(super) fn clock_width_for(dock: bool) -> i32 {
     unsafe {
         let [f_txt, f_small, _, f_bold] = bar_fonts();
         let dc = CreateCompatibleDC(null_mut());
-        if mac_dock() {
+        if dock {
             let w = text_size(dc, f_txt, &mac::clock_line()).0 + 2 * sc(10);
             DeleteDC(dc);
             return w;
@@ -214,4 +221,14 @@ pub(super) fn clock_cell_w(tw: i32, dw: i32) -> i32 {
 /// Screen y of the bar's top edge when it is in place (bottom of its monitor, or its top in the tiling style).
 pub(super) unsafe fn bar_top() -> i32 {
     if at_top() { barmon::top() } else { barmon::top() + barmon::height() - bar_h() - dock_gap() }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    #[test]
+    fn a_monitor_at_100_percent_keeps_its_own_scale() {
+        assert_eq!(super::pick_scale(1.0, 1.5), 1.0);
+        assert_eq!(super::pick_scale(2.0, 1.5), 2.0);
+        assert_eq!(super::pick_scale(0.0, 1.5), 1.5);
+    }
 }

@@ -6,9 +6,15 @@ use super::*;
 pub(super) static MAIN: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// The row under client y (device px), None above the rows or past the last one.
-pub(super) fn row_at_scrolled(a: &App, y: i32) -> Option<usize> {
+/// Whether `x` is over the column the rows are drawn in: the side margins and the scrollbar are not rows.
+fn over_rows(cw: i32, dpi: i32, x: i32) -> bool {
+    let (l, r) = col(cw, dpi);
+    x >= l && x < r
+}
+
+pub(super) fn row_at_scrolled(a: &App, cw: i32, x: i32, y: i32) -> Option<usize> {
     let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
-    if y < p(ROWS_TOP - 8) {
+    if y < p(ROWS_TOP - 8) || !over_rows(cw, a.dpi, x) {
         return None;
     }
     let rows = &a.pages.get(a.page)?.rows;
@@ -29,8 +35,8 @@ pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
             return security::card_at(cw, a.dpi, a.scroll, x, y).map(Act::SecCard);
         }
         let rows = &a.pages.get(a.page)?.rows;
-        match rows.get(row_at_scrolled(a, y)?)? {
-            Row::Cycle(_, _, op) if listed(*op) => Some(Act::Pick(*op, row_at_scrolled(a, y)?)),
+        match rows.get(row_at_scrolled(a, cw, x, y)?)? {
+            Row::Cycle(_, _, op) if listed(*op) => Some(Act::Pick(*op, row_at_scrolled(a, cw, x, y)?)),
             Row::Cycle(_, _, op) => Some(Act::Do(*op)),
             Row::Slider(_, src) => {
                 let (l, r) = track(cw, a.dpi);
@@ -50,7 +56,7 @@ pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
             Row::Optional(id, ..) => Some(Act::Cmd(Cmd::PickUpdate(id.clone()))),
             Row::Adapter(ad, _) => Some(Act::Adapter(ad.name.clone())),
             Row::Switch(_, _, op) => Some(Act::Do(*op)),
-            Row::Info(..) | Row::Header(_) => None,
+            Row::Info(..) | Row::Progress(..) | Row::Header(_) | Row::State(..) => None,
         }
     })
 }
@@ -115,6 +121,11 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
         Op::WinRustAutoUpdate => {
             if let Some(on) = winrust_autoupdate_on() {
                 set_winrust_autoupdate(!on);
+            }
+        }
+        Op::WinRustNotifyOnly => {
+            if let Some(on) = winrust_notify_only_on() {
+                set_winrust_notify_only(!on);
             }
         }
         _ => {}
@@ -188,6 +199,7 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
                 hotspot::refresh(ping);
             }
             BT_PAGE => bt::refresh(ping),
+            WINRUST_UPDATE_PAGE => maybe_auto_check_winrust(),
             2 => {
                 if ext::TEMP_BYTES.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX {
                     ext::measure_temp(ping);
@@ -276,7 +288,7 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
             // destructive ones need a second click on the same row
             Cmd::Uninstall(c, _) => {
                 if once_more(label) {
-                    say(if ext::uninstall(&c) { tf!("Запущено удаление «{}»", "Uninstalling \"{}\"", ja: "「{}」をアンインストールしています", pt: "Desinstalando \"{}\"", zh: "正在卸载“{}”", es: "Desinstalando «{}»", de: "„{}“ wird deinstalliert", fr: "Désinstallation de « {} »", tr: "\"{}\" kaldırılıyor", tw: "正在解除安裝「{}」", label) } else { tf!("Не удалось запустить удаление «{}»", "Could not start uninstalling \"{}\"", ja: "「{}」のアンインストールを開始できませんでした", pt: "Não foi possível iniciar a desinstalação de \"{}\"", zh: "无法开始卸载“{}”", es: "No se pudo iniciar la desinstalación de «{}»", de: "Deinstallation von „{}“ konnte nicht gestartet werden", fr: "Impossible de démarrer la désinstallation de « {} »", tr: "\"{}\" kaldırma işlemi başlatılamadı", tw: "無法開始解除安裝「{}」", label) });
+                    say(if ext::uninstall(&c) { tf!("Запущено удаление «{}»", "Uninstalling \"{}\"", ja: "「{}」をアンインストールしています", pt: "Desinstalando \"{}\"", zh: "正在卸载“{}”", es: "Desinstalando «{}»", de: "„{}“ wird deinstalliert", fr: "Désinstallation de « {} »", tr: "\"{}\" kaldırılıyor", tw: "正在解除安裝「{}」", uk: "Запущено видалення «{}»", label) } else { tf!("Не удалось запустить удаление «{}»", "Could not start uninstalling \"{}\"", ja: "「{}」のアンインストールを開始できませんでした", pt: "Não foi possível iniciar a desinstalação de \"{}\"", zh: "无法开始卸载“{}”", es: "No se pudo iniciar la desinstalación de «{}»", de: "Deinstallation von „{}“ konnte nicht gestartet werden", fr: "Impossible de démarrer la désinstallation de « {} »", tr: "\"{}\" kaldırma işlemi başlatılamadı", tw: "無法開始解除安裝「{}」", uk: "Не вдалося запустити видалення «{}»", label) });
                 }
             }
             Cmd::Restore(path) => {
@@ -305,15 +317,15 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         if v.on {
                             std::thread::spawn(move || {
                                 ext::hang_up(&name);
-                                note(tf!("VPN «{}» отключён", "VPN \"{}\" disconnected", ja: "VPN「{}」を切断しました", pt: "VPN \"{}\" desconectada", zh: "VPN“{}”已断开", es: "VPN «{}» desconectada", de: "VPN „{}“ getrennt", fr: "VPN « {} » déconnecté", tr: "VPN \"{}\" bağlantısı kesildi", tw: "VPN「{}」已中斷連線", name));
+                                note(tf!("VPN «{}» отключён", "VPN \"{}\" disconnected", ja: "VPN「{}」を切断しました", pt: "VPN \"{}\" desconectada", zh: "VPN“{}”已断开", es: "VPN «{}» desconectada", de: "VPN „{}“ getrennt", fr: "VPN « {} » déconnecté", tr: "VPN \"{}\" bağlantısı kesildi", tw: "VPN「{}」已中斷連線", uk: "VPN «{}» відключено", name));
                             });
                         } else {
-                            say(tf!("Подключение к «{}»…", "Connecting to \"{}\"…", ja: "「{}」に接続中…", pt: "Conectando a \"{}\"…", zh: "正在连接“{}”…", es: "Conectando a «{}»…", de: "Verbindung mit „{}“ wird hergestellt …", fr: "Connexion à « {} »…", tr: "\"{}\" ağına bağlanılıyor…", tw: "正在連線至「{}”…", name));
-                            std::thread::spawn(move || note(ext::dial(&name, v.pbk.as_deref()).map_or_else(|e| e, |_| tf!("VPN «{}» подключён", "VPN \"{}\" connected", ja: "VPN「{}」に接続しました", pt: "VPN \"{}\" conectada", zh: "VPN“{}”已连接", es: "VPN «{}» conectada", de: "VPN „{}“ verbunden", fr: "VPN « {} » connecté", tr: "VPN \"{}\" bağlandı", tw: "VPN「{}」已連線", name))));
+                            say(tf!("Подключение к «{}»…", "Connecting to \"{}\"…", ja: "「{}」に接続中…", pt: "Conectando a \"{}\"…", zh: "正在连接“{}”…", es: "Conectando a «{}»…", de: "Verbindung mit „{}“ wird hergestellt …", fr: "Connexion à « {} »…", tr: "\"{}\" ağına bağlanılıyor…", tw: "正在連線至「{}”…", uk: "Підключення до «{}»…", name));
+                            std::thread::spawn(move || note(ext::dial(&name, v.pbk.as_deref()).map_or_else(|e| e, |_| tf!("VPN «{}» подключён", "VPN \"{}\" connected", ja: "VPN「{}」に接続しました", pt: "VPN \"{}\" conectada", zh: "VPN“{}”已连接", es: "VPN «{}» conectada", de: "VPN „{}“ verbunden", fr: "VPN « {} » connecté", tr: "VPN \"{}\" bağlandı", tw: "VPN「{}」已連線", uk: "VPN «{}» підключено", name))));
                         }
                     }
                     Cmd::CleanTemp => {
-                        say(t!("Очистка…", "Cleaning…", ja: "クリーンアップ中…", pt: "Limpando…", zh: "正在清理…", es: "Limpiando…", de: "Bereinigung läuft …", fr: "Nettoyage…", tr: "Temizleniyor…", tw: "正在清理…").into());
+                        say(t!("Очистка…", "Cleaning…", ja: "クリーンアップ中…", pt: "Limpando…", zh: "正在清理…", es: "Limpiando…", de: "Bereinigung läuft …", fr: "Nettoyage…", tr: "Temizleniyor…", tw: "正在清理…", uk: "Очищення…").into());
                         ext::clean_temp(note);
                     }
                     Cmd::ResetColors => {
@@ -326,7 +338,7 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                 match winrust_common::style::set_custom_ui_font(&name) {
                     Ok(()) => {
                         sync_ui_font_row(hwnd);
-                        say(tf!("Шрифт изменён: {}", "UI font changed: {}", name));
+                        say(tf!("Шрифт изменён: {}", "UI font changed: {}", tw: "介面字型已變更：{}", uk: "Шрифт змінено: {}", name));
                     }
                     Err(e) => say(e),
                 }
@@ -336,7 +348,7 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
             match winrust_common::style::set_custom_ui_font("") {
                 Ok(()) => {
                     sync_ui_font_row(hwnd);
-                    say(t!("Шрифт интерфейса сброшен", "UI font reset to default").into());
+                    say(t!("Шрифт интерфейса сброшен", "UI font reset to default", tw: "介面字型已重設為預設值", uk: "Шрифт інтерфейсу скинуто").into());
                 }
                 Err(e) => say(e),
             }
@@ -344,7 +356,7 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
         Cmd::Wallpaper => {
                         if sys::pick_wallpaper(hwnd).is_ok() {
                             winrust_common::live_wallpaper::off();
-                            say(t!("Обои изменены", "Wallpaper changed", ja: "壁紙を変更しました", pt: "Plano de fundo alterado", es: "Fondo de pantalla cambiado", de: "Hintergrundbild geändert", fr: "Fond d’écran modifié", tr: "Duvar kâğıdı değiştirildi", tw: "桌布已變更").into());
+                            say(t!("Обои изменены", "Wallpaper changed", ja: "壁紙を変更しました", pt: "Plano de fundo alterado", es: "Fondo de pantalla cambiado", de: "Hintergrundbild geändert", fr: "Fond d’écran modifié", tr: "Duvar kâğıdı değiştirildi", tw: "桌布已變更", uk: "Шпалери змінено").into());
                         }
                     }
                     Cmd::Video(v) => {
@@ -363,6 +375,7 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                             }
                         }
                     }
+                    Cmd::Engine => live::open_engine(),
                     Cmd::LiveOff => {
                         if let Err(e) = live::play(None) {
                             say(e);
@@ -381,27 +394,23 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                             security::add_exclusion(folder);
                         }
                     }
-                    Cmd::DefaultApps => {
-                        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-                        let (op, page) = (wide("open"), wide("ms-settings:defaultapps"));
-                        ShellExecuteW(null_mut(), op.as_ptr(), page.as_ptr(), null(), null(), SW_SHOWNORMAL);
-                    }
+                    Cmd::DefaultApps(app, _) => default_apps::open(hwnd, &app),
                     Cmd::OpenShortcuts(tool) => {
                         if !winrust_common::shortcuts::open_tool(tool) {
                             if winrust_common::shortcuts::open_file_in_notepad() {
-                                say(t!("rust-shortcuts не установлен — файл shortcuts.txt открыт в Блокноте.", "rust-shortcuts is not installed — opened shortcuts.txt in Notepad.", ja: "rust-shortcuts が未導入のため、shortcuts.txt をメモ帳で開きました。", pt: "rust-shortcuts não está instalado — shortcuts.txt aberto no Bloco de Notas.", zh: "未安装 rust-shortcuts，已用记事本打开 shortcuts.txt。").into());
+                                say(t!("rust-shortcuts не установлен — файл shortcuts.txt открыт в Блокноте.", "rust-shortcuts is not installed — opened shortcuts.txt in Notepad.", ja: "rust-shortcuts が未導入のため、shortcuts.txt をメモ帳で開きました。", pt: "rust-shortcuts não está instalado — shortcuts.txt aberto no Bloco de Notas.", zh: "未安装 rust-shortcuts，已用记事本打开 shortcuts.txt。", tw: "尚未安裝 rust-shortcuts，已用記事本開啟 shortcuts.txt。", uk: "rust-shortcuts не встановлено — файл shortcuts.txt відкрито в Блокноті.").into());
                             } else {
-                                say(t!("Установите rust-shortcuts через установщик WinRust.", "Install rust-shortcuts from the WinRust setup.", ja: "WinRust セットアップから rust-shortcuts をインストールしてください。", pt: "Instale o rust-shortcuts pelo instalador da WinRust.", zh: "请先通过 WinRust 安装程序安装 rust-shortcuts。").into());
+                                say(t!("Установите rust-shortcuts через установщик WinRust.", "Install rust-shortcuts from the WinRust setup.", ja: "WinRust セットアップから rust-shortcuts をインストールしてください。", pt: "Instale o rust-shortcuts pelo instalador da WinRust.", zh: "请先通过 WinRust 安装程序安装 rust-shortcuts。", tw: "請透過 WinRust 安裝程式安裝 rust-shortcuts。", uk: "Установіть rust-shortcuts через інсталятор WinRust.").into());
                             }
                         }
                     }
                     Cmd::EmptyBin => {
                         if ext::empty_bin(hwnd) {
-                            say(t!("Корзина очищена", "Recycle Bin emptied", ja: "ごみ箱を空にしました", pt: "Lixeira esvaziada", zh: "回收站已清空", es: "Papelera de reciclaje vaciada", de: "Papierkorb geleert", fr: "Corbeille vidée", tr: "Geri Dönüşüm Kutusu boşaltıldı", tw: "資源回收筒已清空").into());
+                            say(t!("Корзина очищена", "Recycle Bin emptied", ja: "ごみ箱を空にしました", pt: "Lixeira esvaziada", zh: "回收站已清空", es: "Papelera de reciclaje vaciada", de: "Papierkorb geleert", fr: "Corbeille vidée", tr: "Geri Dönüşüm Kutusu boşaltıldı", tw: "資源回收筒已清空", uk: "Кошик очищено").into());
                         }
                     }
                     Cmd::BtPair(id) => {
-                        say(t!("Сопряжение…", "Pairing…", ja: "ペアリング中…", pt: "Pareando…", zh: "正在配对…", es: "Emparejando…", de: "Koppeln …", fr: "Association…", tr: "Eşleştiriliyor…", tw: "正在配對…").into());
+                        say(t!("Сопряжение…", "Pairing…", ja: "ペアリング中…", pt: "Pareando…", zh: "正在配对…", es: "Emparejando…", de: "Koppeln …", fr: "Association…", tr: "Eşleştiriliyor…", tw: "正在配對…", uk: "Сполучення…").into());
                         bt::pair(id, ping);
                     }
                     Cmd::BtScan => {
@@ -410,10 +419,13 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                     }
                     Cmd::BtFiles(arg) => {
                         if std::process::Command::new("fsquirt.exe").arg(arg).spawn().is_err() {
-                            say(t!("Мастер передачи файлов Bluetooth (fsquirt.exe) не найден", "The Bluetooth file transfer wizard (fsquirt.exe) was not found", ja: "Bluetooth ファイル転送ウィザード (fsquirt.exe) が見つかりません", pt: "O assistente de transferência de arquivos Bluetooth (fsquirt.exe) não foi encontrado", zh: "找不到蓝牙文件传输向导（fsquirt.exe）", es: "No se encontró el asistente de transferencia de archivos Bluetooth (fsquirt.exe)", de: "Der Bluetooth-Dateiübertragungs-Assistent (fsquirt.exe) wurde nicht gefunden", fr: "L’assistant de transfert de fichiers Bluetooth (fsquirt.exe) est introuvable", tr: "Bluetooth dosya aktarım sihirbazı (fsquirt.exe) bulunamadı", tw: "找不到藍牙檔案傳輸精靈（fsquirt.exe）").into());
+                            say(t!("Мастер передачи файлов Bluetooth (fsquirt.exe) не найден", "The Bluetooth file transfer wizard (fsquirt.exe) was not found", ja: "Bluetooth ファイル転送ウィザード (fsquirt.exe) が見つかりません", pt: "O assistente de transferência de arquivos Bluetooth (fsquirt.exe) não foi encontrado", zh: "找不到蓝牙文件传输向导（fsquirt.exe）", es: "No se encontró el asistente de transferencia de archivos Bluetooth (fsquirt.exe)", de: "Der Bluetooth-Dateiübertragungs-Assistent (fsquirt.exe) wurde nicht gefunden", fr: "L’assistant de transfert de fichiers Bluetooth (fsquirt.exe) est introuvable", tr: "Bluetooth dosya aktarım sihirbazı (fsquirt.exe) bulunamadı", tw: "找不到藍牙檔案傳輸精靈（fsquirt.exe）", uk: "Майстер передавання файлів Bluetooth (fsquirt.exe) не знайдено").into());
                         }
                     }
-                    Cmd::WinRustUpdate => run_winrust("autoupdate now"),
+                    Cmd::WinRustUpdate => check_winrust_unelevated(),
+                    Cmd::WinRustApply(ver) => run_winrust_apply(ver.clone()),
+                    Cmd::WinRustRestart(id) => run_winrust_restart(Some(id)),
+                    Cmd::WinRustRestartAll => run_winrust_restart(None),
                     Cmd::Check => {
                         wu::check(ping);
                         ping();
@@ -450,20 +462,23 @@ pub(super) unsafe fn sync_ui_font_row(hwnd: HWND) {
     });
     unsafe { InvalidateRect(hwnd, null(), 0) };
 }
+/// The most the view on screen (the home grid, the Security cards or the rows of a page) can be scrolled (logical px) in a
+/// client area `cw` x `ch` (device px).
+pub(super) fn view_max(a: &App, cw: i32, ch: i32) -> i32 {
+    if a.home {
+        home::home_max_scroll(a.pages.len(), cw, ch, a.dpi.max(1))
+    } else if a.page == SECURITY_PAGE && security::is_home() {
+        security::home_max_scroll(cw, ch, a.dpi.max(1))
+    } else {
+        max_scroll(a.pages.get(a.page).map_or(0, |p| p.rows.len()), ch * 96 / a.dpi.max(1))
+    }
+}
+
 pub(super) unsafe fn clamp_scroll(hwnd: HWND, by: i32) {
     unsafe {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
-        APP.with_borrow_mut(|a| {
-            let max = if a.home {
-                home::home_max_scroll(a.pages.len(), rc.right, rc.bottom, a.dpi.max(1))
-            } else if a.page == SECURITY_PAGE && security::is_home() {
-                security::home_max_scroll(rc.right, rc.bottom, a.dpi.max(1))
-            } else {
-                max_scroll(a.pages.get(a.page).map_or(0, |p| p.rows.len()), rc.bottom * 96 / a.dpi.max(1))
-            };
-            a.scroll = (a.scroll + by).clamp(0, max);
-        });
+        APP.with_borrow_mut(|a| a.scroll = (a.scroll + by).clamp(0, view_max(a, rc.right, rc.bottom)));
     }
 }
 
@@ -491,5 +506,22 @@ unsafe fn pick_ui_font(hwnd: HWND, current: &str) -> Option<String> {
         let end = lf.lfFaceName.iter().position(|&c| c == 0).unwrap_or(lf.lfFaceName.len());
         let name = String::from_utf16_lossy(&lf.lfFaceName[..end]).trim().to_string();
         (!name.is_empty()).then_some(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_side_margins_are_not_rows() {
+        let (cw, dpi) = (940, 96);
+        let (l, r) = col(cw, dpi);
+        assert!(over_rows(cw, dpi, l) && over_rows(cw, dpi, r - 1), "the row column");
+        assert!(!over_rows(cw, dpi, l - 1) && !over_rows(cw, dpi, r), "just outside it");
+        assert!(!over_rows(cw, dpi, 0) && !over_rows(cw, dpi, cw - 1), "the margins and the scrollbar");
+        // a scaled display keeps the same rule
+        let (l, r) = col(1400, 144);
+        assert!(over_rows(1400, 144, l) && over_rows(1400, 144, r - 1) && !over_rows(1400, 144, r));
     }
 }

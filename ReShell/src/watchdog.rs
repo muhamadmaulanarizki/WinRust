@@ -68,7 +68,7 @@ impl Drop for BarProcess {
 #[derive(Debug, PartialEq, Eq)]
 enum Act {
     Nothing,
-    /// The user ended the bar: bring the taskbar back and leave the bar closed.
+    /// The user ended the bar, or it keeps dying: bring the taskbar back and leave the bar closed.
     Restore,
     /// Bring the taskbar back, then start the bar again.
     Recover,
@@ -90,13 +90,16 @@ impl Guard {
         }
         self.strikes = if broke { self.strikes + 1 } else { 0 };
         // two checks in a row (~10 s): a bar that is only just starting must not be "restored" under its feet
-        if self.strikes == 2 && stopped {
+        if self.strikes == 2 && (stopped || self.restarts >= MAX_RESTARTS) {
             self.strikes = 0;
             return Act::Restore; // uses no try: nothing is started
         }
-        if self.strikes == 2 && self.restarts < MAX_RESTARTS {
-            self.restarts += 1;
+        if self.strikes == 2 {
             self.strikes = 0;
+            if self.restarts >= MAX_RESTARTS {
+                return Act::Restore; // given up on the bar, never on the taskbar
+            }
+            self.restarts += 1;
             return Act::Recover;
         }
         Act::Nothing
@@ -195,6 +198,21 @@ mod tests {
             }
         }
         assert_eq!(recovered, MAX_RESTARTS);
+        g.step(false, true, false);
+        assert_eq!(g.step(false, true, false), Act::Restore, "the taskbar still comes back");
+    }
+
+    #[test]
+    fn exhausted_restarts_still_restores_the_taskbar() {
+        let mut g = Guard::default();
+        for _ in 0..MAX_RESTARTS {
+            assert_eq!(g.step(false, true, false), Act::Nothing);
+            assert_eq!(g.step(false, true, false), Act::Recover);
+        }
+        assert_eq!(g.restarts, MAX_RESTARTS);
+        assert_eq!(g.step(false, true, false), Act::Nothing);
+        assert_eq!(g.step(false, true, false), Act::Restore);
+        assert_eq!(g.restarts, MAX_RESTARTS);
     }
 
     #[test]

@@ -19,7 +19,7 @@ pub enum Style {
     Road,     // "White road": light ivory, faint triangles in the background
     Ruby,     // deep ruby, a smooth glossy gradient
     Win98,    // BETA: classic grey, navy accent, square corners, Tahoma
-    Win7,     // BETA: Aero-like glass blue
+    Win7,     // sleek dark with a blue accent, wide labeled buttons, two-column Start menu, tools dropdown
     Win11Light,
     Win11Dark,
     Mac,      // Oxid: a Liquid Glass dock hugging its icons, glass menus, Inter type
@@ -41,7 +41,7 @@ pub const SHARED_FILES: &[&str] = &[
 
 /// %ProgramData%\WinRust, where shared look and bar settings live.
 pub fn data_dir() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust"))
+    Some(PathBuf::from(crate::launch::program_data_dir()).join("WinRust"))
 }
 
 /// %ProgramData%\WinRust\`name`.
@@ -79,40 +79,97 @@ fn replace_preserving_acl(target: &Path, tmp: &Path) -> io::Result<()> {
     if ok != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
-fn write_file_in(dir: Option<&Path>, name: &str, text: &str) -> io::Result<()> {
+#[cfg(windows)]
+fn keep_tmp_on_replace_error(err: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_UNABLE_TO_MOVE_REPLACEMENT, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2};
+    // With lpBackupFileName = null, 1176 leaves tmp as the only copy and 1177 leaves the original under a temp name.
+    matches!(err.raw_os_error().map(|c| c as u32), Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT | ERROR_UNABLE_TO_MOVE_REPLACEMENT_2))
+}
+
+fn split_atomic_target(path: &Path) -> io::Result<(&Path, &std::ffi::OsStr)> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    let bad_tail = raw.last().is_some_and(|&b| std::path::is_separator(b as char))
+        || raw == b"."
+        || raw.ends_with(b"/.")
+        || (cfg!(windows) && raw.ends_with(b"\\."));
+    let Some(name) = (!bad_tail).then(|| path.file_name()).flatten() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"));
+    };
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    Ok((dir, name))
+}
+
+fn write_tmp(dir: &Path, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Result<PathBuf> {
     use std::io::Write;
     static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Relaxed)));
+    let tmp = dir.join(tmp_name);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(e) = f.write_all(bytes) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(tmp)
+}
+
+fn rename_or_cleanup(tmp: &Path, target: &Path) -> io::Result<()> {
+    let res = std::fs::rename(tmp, target);
+    if res.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    res
+}
+
+/// Writes `bytes` to `path` via a unique sibling temp file and replaces it atomically with `rename`.
+pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (dir, name) = split_atomic_target(path)?;
+    if path.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = write_tmp(dir, name, bytes)?;
+    rename_or_cleanup(&tmp, path)
+}
+
+/// Writes `text` to `dir/name` via a unique sibling temp file and replaces it atomically with `rename`.
+pub(crate) fn write_atomic(dir: &Path, name: &str, text: &str) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let tmp = write_tmp(dir, std::ffi::OsStr::new(name), text.as_bytes())?;
+    rename_or_cleanup(&tmp, &dir.join(name))
+}
+
+fn write_file_in(dir: Option<&Path>, name: &str, text: &str) -> io::Result<()> {
     let dir = dir.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ProgramData"))?;
     std::fs::create_dir_all(dir)?;
     let target = dir.join(name);
-    let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Relaxed)));
-    let write_tmp = || -> io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(text.as_bytes())
-    };
-    let res = write_tmp().and_then(|()| {
+    let res = write_tmp(dir, std::ffi::OsStr::new(name), text.as_bytes()).and_then(|tmp| {
         #[cfg(windows)]
-        if target.exists() {
+        {
             // Preserve the target file's existing per-file ACL when replacing a shared file.
-            return match replace_preserving_acl(&target, &tmp) {
+            match replace_preserving_acl(&target, &tmp) {
                 Ok(()) => Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::rename(&tmp, &target),
-                Err(e) => Err(e),
-            };
+                Err(e) if e.kind() == io::ErrorKind::NotFound => rename_or_cleanup(&tmp, &target),
+                Err(e) => {
+                    if !keep_tmp_on_replace_error(&e) {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                    Err(e)
+                }
+            }
         }
-        std::fs::rename(&tmp, &target)
+        #[cfg(not(windows))]
+        rename_or_cleanup(&tmp, &target)
     });
     match res {
         Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            // Non-elevated settings apps may have ACL write access to an existing shared file without directory-create permission.
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                std::fs::write(&target, text)
-            } else {
-                Err(e)
-            }
-        }
+        // Non-elevated settings apps may have ACL write access to an existing shared file without directory-create permission.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => std::fs::write(&target, text),
+        Err(e) => Err(e),
     }
 }
 
@@ -149,16 +206,16 @@ impl Style {
     /// The name the user sees.
     pub fn title(self) -> &'static str {
         match self {
-            Style::Normal => crate::t!("Обычный", "Normal", ja: "通常", pt: "Normal", zh: "正常", tw: "標準", ko: "기본"),
-            Style::Terminal => crate::t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端", tw: "終端機", ko: "터미널"),
-            Style::Dock => crate::t!("Плавающий док", "Floating dock", ja: "フローティング ドック", pt: "Dock flutuante", zh: "悬浮停靠", es: "Dock flotante", de: "Schwebendes Dock", fr: "Dock flottant", tr: "Yüzen dock", tw: "懸浮停靠列", ko: "플로팅 도크"),
-            Style::Tiling => crate::t!("Тайлинг", "Tiling", ja: "タイル表示", pt: "Lado a lado", zh: "平铺", es: "Mosaico", de: "Kacheln", fr: "Mosaïque", tr: "Döşeme", tw: "並排", ko: "창 타일링"),
-            Style::Road => crate::t!("Белая дорога", "White road", ja: "白い道", pt: "Estrada branca", zh: "白色道路", es: "Camino blanco", de: "Weiße Straße", fr: "Route blanche", tr: "Beyaz yol", tw: "白色道路", ko: "화이트 로드"),
-            Style::Ruby => crate::t!("Рубин", "Ruby", ja: "ルビー", pt: "Rubi", zh: "红宝石", es: "Rubí", de: "Rubin", fr: "Rubis", tr: "Yakut", tw: "紅寶石", ko: "루비"),
+            Style::Normal => crate::t!("Обычный", "Normal", ja: "通常", pt: "Normal", zh: "正常", tw: "標準", ko: "기본", uk: "Звичайний"),
+            Style::Terminal => crate::t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端", tw: "終端機", ko: "터미널", uk: "Термінал"),
+            Style::Dock => crate::t!("Плавающий док", "Floating dock", ja: "フローティング ドック", pt: "Dock flutuante", zh: "悬浮停靠", es: "Dock flotante", de: "Schwebendes Dock", fr: "Dock flottant", tr: "Yüzen dock", tw: "懸浮停靠列", ko: "플로팅 도크", uk: "Плавучий док"),
+            Style::Tiling => crate::t!("Тайлинг", "Tiling", ja: "タイル表示", pt: "Lado a lado", zh: "平铺", es: "Mosaico", de: "Kacheln", fr: "Mosaïque", tr: "Döşeme", tw: "並排", ko: "창 타일링", uk: "Тайлінг"),
+            Style::Road => crate::t!("Белая дорога", "White road", ja: "白い道", pt: "Estrada branca", zh: "白色道路", es: "Camino blanco", de: "Weiße Straße", fr: "Route blanche", tr: "Beyaz yol", tw: "白色道路", ko: "화이트 로드", uk: "Біла дорога"),
+            Style::Ruby => crate::t!("Рубин", "Ruby", ja: "ルビー", pt: "Rubi", zh: "红宝石", es: "Rubí", de: "Rubin", fr: "Rubis", tr: "Yakut", tw: "紅寶石", ko: "루비", uk: "Рубін"),
             Style::Win98 => "Windows 98",
             Style::Win7 => "Windows 7",
-            Style::Win11Light => crate::t!("Windows 11 (светлая)", "Windows 11 Light", ja: "Windows 11 ライト", pt: "Windows 11 claro", zh: "Windows 11 浅色"),
-            Style::Win11Dark => crate::t!("Windows 11 (тёмная)", "Windows 11 Dark", ja: "Windows 11 ダーク", pt: "Windows 11 escuro", zh: "Windows 11 深色"),
+            Style::Win11Light => crate::t!("Windows 11 (светлая)", "Windows 11 Light", ja: "Windows 11 ライト", pt: "Windows 11 claro", zh: "Windows 11 浅色", tw: "Windows 11 淺色", uk: "Windows 11 (світла)"),
+            Style::Win11Dark => crate::t!("Windows 11 (тёмная)", "Windows 11 Dark", ja: "Windows 11 ダーク", pt: "Windows 11 escuro", zh: "Windows 11 深色", tw: "Windows 11 深色", uk: "Windows 11 (темна)"),
             Style::Mac => "Oxid",
         }
     }
@@ -176,7 +233,7 @@ impl Style {
     }
     /// Still unfinished: the menu marks it with a red BETA.
     pub fn beta(self) -> bool {
-        matches!(self, Style::Win98 | Style::Win7 | Style::Mac)
+        matches!(self, Style::Win98 | Style::Mac)
     }
     /// Frosted glass: the bar and its panels blur what is behind them (DWM acrylic), drawn on black that DWM keys out.
     pub fn glass(self) -> bool {
@@ -327,6 +384,7 @@ pub fn reload() {
     DOCK_APPS.invalidate();
     COLORS.invalidate();
     CUSTOM_FONT.invalidate();
+    *WINDOWS_FACE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     reload_manual_style();
     if windows_looks::reload() {
         COLORS.invalidate();
@@ -417,6 +475,9 @@ static ALIGN_LEFT: Flag = Flag::new("align-left.txt");
 /// Start and the pinned apps sit at the bar's left end, like Windows 10. The file says 1 or 0; without it the bar looks like the
 /// Windows it runs on: left on 10, centered on 11. Re-read once a second.
 pub fn align_left() -> bool {
+    if style() == Style::Win7 {
+        return true; // the Windows 7 style always runs from the left corner
+    }
     ALIGN_LEFT.get(|| !crate::win11())
 }
 
@@ -444,6 +505,9 @@ static START_LEFT: Flag = Flag::new("start-left.txt");
 
 /// Start (Windows) button sits at the bar's far left end next to the gear, even when app buttons stay centered. Re-read once a second.
 pub fn start_left() -> bool {
+    if style() == Style::Win7 {
+        return true; // in the Windows 7 style Start sits in the left corner, as on Windows 7
+    }
     START_LEFT.get(|| false)
 }
 
@@ -558,8 +622,8 @@ pub const PALS: [Pal; 11] = [
     Pal { bg: rgb(26, 7, 13), line: rgb(72, 22, 36), hover: rgb(46, 13, 24), active: rgb(60, 17, 31), accent: rgb(232, 52, 84), text: rgb(252, 238, 241), dim: rgb(178, 126, 139) },
     // win98: button-face grey, navy title colour
     Pal { bg: rgb(192, 192, 192), line: rgb(128, 128, 128), hover: rgb(212, 208, 200), active: rgb(160, 160, 160), accent: rgb(0, 0, 128), text: rgb(0, 0, 0), dim: rgb(64, 64, 64) },
-    // win7: Aero glass blue
-    Pal { bg: rgb(31, 58, 96), line: rgb(72, 108, 154), hover: rgb(58, 92, 138), active: rgb(74, 112, 160), accent: rgb(120, 190, 255), text: rgb(255, 255, 255), dim: rgb(176, 198, 226) },
+    // win7: sleek modern dark: deep charcoal surfaces with a cool blue accent
+    Pal { bg: rgb(18, 20, 26), line: rgb(46, 51, 63), hover: rgb(33, 37, 47), active: rgb(45, 51, 65), accent: rgb(88, 156, 255), text: rgb(243, 245, 249), dim: rgb(150, 158, 174) },
     // Windows 11 light: neutral surfaces, subtle borders, and the system blue accent
     Pal { bg: rgb(243, 243, 243), line: rgb(229, 229, 229), hover: rgb(234, 234, 234), active: rgb(214, 214, 214), accent: rgb(0, 103, 192), text: rgb(26, 26, 26), dim: rgb(97, 97, 97) },
     // Windows 11 dark: charcoal surfaces and the brighter dark-mode system accent
@@ -663,32 +727,32 @@ pub struct GlassCfg {
     pub mostused: bool,
 }
 
-/// What Start can list at its right, in the order shown: (symbol of the icon font, English, Russian, target).
+/// What Start can list at its right, in the order shown: (symbol of the icon font, label in ru/en/ja/pt/zh, target).
 /// "folder:" targets are the user's own folders, "!" ones are the bar's own actions, the rest is opened as it is.
 /// A link's bit in `GlassCfg::links` is its place here: add new ones at the end.
-pub const START_LINKS: [(&str, &str, &str, &str); 22] = [
-    ("\u{EC50}", "File Explorer", "Проводник", "shell:MyComputerFolder"),
-    ("\u{E896}", "Downloads", "Загрузки", "folder:Downloads"),
-    ("\u{E8A5}", "Documents", "Документы", "folder:Documents"),
-    ("\u{EB9F}", "Pictures", "Изображения", "folder:Pictures"),
-    ("\u{EC4F}", "Music", "Музыка", "folder:Music"),
-    ("\u{E714}", "Videos", "Видео", "folder:Videos"),
-    ("\u{E713}", "Settings", "Параметры", "ms-settings:"),
-    ("\u{E719}", "Microsoft Store", "Microsoft Store", "ms-windows-store:"),
-    ("\u{E71D}", "Installed apps", "Установленные приложения", "ms-settings:appsfeatures"),
-    ("\u{E756}", "Terminal", "Терминал", "!term"),
-    ("\u{E9D9}", "Task Manager", "Диспетчер задач", "taskmgr.exe"),
-    ("\u{E9E9}", "Control Panel", "Панель управления", "control.exe"),
-    ("\u{E772}", "Device Manager", "Диспетчер устройств", "devmgmt.msc"),
-    ("\u{E774}", "Network", "Сеть", "ms-settings:network"),
-    ("\u{E945}", "Power options", "Электропитание", "powercfg.cpl"),
-    ("\u{EDA2}", "Disk Management", "Управление дисками", "diskmgmt.msc"),
-    ("\u{E977}", "Computer Management", "Управление компьютером", "compmgmt.msc"),
-    ("\u{E9F9}", "Event Viewer", "Просмотр событий", "eventvwr.msc"),
-    ("\u{E7F8}", "About this PC", "О системе", "ms-settings:about"),
-    ("\u{E706}", "Mobility Center", "Центр мобильности", "mblctr.exe"),
-    ("\u{E768}", "Run", "Выполнить", "!run"),
-    ("\u{E74D}", "Recycle Bin", "Корзина", "shell:RecycleBinFolder"),
+pub const START_LINKS: [(&str, &str, &str, &str, &str, &str, &str); 22] = [
+    ("\u{EC50}", "Проводник", "File Explorer", "エクスプローラー", "Explorador de Arquivos", "文件资源管理器", "shell:MyComputerFolder"),
+    ("\u{E896}", "Загрузки", "Downloads", "ダウンロード", "Downloads", "下载", "folder:Downloads"),
+    ("\u{E8A5}", "Документы", "Documents", "ドキュメント", "Documentos", "文档", "folder:Documents"),
+    ("\u{EB9F}", "Изображения", "Pictures", "ピクチャ", "Imagens", "图片", "folder:Pictures"),
+    ("\u{EC4F}", "Музыка", "Music", "ミュージック", "Música", "音乐", "folder:Music"),
+    ("\u{E714}", "Видео", "Videos", "ビデオ", "Vídeos", "视频", "folder:Videos"),
+    ("\u{E713}", "Параметры", "Settings", "設定", "Configurações", "设置", "ms-settings:"),
+    ("\u{E719}", "Microsoft Store", "Microsoft Store", "Microsoft Store", "Microsoft Store", "Microsoft Store", "ms-windows-store:"),
+    ("\u{E71D}", "Установленные приложения", "Installed apps", "インストールされているアプリ", "Aplicativos instalados", "已安装的应用", "ms-settings:appsfeatures"),
+    ("\u{E756}", "Терминал", "Terminal", "ターミナル", "Terminal", "终端", "!term"),
+    ("\u{E9D9}", "Диспетчер задач", "Task Manager", "タスク マネージャー", "Gerenciador de Tarefas", "任务管理器", "taskmgr.exe"),
+    ("\u{E9E9}", "Панель управления", "Control Panel", "コントロール パネル", "Painel de Controle", "控制面板", "control.exe"),
+    ("\u{E772}", "Диспетчер устройств", "Device Manager", "デバイス マネージャー", "Gerenciador de Dispositivos", "设备管理器", "devmgmt.msc"),
+    ("\u{E774}", "Сеть", "Network", "ネットワーク", "Rede", "网络", "ms-settings:network"),
+    ("\u{E945}", "Электропитание", "Power options", "電源オプション", "Opções de Energia", "电源选项", "powercfg.cpl"),
+    ("\u{EDA2}", "Управление дисками", "Disk Management", "ディスクの管理", "Gerenciamento de Disco", "磁盘管理", "diskmgmt.msc"),
+    ("\u{E977}", "Управление компьютером", "Computer Management", "コンピューターの管理", "Gerenciamento do Computador", "计算机管理", "compmgmt.msc"),
+    ("\u{E9F9}", "Просмотр событий", "Event Viewer", "イベント ビューアー", "Visualizador de Eventos", "事件查看器", "eventvwr.msc"),
+    ("\u{E7F8}", "О системе", "About this PC", "この PC について", "Sobre este PC", "关于本机", "ms-settings:about"),
+    ("\u{E706}", "Центр мобильности", "Mobility Center", "モビリティ センター", "Central de Mobilidade", "移动中心", "mblctr.exe"),
+    ("\u{E768}", "Выполнить", "Run", "ファイル名を指定して実行", "Executar", "运行", "!run"),
+    ("\u{E74D}", "Корзина", "Recycle Bin", "ごみ箱", "Lixeira", "回收站", "shell:RecycleBinFolder"),
 ];
 /// The links a new install starts with: File Explorer, Downloads, Documents, Settings, Microsoft Store, Installed
 /// apps, Terminal and Task Manager.
@@ -1261,22 +1325,42 @@ pub fn set_custom_ui_font(face: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The proportional UI font: explicit WinRust Settings font, else a user's `FontSubstitutes["Segoe UI"]` override,
-/// else Windows 11's Segoe UI Variable where it is installed, else Segoe UI.
+// The message font is a per-user setting. Changing it via SPI_SETNONCLIENTMETRICS does not
+// create a machine-wide FontSubstitutes entry. Keep the Win32 call out of the paint path.
+static WINDOWS_FACE: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+fn message_face(name: &[u16]) -> Option<String> {
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let name = String::from_utf16(&name[..end]).ok()?;
+    let face = name.trim();
+    // A vertical CJK face would rotate horizontal labels.
+    (!face.is_empty() && !face.starts_with('@')).then(|| face.to_owned())
+}
+
+fn windows_message_face() -> Option<&'static str> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SystemParametersInfoW};
+    let size = size_of::<NONCLIENTMETRICSW>() as u32;
+    let mut metrics = NONCLIENTMETRICSW { cbSize: size, ..Default::default() };
+    if unsafe { SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, size, (&raw mut metrics).cast(), 0) } == 0 {
+        return None;
+    }
+    message_face(&metrics.lfMessageFont.lfFaceName).as_deref().map(intern_face)
+}
+
+fn windows_face() -> &'static str {
+    let mut face = WINDOWS_FACE.lock().unwrap_or_else(|e| e.into_inner());
+    face.get_or_insert_with(|| system_font_substitute().or_else(windows_message_face).unwrap_or("Segoe UI"))
+}
+
+/// Keep explicit WinRust and FontSubstitutes overrides. Use the Windows message font otherwise,
+/// retaining the variable face on Windows 11 for the stock Segoe UI setting.
 pub fn sans_face() -> &'static str {
     if let Some(custom) = custom_ui_font() {
         return intern_face(&custom);
     }
-    static F: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
-    F.get_or_init(|| {
-        if let Some(sub) = system_font_substitute() {
-            sub
-        } else if font_file("SegUIVar.ttf") {
-            "Segoe UI Variable Text"
-        } else {
-            "Segoe UI"
-        }
-    })
+    static VARIABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let face = windows_face();
+    if face.eq_ignore_ascii_case("Segoe UI") && *VARIABLE.get_or_init(|| font_file("SegUIVar.ttf")) { "Segoe UI Variable Text" } else { face }
 }
 
 /// The macOS style's font: explicit WinRust Settings font when `font == 3` ("Other"), else Inter (the open-source
@@ -1288,7 +1372,7 @@ pub fn mac_face() -> &'static str {
     match glass_cfg().font {
         1 if font_file("SegUIVar.ttf") => return "Segoe UI Variable Text",
         1 => return sans_face(),
-        2 => return system_font_substitute().unwrap_or("Segoe UI"),
+        2 => return windows_face(),
         _ => {}
     }
     if let Some(sub) = system_font_substitute() {
@@ -1416,7 +1500,7 @@ mod tests {
 
     #[test]
     fn starts_links_and_recent_apps_are_kept_in_the_settings_file() {
-        let on: Vec<&str> = start_links(GLASS_DEFAULT.links).into_iter().map(|i| START_LINKS[i].1).collect();
+        let on: Vec<&str> = start_links(GLASS_DEFAULT.links).into_iter().map(|i| START_LINKS[i].2).collect();
         assert_eq!(on, ["File Explorer", "Downloads", "Documents", "Settings", "Microsoft Store", "Installed apps", "Terminal", "Task Manager"]);
         // a file from before these settings existed has them as a new install does
         let old = parse_glass("liquid=0\nappearance=1\n");
@@ -1596,6 +1680,16 @@ mod tests {
     }
 
     #[test]
+    fn message_face_reads_horizontal_logfont_names_up_to_the_first_nul() {
+        let face = |s: &str| message_face(&s.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(face("DejaVu Sans Mono\0old name").as_deref(), Some("DejaVu Sans Mono"));
+        assert_eq!(face("微软雅黑").as_deref(), Some("微软雅黑"));
+        assert_eq!(face("@微软雅黑"), None);
+        assert_eq!(face(" \0stale"), None);
+        assert_eq!(message_face(&[0xd800, 0]), None);
+    }
+
+    #[test]
     fn parse_font_substitute_handles_custom_names_and_defaults() {
         assert_eq!(parse_font_substitute(""), None);
         assert_eq!(parse_font_substitute("   "), None);
@@ -1647,5 +1741,47 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keep_tmp_only_on_replace_move_errors() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_MOVE_REPLACEMENT, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, ERROR_UNABLE_TO_REMOVE_REPLACED};
+        assert!(keep_tmp_on_replace_error(&io::Error::from_raw_os_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT as i32)));
+        assert!(keep_tmp_on_replace_error(&io::Error::from_raw_os_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 as i32)));
+        assert!(!keep_tmp_on_replace_error(&io::Error::from_raw_os_error(ERROR_UNABLE_TO_REMOVE_REPLACED as i32)));
+        assert!(!keep_tmp_on_replace_error(&io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32)));
+        assert!(!keep_tmp_on_replace_error(&io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32)));
+    }
+
+    #[test]
+    fn write_atomic_bytes_validates_targets_and_supports_non_utf8_names() {
+        assert_eq!(split_atomic_target(Path::new("bare.txt")).unwrap(), (Path::new("."), std::ffi::OsStr::new("bare.txt")));
+        assert_eq!(split_atomic_target(Path::new("sub/file.txt")).unwrap(), (Path::new("sub"), std::ffi::OsStr::new("file.txt")));
+        for bad in ["", ".", "sub/dir/", "dir/.", "/"] {
+            assert_eq!(write_atomic_bytes(Path::new(bad), b"x").unwrap_err().kind(), io::ErrorKind::InvalidInput, "bad={bad:?}");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            for bad in ["C:\\", "sub\\dir\\", "dir\\."] {
+                assert_eq!(write_atomic_bytes(Path::new(bad), b"x").unwrap_err().kind(), io::ErrorKind::InvalidInput, "bad={bad:?}");
+            }
+            let dir = std::env::temp_dir().join(format!("winrust-atomic-nonutf8-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let name = std::ffi::OsString::from_wide(&[b'a' as u16, 0xD800, b'.' as u16, b't' as u16, b'x' as u16, b't' as u16]);
+            let target = dir.join(&name);
+            write_atomic_bytes(&target, b"first").unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"first");
+            write_atomic_bytes(&target, b"second").unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"second");
+            let leftovers: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().as_encoded_bytes().ends_with(b".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

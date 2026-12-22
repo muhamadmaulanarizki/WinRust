@@ -9,7 +9,7 @@ mod swap;
 mod engine;
 
 use ed25519_dalek::{Signer, SigningKey};
-use engine::{ReleaseConfig, ReleaseTransport, check_release, combine_outcomes, latest_newer_version, needs_update};
+use engine::{ReleaseConfig, ReleaseTransport, check_release, combine_outcomes, available_version, needs_update};
 use manifest::{hex, sha256_hex};
 use std::{
     collections::HashMap,
@@ -75,7 +75,7 @@ fn swaps_outdated_exe_installs_companion_and_records_version() {
         _ => vec![],
     };
 
-    let cfg = ReleaseConfig { base, work: &work, home: &home, running_own: None, key: &pubkey };
+    let cfg = ReleaseConfig { base, work: &work, home: &home, running_own: None, key: &pubkey, approved: None };
     let msg = check_release(&cfg, &transport, &resolve, &copy_place).unwrap();
     assert!(msg.contains("topbar.exe") && msg.contains("oxid-settings.exe"));
     assert!(!msg.contains("purge.exe"));
@@ -99,14 +99,14 @@ fn refuses_rollback_and_hash_mismatch_without_advancing_version_marker() {
     let base = "https://example.test/releases";
     let (old_transport, pubkey) = build_release(base, "v0.8.6", &[("topbar.exe", b"downgrade")]);
     let resolve = |name: &str| if name == "topbar.exe" { vec![bar.join(name)] } else { vec![] };
-    let cfg = ReleaseConfig { base, work: &work, home: &home, running_own: None, key: &pubkey };
+    let cfg = ReleaseConfig { base, work: &work, home: &home, running_own: None, key: &pubkey, approved: None };
     assert!(check_release(&cfg, &old_transport, &resolve, &copy_place).is_err());
     assert_eq!(fs::read(bar.join("topbar.exe")).unwrap(), b"current");
 
     // Tampered asset fails SHA-256 check and must not advance version.txt
     let (mut bad_transport, pubkey) = build_release(base, "v0.8.8", &[("topbar.exe", b"good")]);
     bad_transport.files.insert(format!("{base}/download/v0.8.8/topbar.exe"), b"tampered".to_vec());
-    let cfg = ReleaseConfig { base, work: &work, home: &home, running_own: None, key: &pubkey };
+    let cfg = ReleaseConfig { base, work: &work, home: &home, running_own: None, key: &pubkey, approved: None };
     assert!(check_release(&cfg, &bad_transport, &resolve, &copy_place).is_err());
     assert_eq!(fs::read(bar.join("topbar.exe")).unwrap(), b"current");
     assert_eq!(fs::read_to_string(home.join("version.txt")).unwrap(), "v0.8.7");
@@ -114,13 +114,13 @@ fn refuses_rollback_and_hash_mismatch_without_advancing_version_marker() {
 }
 
 #[test]
-fn latest_newer_version_only_reports_strictly_newer_releases() {
+fn available_version_only_reports_strictly_newer_releases() {
     let root = temp_root("vercheck");
     let base = "https://example.test/releases";
     let (transport, pubkey) = build_release(base, "v0.8.8", &[]);
-    assert_eq!(latest_newer_version(base, &root, &pubkey, "v0.8.7", &transport).as_deref(), Some("v0.8.8"));
-    assert_eq!(latest_newer_version(base, &root, &pubkey, "v0.8.8", &transport), None);
-    assert_eq!(latest_newer_version(base, &root, &pubkey, "v0.8.9", &transport), None);
+    assert_eq!(available_version(base, &root, &pubkey, "v0.8.7", &transport).unwrap().as_deref(), Some("v0.8.8"));
+    assert_eq!(available_version(base, &root, &pubkey, "v0.8.8", &transport).unwrap(), None);
+    assert_eq!(available_version(base, &root, &pubkey, "v0.8.9", &transport).unwrap(), None);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -139,7 +139,7 @@ fn unreadable_target_returns_error_and_does_not_advance_version_marker() {
     let base = "https://example.test/releases";
     let (transport, pubkey) = build_release(base, "v0.8.8", &[("topbar.exe", b"new")]);
     let resolve = |name: &str| if name == "topbar.exe" { vec![bar.join(name)] } else { vec![] };
-    let cfg = ReleaseConfig { base, work: &work, home: &home, running_own: None, key: &pubkey };
+    let cfg = ReleaseConfig { base, work: &work, home: &home, running_own: None, key: &pubkey, approved: None };
     assert!(check_release(&cfg, &transport, &resolve, &copy_place).is_err());
     assert_eq!(fs::read_to_string(home.join("version.txt")).unwrap(), "v0.8.7");
     let _ = fs::remove_dir_all(&root);
@@ -152,4 +152,53 @@ fn combine_outcomes_preserves_stage1_message_and_surfaces_stage2_errors() {
     assert_eq!(combine_outcomes(Ok(String::new()), Ok("v0.8.8: updated topbar.exe".into())), Ok("v0.8.8: updated topbar.exe".into()));
     assert_eq!(combine_outcomes(Ok("v0.8.8: updated WinRust.exe".into()), Err("topbar.exe: busy".into())), Err("v0.8.8: updated WinRust.exe; topbar.exe: busy".into()));
     assert_eq!(combine_outcomes(Err("curl failed".into()), Ok(String::new())), Err("curl failed".into()));
+}
+
+#[test]
+fn manual_check_requires_consent_and_pins_the_version() {
+    let work = temp_root("manual");
+    let base = "https://example.test/releases";
+    let (transport, key) = build_release(base, "v0.8.8", &[]);
+    let check = |current| engine::available_version(base, &work, &key, current, &transport);
+    let never = |_: &str| -> Result<String, String> { panic!("unexpected installation") };
+    assert!(engine::manual_update(check("v0.8.7"), |_| false, never).unwrap().is_none());
+    assert!(engine::manual_update(check("v0.8.8"), |_| panic!(), never).unwrap().is_none());
+    assert!(engine::manual_update(Err("offline".into()), |_| panic!(), never).is_err());
+    assert_eq!(engine::manual_update(check("v0.8.7"), |_| true, |v| Ok(v.into())).unwrap().as_deref(), Some("v0.8.8"));
+    let cfg = ReleaseConfig { base, work: &work, home: &work, running_own: None, key: &key, approved: Some("v0.8.9") };
+    assert!(check_release(&cfg, &transport, &|_| panic!(), &copy_place).is_err());
+    assert!(!work.join("version.txt").exists());
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[test]
+fn plugin_staleness_compares_installed_files_with_the_installer_payload() {
+    let root = temp_root("plugin-stale");
+    let (installed, gone) = (root.join("topbar.exe"), root.join("oxid-settings.exe"));
+    let mut expected = |n: &str| match n {
+        "topbar.exe" | "oxid-settings.exe" => Some(sha256_hex(b"new")),
+        _ => None,
+    };
+    let mut on_disk = |p: &Path| fs::read(p).ok().map(|b| sha256_hex(&b));
+    // same bytes as the payload: nothing to update, so a finished update is not offered again (#1411)
+    fs::write(&installed, b"new").unwrap();
+    assert!(!engine::plugin_stale(&[("topbar.exe", installed.clone())], &mut expected, &mut on_disk));
+    // a missing companion next to its host is stale
+    assert!(engine::plugin_stale(&[("topbar.exe", installed.clone()), ("oxid-settings.exe", gone.clone())], &mut expected, &mut on_disk));
+    // an older installed copy is stale
+    fs::write(&installed, b"old").unwrap();
+    assert!(engine::plugin_stale(&[("topbar.exe", installed.clone())], &mut expected, &mut on_disk));
+    // missing primary binary for an installed plugin (e.g. legacy wiztree or IFEO-only rtaskmgr) is stale so Update repairs/migrates it
+    let other = root.join("elsewhere");
+    fs::create_dir_all(&other).unwrap();
+    assert!(engine::plugin_stale(&[("topbar.exe", other.join("topbar.exe"))], &mut expected, &mut on_disk));
+    // a file absent from the installer payload is ignored so it cannot loop forever
+    assert!(!engine::plugin_stale(&[("absent.exe", other.join("absent.exe"))], &mut expected, &mut on_disk));
+    // a file that cannot be read is offered for repair
+    fs::create_dir_all(root.join("locked.exe")).unwrap();
+    assert!(engine::plugin_stale(&[("topbar.exe", root.join("locked.exe"))], &mut expected, &mut on_disk));
+    // an older installer must not offer its payload as an update (#836)
+    assert!(manifest::marker_outdated("v0.8.8", "v0.8.9"));
+    assert!(!manifest::marker_outdated("v0.8.9", "v0.8.9"));
+    let _ = fs::remove_dir_all(&root);
 }

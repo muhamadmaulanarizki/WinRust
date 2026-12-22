@@ -13,6 +13,7 @@ pub(super) fn size(k: Kind) -> (i32, i32) {
         Kind::Bt => (360, bt_rows().2),
         Kind::Start => (start_w(), start_h()),
         Kind::Menu => (mw(), menu_rows().1),
+        Kind::Tools => crate::fly::draw::tools_size(),
     }
 }
 
@@ -252,8 +253,8 @@ pub(super) unsafe fn tiles_drawn() -> [(i32, i32); TILES as usize] {
                 (l as f32, tp as f32)
             }
         };
-        if grab.is_some_and(|g| g.0 as usize == id) {
-            *p = to;
+        if grab.is_some_and(|g| g.0 as usize == id) || !winrust_common::motion::enabled() {
+            *p = to; // the dragged tile follows the pointer; the rest snap into their places with animation effects off
         } else {
             *p = (glide(p.0, to.0, dt), glide(p.1, to.1, dt));
             if (p.0 - to.0).abs() > 0.3 || (p.1 - to.1).abs() > 0.3 {

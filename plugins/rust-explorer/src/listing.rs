@@ -2,6 +2,7 @@
 //! (split out of main.rs; shares its items through `super::*`).
 
 use super::*;
+pub(super) use winrust_common::files::name_key;
 
 #[derive(Clone, Copy)]
 pub(super) struct BucketCtx { pub(super) today: i64, pub(super) off: i64, pub(super) week_start: i64, pub(super) last_week_start: i64, pub(super) month_start: i64, pub(super) prev_month_start: i64, pub(super) year_start: i64 }
@@ -9,24 +10,6 @@ pub(super) struct BucketCtx { pub(super) today: i64, pub(super) off: i64, pub(su
 thread_local! {
     // (today's local day number, local - UTC in ticks, and the local day numbers the headings start at)
     pub(super) static BCTX: std::cell::Cell<BucketCtx> = const { std::cell::Cell::new(BucketCtx { today: 0, off: 0, week_start: 0, last_week_start: 0, month_start: 0, prev_month_start: 0, year_start: 0 }) };
-}
-
-/// Windows' sort key of a name: comparing two keys gives Explorer's own name order, where numbers count by value, so "2"
-/// comes before "10" and "1-9" before "1-10". Not `StrCmpLogicalW`: it answers in a circle for digits like `²`
-/// ("11" < "²" < "9" < "11"), and a sort that notices panics, which ends the process.
-pub(super) fn name_key(s: &str) -> Vec<u8> {
-    use windows_sys::Win32::Globalization::{LCMAP_SORTKEY, LCMapStringEx, NORM_IGNORECASE, SORT_DIGITSASNUMBERS};
-    let u: Vec<u16> = s.encode_utf16().collect();
-    // SAFETY: the source is `u.len()` characters long; for a sort key the size of `to` is in bytes, and nothing is written past it.
-    let map = |to: *mut u8, n: usize| unsafe {
-        LCMapStringEx(ptr::null(), LCMAP_SORTKEY | NORM_IGNORECASE | SORT_DIGITSASNUMBERS, u.as_ptr(), u.len() as i32, to.cast(), n as i32, ptr::null(), ptr::null(), 0).max(0) as usize
-    };
-    let mut b = [0u8; 1024];
-    let n = map(b.as_mut_ptr(), b.len());
-    if n > 0 || u.is_empty() { return b[..n].to_vec(); }
-    let mut v = vec![0; map(ptr::null_mut(), 0)]; // a very long one: ask for its size first
-    if !v.is_empty() { map(v.as_mut_ptr(), v.len()); }
-    v
 }
 
 /// Sorts by a key made once per item; equal ones keep their order, both ways.
@@ -60,14 +43,14 @@ pub(super) fn sort_rows(rows: &mut [Row], col: usize, asc: bool, grouped: bool) 
 /// The date headings of "Group by date", in bucket order: shown above the rows of each group.
 pub(super) fn bucket_name(i: usize) -> &'static str {
     [
-        t!("Сегодня", "Today", ja: "今日", pt: "Hoje", zh: "今天", es: "Hoy", de: "Heute", fr: "Aujourd’hui", tr: "Bugün", tw: "今天"),
-        t!("Вчера", "Yesterday", ja: "昨日", pt: "Ontem", zh: "昨天", es: "Ayer", de: "Gestern", fr: "Hier", tr: "Dün", tw: "昨天"),
-        t!("Ранее на этой неделе", "Earlier this week", ja: "今週", pt: "No início desta semana", zh: "本周早些时候", es: "Anteriormente esta semana", de: "Früher in dieser Woche", fr: "Plus tôt cette semaine", tr: "Bu hafta", tw: "本週較早"),
-        t!("На прошлой неделе", "Last week", ja: "先週", pt: "Semana passada", zh: "上周", es: "La semana pasada", de: "Letzte Woche", fr: "La semaine dernière", tr: "Geçen hafta", tw: "上週"),
-        t!("Ранее в этом месяце", "Earlier this month", ja: "今月", pt: "No início deste mês", zh: "本月早些时候", es: "Anteriormente este mes", de: "Früher in diesem Monat", fr: "Plus tôt ce mois-ci", tr: "Bu ay", tw: "本月較早"),
-        t!("В прошлом месяце", "Last month", ja: "先月", pt: "Mês passado", zh: "上个月", es: "El mes pasado", de: "Letzter Monat", fr: "Le mois dernier", tr: "Geçen ay", tw: "上個月"),
-        t!("Ранее в этом году", "Earlier this year", ja: "今年", pt: "No início deste ano", zh: "今年早些时候", es: "Anteriormente este año", de: "Früher in diesem Jahr", fr: "Plus tôt cette année", tr: "Bu yıl", tw: "今年較早"),
-        t!("Давно", "A long time ago", ja: "ずっと前", pt: "Há muito tempo", zh: "很久以前", es: "Hace mucho tiempo", de: "Vor langer Zeit", fr: "Il y a longtemps", tr: "Uzun zaman önce", tw: "很久以前"),
+        t!("Сегодня", "Today", ja: "今日", pt: "Hoje", zh: "今天", es: "Hoy", de: "Heute", fr: "Aujourd’hui", tr: "Bugün", tw: "今天", uk: "Сьогодні"),
+        t!("Вчера", "Yesterday", ja: "昨日", pt: "Ontem", zh: "昨天", es: "Ayer", de: "Gestern", fr: "Hier", tr: "Dün", tw: "昨天", uk: "Учора"),
+        t!("Ранее на этой неделе", "Earlier this week", ja: "今週", pt: "No início desta semana", zh: "本周早些时候", es: "Anteriormente esta semana", de: "Früher in dieser Woche", fr: "Plus tôt cette semaine", tr: "Bu hafta", tw: "本週較早", uk: "Раніше цього тижня"),
+        t!("На прошлой неделе", "Last week", ja: "先週", pt: "Semana passada", zh: "上周", es: "La semana pasada", de: "Letzte Woche", fr: "La semaine dernière", tr: "Geçen hafta", tw: "上週", uk: "Минулого тижня"),
+        t!("Ранее в этом месяце", "Earlier this month", ja: "今月", pt: "No início deste mês", zh: "本月早些时候", es: "Anteriormente este mes", de: "Früher in diesem Monat", fr: "Plus tôt ce mois-ci", tr: "Bu ay", tw: "本月較早", uk: "Раніше цього місяця"),
+        t!("В прошлом месяце", "Last month", ja: "先月", pt: "Mês passado", zh: "上个月", es: "El mes pasado", de: "Letzter Monat", fr: "Le mois dernier", tr: "Geçen ay", tw: "上個月", uk: "Минулого місяця"),
+        t!("Ранее в этом году", "Earlier this year", ja: "今年", pt: "No início deste ano", zh: "今年早些时候", es: "Anteriormente este año", de: "Früher in diesem Jahr", fr: "Plus tôt cette année", tr: "Bu yıl", tw: "今年較早", uk: "Раніше цього року"),
+        t!("Давно", "A long time ago", ja: "ずっと前", pt: "Há muito tempo", zh: "很久以前", es: "Hace mucho tiempo", de: "Vor langer Zeit", fr: "Il y a longtemps", tr: "Uzun zaman önce", tw: "很久以前", uk: "Давно"),
     ][i]
 }
 
@@ -78,6 +61,8 @@ pub(super) fn flip_marker(k: &Path) {
 
 /// One window, every folder a tab of it (#313).
 pub(super) fn single_marker() -> PathBuf { mixed_marker().with_file_name("single-window") }
+
+pub(super) fn auto_sizes_marker() -> PathBuf { mixed_marker().with_file_name("auto-folder-sizes") }
 
 pub(super) fn mixed_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join("rust-explorer").join("folders-mixed") }
 
@@ -314,9 +299,9 @@ pub(super) fn resort_by_size(list: HWND) -> bool {
 
 /// Explorer's "Type" column in short form: "File folder", "TXT file", "File".
 pub(super) fn type_text(name: &str, dir: bool) -> String {
-    if dir { return t!("Папка с файлами", "File folder", ja: "ファイル フォルダー", pt: "Pasta de arquivos", zh: "文件夹", es: "Carpeta de archivos", de: "Dateiordner", fr: "Dossier", tr: "Dosya klasörü", tw: "檔案資料夾").into(); }
+    if dir { return t!("Папка с файлами", "File folder", ja: "ファイル フォルダー", pt: "Pasta de arquivos", zh: "文件夹", es: "Carpeta de archivos", de: "Dateiordner", fr: "Dossier", tr: "Dosya klasörü", tw: "檔案資料夾", uk: "Тека з файлами").into(); }
     let file = name.rsplit('\\').next().unwrap_or(name);
-    match file.rsplit_once('.') { Some((stem, e)) if !stem.is_empty() && !e.is_empty() => tf!("Файл {}", "{} file", ja: "{} ファイル", pt: "Arquivo {}", zh: "{} 文件", es: "Archivo {}", de: "{}-Datei", fr: "{} fichier", tr: "{} dosyası", tw: "{} 檔案", e.to_uppercase()), _ => t!("Файл", "File", ja: "ファイル", pt: "Arquivo", zh: "文件", es: "Archivo", de: "Datei", fr: "Fichier", tr: "Dosya", tw: "檔案").into() }
+    match file.rsplit_once('.') { Some((stem, e)) if !stem.is_empty() && !e.is_empty() => tf!("Файл {}", "{} file", ja: "{} ファイル", pt: "Arquivo {}", zh: "{} 文件", es: "Archivo {}", de: "{}-Datei", fr: "{} fichier", tr: "{} dosyası", tw: "{} 檔案", uk: "Файл {}", e.to_uppercase()), _ => t!("Файл", "File", ja: "ファイル", pt: "Arquivo", zh: "文件", es: "Archivo", de: "Datei", fr: "Fichier", tr: "Dosya", tw: "檔案", uk: "Файл").into() }
 }
 
 /// Explorer shows file sizes in KB; the bigger ones read better in MB / GB.
@@ -367,6 +352,11 @@ pub(super) fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
         let Ok(rd) = fs::read_dir(d) else { if n == 0 { return None } else { continue } };
         for e in rd.flatten() {
             let m = e.metadata().ok();
+            let m = if m.as_ref().is_none_or(|m| m.is_symlink() || (m.file_attributes() & 0x400 != 0)) {
+                fs::metadata(e.path()).ok().or(m)
+            } else {
+                m
+            };
             if (desk() || !SHOW_HIDDEN.load(Relaxed)) && m.as_ref().is_some_and(|m| m.file_attributes() & 2 != 0) { continue; } // FILE_ATTRIBUTE_HIDDEN
             let name = if n == 0 { e.file_name().to_string_lossy().into_owned() } else { e.path().to_string_lossy().into_owned() };
             rows.push(row(name, m.as_ref()));
@@ -406,24 +396,39 @@ fn rows_changed_from(dir: &PathBuf, fresh: &[Row]) -> bool {
     })
 }
 
-/// Row names of the folders in `rows` whose full paths appear in `paths`.
-pub(super) fn folder_names_for(dir: &Path, rows: &[Row], paths: &[PathBuf]) -> Vec<String> {
+/// Row `(name, time)` entries of the folders in `rows` whose full paths appear in `paths`.
+pub(super) fn folder_names_for(dir: &Path, rows: &[Row], paths: &[PathBuf]) -> Vec<(String, u64)> {
     rows.iter()
         .filter(|r| r.dir && !r.hdr && paths.iter().any(|p| *p == dir.join(&r.name)))
-        .map(|r| r.name.clone())
+        .map(|r| (r.name.clone(), r.time))
         .collect()
 }
 
-/// Starts on-demand folder-size walks for the current listing (`unknown_only`: skip folders with a known size).
-pub(super) fn calc_dir_folder_sizes(h: HWND, unknown_only: bool) {
-    let (dir, names) = ST.with_borrow(|st| {
-        let names: Vec<String> = st.rows.iter().chain(st.hidden.iter().flatten())
+/// Starts folder-size walks for the current listing (`unknown_only`: skip folders with a known size).
+pub(super) fn calc_dir_folder_sizes(h: HWND, unknown_only: bool, max_dirs: Option<usize>) {
+    let (dir, items) = ST.with_borrow(|st| {
+        let items: Vec<(String, u64)> = st.rows.iter().chain(st.hidden.iter().flatten())
             .filter(|r| r.dir && !r.hdr && (!unknown_only || r.size == SIZE_UNKNOWN))
-            .map(|r| r.name.clone())
+            .map(|r| (r.name.clone(), r.time))
             .collect();
-        (st.dir.clone(), names)
+        (st.dir.clone(), items)
     });
-    if !names.is_empty() { folder_sizes(h, dir, names); }
+    if !items.is_empty() { folder_sizes(h, dir, items, max_dirs); }
+}
+
+pub(super) fn maybe_auto_calc_folder_sizes(h: HWND, dir: &Path) {
+    let thumbs = ST.with_borrow(|st| st.thumbs);
+    let minimized = unsafe { IsIconic(h) != 0 };
+    if should_auto_calc_folder_sizes(
+        auto_sizes_marker().exists(),
+        thumbs,
+        minimized,
+        ui::searching(),
+        can_calc_folder_sizes(dir),
+        is_drive_root(dir),
+    ) {
+        calc_dir_folder_sizes(h, true, Some(AUTO_SIZE_MAX_DIRS));
+    }
 }
 
 /// True when the desktop listing differs from what is on screen. Folder notifications that change no visible item (for
@@ -438,8 +443,10 @@ pub(super) fn desk_rows_changed() -> bool {
 /// that would block renaming a parent or ejecting a drive.
 // shortcut: network folders (a dead share would stall the window) and FAT drives (no folder times) still need F5
 pub(super) unsafe fn refresh_if_changed(h: HWND) { unsafe {
-    if RENAMING.load(Relaxed) { return; }
-    let (list, dir, paths) = selected();
+    // a running copy / move / delete already owns the disks and reloads the list when it posts WM_JOB; polling the
+    // folder from the UI thread meanwhile queues metadata calls behind saturated I/O and freezes the window
+    if RENAMING.load(Relaxed) || jobs::busy() { return; }
+    let (list, dir) = ST.with_borrow(|st| (st.list, st.dir.clone()));
     if ui::searching() || this_pc(&dir) || in_zip() || sh::is_portable(&dir) || dir.to_string_lossy().starts_with(r"\\") { return; }
     let root: PathBuf = dir.components().take(2).collect();
     if windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) == 4 { return; } // DRIVE_REMOTE
@@ -462,9 +469,10 @@ pub(super) unsafe fn refresh_if_changed(h: HWND) { unsafe {
         SEEN_CHANGE.set(now);
         return;
     }
+    // Only enumerate selected items when we actually need to replace the rows.
+    let paths = selected().2;
     load_rows(h, dir, now, fresh);
-    let list = ST.with_borrow(|st| st.list);
-    let again: Vec<usize> = ST.with_borrow(|st| st.rows.iter().enumerate().filter(|(_, r)| !r.hdr && paths.contains(&st.dir.join(&r.name))).map(|(i, _)| i).collect());
+    let (list, again) = ST.with_borrow(|st| (st.list, selection_indices(&st.dir, &st.rows, &paths)));
     for i in again {
         let mut item: LVITEMW = std::mem::zeroed();
         (item.stateMask, item.state) = (LVIS_SELECTED, LVIS_SELECTED);
@@ -556,6 +564,7 @@ pub(super) unsafe fn fill_icon_groups(list: HWND, keep: bool) {
 }
 
 pub(super) fn load(h: HWND, dir: PathBuf) {
+    if ST.with_borrow(|st| st.dir != dir) { wm::NETWORK_NAV.bump(); }
     let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
     if !desk() {
         clear_search_live();
@@ -576,11 +585,13 @@ fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, mut row
     let mut hidden: [Vec<Row>; 8] = std::array::from_fn(|_| Vec::new());
     if grouped && !grouped_icons { hidden = insert_headers(&mut rows, collapsed); }
     SEEN_CHANGE.set(seen);
+    if !desk() { before_load(same); }
     ABSORB_POLLS.set(0);
     if !desk() { unsafe { SetWindowTextW(h, w(&address_text(&dir)).as_ptr()) }; }
     // before the rows change: anything below may repaint the list, and a picture asked for then under the old
     // listing's number was dropped on arrival while its row stayed "asked", blank until Refresh
     reset_thumbs();
+    if !same { cancel_dir_sizes(); }
     let (list, main_list, glist, tab, edit, active, n) = ST.with_borrow_mut(|st| {
         if let Some(t) = st.tabs.get_mut(st.active) { t.set_dir(dir.clone()); }
         st.dir = dir.clone(); st.rows = rows; st.hidden = hidden; st.collapsed = collapsed;
@@ -622,7 +633,10 @@ fn load_rows(h: HWND, dir: PathBuf, seen: Option<std::time::SystemTime>, mut row
     if let Some(child) = (!desk()).then(|| came_from(&from, &dir)).flatten() {
         select_row(&child);
     }
-    if !desk() { details::refresh(); } // a new folder or a new selection: the details pane follows
+    if !desk() {
+        maybe_auto_calc_folder_sizes(h, &dir);
+        details::refresh(); // a new folder or a new selection: the details pane follows
+    }
 }
 
 /// The folder directly inside `dir` that leads to `from`; None when `from` is not below `dir`.
@@ -695,22 +709,39 @@ fn folder_names_for_selects_only_matching_folders() {
         Row { name: "target".into(), dir: true, size: 100, time: 0, icon: -1, thumb: -2, hdr: false, grp: 0 },
     ];
     let picked = vec![PathBuf::from(r"C:\work\src"), PathBuf::from(r"C:\work\readme.md")];
-    assert_eq!(folder_names_for(dir, &rows, &picked), vec!["src"]);
+    assert_eq!(folder_names_for(dir, &rows, &picked), vec![("src".to_string(), 0)]);
 }
 
 pub(super) fn list_view(list: HWND, drives: bool) {
+    let icons = if viewmode::small() { LV_VIEW_SMALLICON } else { LV_VIEW_ICON };
     if ST.with_borrow(|st| st.grouped_icons) {
+        if put(list, LVM_GETVIEW, 0, 0) != icons as isize { put(list, LVM_SETVIEW, icons as usize, 0); }
+        small_columns(list);
         unsafe { ui::thumb_spacing(list); }
         return;
     }
     ui::drive_columns(list, drives);
     let thumbs = ST.with_borrow(|st| st.thumbs) && !drives;
-    let mode = if thumbs { LV_VIEW_ICON } else { LV_VIEW_DETAILS };
+    let mode = if thumbs { icons } else { LV_VIEW_DETAILS };
     if put(list, LVM_GETVIEW, 0, 0) != mode as isize {
         ui::row_height(list, !thumbs);
         put(list, LVM_SETVIEW, mode as usize, 0);
     }
+    if thumbs { small_columns(list); }
     if thumbs { unsafe { ui::thumb_spacing(list) }; } // labels and cell height follow this folder's names
+}
+
+/// "Small icons" stand in columns as wide as Explorer's. The list view goes back to its own guess, which cuts every name after a
+/// few letters, when it gets a new size or row count: `list_sub` calls this again before it paints.
+pub(crate) fn small_columns(list: HWND) {
+    thread_local!(static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    let wide = ui::sc(232) as isize;
+    if put(list, LVM_GETVIEW, 0, 0) != LV_VIEW_SMALLICON as isize || put(list, LVM_GETITEMSPACING, 1, 0) & 0xFFFF == wide || BUSY.replace(true) { return; }
+    put(list, LVM_SETCOLUMNWIDTH, usize::MAX, wide); // -1: the columns of this view
+    // only a fresh count makes the virtual list place its rows by the new width: it drew a few of them, some astray
+    if list == ST.with_borrow(|st| st.main_list) { put(list, LVM_SETITEMCOUNT, put(list, LVM_GETITEMCOUNT, 0, 0) as usize, 0); }
+    unsafe { InvalidateRect(list, ptr::null(), 0) };
+    BUSY.set(false);
 }
 
 pub(super) fn reload(h: HWND) { load(h, cur_dir()); }
@@ -730,15 +761,17 @@ pub(super) fn selected() -> (HWND, PathBuf, Vec<PathBuf>) {
     })
 }
 
+/// Preserve display order, including the first selected row that F5 scrolls into view.
+fn selection_indices(dir: &Path, rows: &[Row], paths: &[PathBuf]) -> Vec<usize> {
+    if paths.is_empty() { return Vec::new(); }
+    let wanted: std::collections::HashSet<_> = paths.iter().map(PathBuf::as_path).collect();
+    rows.iter().enumerate().filter(|(_, r)| !r.hdr && wanted.contains(dir.join(&r.name).as_path())).map(|(i, _)| i).collect()
+}
+
 /// Selects the rows whose full paths are in `paths` (as after a reload that cleared the selection) and scrolls the first
 /// into view: F5 keeps a renamed file selected on screen.
 pub(super) unsafe fn select_paths(paths: &[PathBuf]) {
-    let (list, hits) = ST.with_borrow(|st| {
-        let hits: Vec<usize> = st.rows.iter().enumerate()
-            .filter(|(_, r)| !r.hdr && paths.iter().any(|p| *p == st.dir.join(&r.name)))
-            .map(|(i, _)| i).collect();
-        (st.list, hits)
-    });
+    let (list, hits) = ST.with_borrow(|st| (st.list, selection_indices(&st.dir, &st.rows, paths)));
     let Some(&first) = hits.first() else { return };
     unsafe {
         let mut none: LVITEMW = std::mem::zeroed();
@@ -752,4 +785,15 @@ pub(super) unsafe fn select_paths(paths: &[PathBuf]) {
         }
         put(list, LVM_ENSUREVISIBLE, first, 0);
     }
+}
+
+#[test]
+fn restoring_selection_uses_row_order_and_ignores_headers_and_missing_paths() {
+    let dir = Path::new(r"C:\folder");
+    let row = |name: &str, hdr| Row { name: name.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr, grp: 0 };
+    let rows = [row("a", true), row("b", false), row("a", false), row("c", false)];
+    let paths = ["a", "gone", "a", "b"].map(|name| dir.join(name));
+    assert_eq!(selection_indices(dir, &rows, &paths), vec![1, 2]);
+    assert!(selection_indices(dir, &rows, &[]).is_empty());
+    assert!(selection_indices(Path::new(r"C:\other"), &rows, &paths).is_empty());
 }

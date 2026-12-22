@@ -39,14 +39,15 @@ const FILTER_ARG: &str = "--filter-text";
 const FILTER_TIME: Duration = Duration::from_secs(20);
 
 /// Windows' filters parse whatever file they are given: in a process of their own, so one that crashes or hangs on a
-/// broken document takes nothing with it. Such a file counts as one without text until it changes.
+/// broken document takes nothing with it. One that crashes it counts as without text until it changes; one that ran out of
+/// time is tried again by the next search.
 fn apart(path: &str) -> Option<String> {
     let mut c = Command::new(std::env::current_exe().ok()?);
     c.args([FILTER_ARG, path]).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     run(c, FILTER_TIME)
 }
 
-/// The child's output; None when it says it could not read the file (exit 1) or did not start.
+/// The child's output; None when it says it could not read the file (exit 1), ran out of time or did not start.
 fn run(mut command: Command, limit: Duration) -> Option<String> {
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut pipe = child.stdout.take()?;
@@ -69,10 +70,10 @@ fn run(mut command: Command, limit: Duration) -> Option<String> {
         }
     };
     let out = reader.join().ok()?;
-    match status.and_then(|s| s.code()) {
+    match status?.code() {
         Some(0) => Some(String::from_utf8_lossy(&out).into_owned()),
         Some(1) => None,
-        _ => Some(String::new()), // crashed or killed
+        _ => Some(String::new()), // crashed
     }
 }
 
@@ -127,6 +128,7 @@ fn ooxml(zip: &[u8]) -> Option<String> {
     let end = zip.windows(4).rposition(|w| w == b"PK\x05\x06")?;
     let (count, mut at) = (le(zip, end.checked_add(10)?, 2)?, le(zip, end.checked_add(16)?, 4)?);
     let mut out = String::new();
+    let mut budget = MAX_TEXT; // for all parts together: any number of entries can point at one big stream
     for _ in 0..count {
         if zip.get(at..at.checked_add(4)?)? != b"PK\x01\x02" {
             return None;
@@ -152,11 +154,13 @@ fn ooxml(zip: &[u8]) -> Option<String> {
         let start = local.checked_add(30)?.checked_add(local_name)?.checked_add(local_extra)?;
         let raw = zip.get(start..start.checked_add(size)?)?;
         let xml = match method {
-            0 if raw.len() <= MAX_TEXT => raw.to_vec(),
+            0 if raw.len() <= budget => raw.to_vec(),
             0 => return None,
-            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(raw, MAX_TEXT).ok()?,
+            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(raw, budget).ok()?,
             _ => continue,
         };
+        let Some(left) = budget.checked_sub(xml.len()) else { break };
+        budget = left;
         strip_tags(&String::from_utf8_lossy(&xml), &mut out);
     }
     Some(out)
@@ -299,7 +303,7 @@ mod tests {
         let t = Instant::now();
         let mut ping = Command::new("ping"); // not through cmd: a grandchild would keep the pipe open
         ping.args(["-n", "30", "127.0.0.1"]);
-        assert_eq!(run(ping, Duration::from_millis(200)), Some(String::new()));
+        assert_eq!(run(ping, Duration::from_millis(200)), None, "not cached as empty");
         assert!(t.elapsed() < long);
     }
 

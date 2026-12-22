@@ -4,7 +4,35 @@
 
 use super::*;
 
-pub(super) static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf)>> = std::sync::OnceLock::new();
+thread_local! { static LOOKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; } // a WM_LOOK is on its way
+
+/// A row drawn without its picture: the rows on screen are looked up once this drawing is over.
+fn look_soon(list: HWND, row: usize) {
+    if !LOOKING.replace(true) && unsafe { PostMessageW(GetParent(list), WM_LOOK, row, 0) } == 0 { LOOKING.set(false); }
+}
+
+/// WM_LOOK: the pictures of the rows on screen (`row` is one of them) are made first; their neighbours' come after them, so
+/// that they are there when the list is scrolled.
+pub(super) unsafe fn look(row: usize) {
+    LOOKING.set(false);
+    let (list, n) = ST.with_borrow(|st| (st.list, st.rows.len()));
+    let on_screen = |i: usize| i < n && put(list, LVM_ISITEMVISIBLE, i, 0) != 0;
+    if !on_screen(row) { return; }
+    let first = (0..row).rev().take_while(|&i| on_screen(i)).last().unwrap_or(row);
+    let last = (row + 1..n).take_while(|&i| on_screen(i)).last().unwrap_or(row);
+    thumbq::THUMBS.look_at(first, last);
+    ST.with_borrow_mut(|st| if st.thumbs && !viewmode::small() {
+        let State { dir, rows, .. } = st;
+        for i in thumbq::neighbours(first, last, n) { ask_picture(dir, &mut rows[i], i); }
+    });
+}
+
+/// Has the picture of row `i` made, unless it was asked for already.
+fn ask_picture(dir: &Path, r: &mut Row, i: usize) {
+    if r.thumb != -2 || r.hdr { return; }
+    r.thumb = -1;
+    thumbq::THUMBS.push(thumbq::Ask { era: wm::LISTING.current(), row: i, path: dir.join(&r.name), make: false });
+}
 
 thread_local! { static RETRY: std::cell::RefCell<Option<(usize, String, String)>> = const { std::cell::RefCell::new(None) }; } // a rename refused for bad characters: (row, name it was for, typed text) to reopen the editor on (#683)
 
@@ -40,23 +68,24 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             desk_alpha::attach(list);
             reload_wall();
             // like explorer's desktop: wallpaper apps look for a SHELLDLL_DefView under Progman
-            CreateWindowExW(0, w("SHELLDLL_DefView").as_ptr(), ptr::null(), WS_CHILD, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
+            CreateWindowExW(WS_EX_LAYERED, w("SHELLDLL_DefView").as_ptr(), ptr::null(), WS_CHILD, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
             watch_desktop(h as isize);
             SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
         } else {
             SetTimer(h, 11, 1500, None); // refresh_if_changed
             THUMB_PX.store(ui::sc(saved_thumb_size()), Relaxed);
+            viewmode::size_set(saved_thumb_size());
             let himl = ImageList_Create(thumb(), thumb(), ILC_COLOR32, 64, 64);
             put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
-            let _ = TX.set(sh::start_thumbs(h as isize));
+            sh::start_thumbs(h as isize);
             let thumbs = thumbs_marker().exists();
             THUMBS.store(thumbs, Relaxed);
             ST.with_borrow_mut(|st| { st.himl = himl as isize; st.thumbs = thumbs; });
             // the same columns, in the same order, as Explorer's details view
-            col(list, 0, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"), ui::sc(360));
-            col(list, 1, t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期"), ui::sc(160));
-            col(list, 2, t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형"), ui::sc(140));
-            col(list, 3, t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"), ui::sc(96));
+            col(list, 0, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름", uk: "Ім'я"), ui::sc(360));
+            col(list, 1, t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期", uk: "Дата змінення"), ui::sc(160));
+            col(list, 2, t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형", uk: "Тип"), ui::sc(140));
+            col(list, 3, t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기", uk: "Розмір"), ui::sc(96));
             ui::style_browser_list(list, edit);
             if single_click() { put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize); }
             preview::attach(list);
@@ -68,6 +97,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             let gl = ImageList_Create(thumb(), thumb() + ui::sc(GROUP_HEAD_PAD), ILC_COLOR32, 64, 64);
             ghiml = gl as isize;
             put(glist, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, gl as isize);
+            put(glist, LVM_SETIMAGELIST, LVSIL_SMALL as usize, ui::small_icons()); // the system's own list, for "Small icons"
             ui::style_browser_list(glist, edit);
             if single_click() { put(glist, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize); }
             preview::attach(glist);
@@ -87,7 +117,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
         let (start, pick) = if desk() { (sh::desktop_dirs().into_iter().next().unwrap_or_default(), None) } else { window_target() };
         load(h, start);
         // the list is still 0x0 here, so scrolling to the row now is lost: select it once the window is shown and sized
-        if let Some(name) = pick { PostMessageW(h, WM_SELECT, Box::into_raw(Box::new(name)) as usize, 0); }
+        if let Some(name) = pick { let _ = wm::SELECT.post(h as isize, name); }
         if desk() {
             use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos};
             let mut dirs: Vec<PathBuf> = [&FOLDERID_Desktop, &FOLDERID_Downloads, &FOLDERID_Documents, &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos].iter().filter_map(|id| sh::known_dir(id)).collect();
@@ -110,7 +140,7 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
             5 => nav(h, false),
             6 => { if let Some(p) = up_target(&cur_dir()) { load(h, p) } }
             7 => { clear_shares(); ui::nav_refresh(); reload(h) }
-            8 => toggle_view(h),
+            8 => viewmode::drop_down(h),
             9 => search_focus(),
             10..=14 => {
                 let (list, dir, paths) = selected();
@@ -130,7 +160,7 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let hw = h as usize; // HWND is not Send
                 std::thread::spawn(move || {
                     map_drive_dialog(hw as HWND);
-                    unsafe { PostMessageW(hw as HWND, ui::WM_UI, 7, 0) };
+                    unsafe { PostMessageW(hw as HWND, wm::WM_UI, 7, 0) };
                 });
             }
             20 => { if let Some(p) = ui::nav_path(lp as usize) { if is_bin(&p) { activate(h, p, true); } else { open_path(h, p); } } } // a folder in the left pane
@@ -152,6 +182,9 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 unsafe { InvalidateRect(tab, ptr::null(), 0); }
             }
             26 => details::toggle(h), // the toolbar's details pane button
+            27 => tab_move((lp as usize) & 0xffff, ((lp as usize) >> 16) & 0xffff), // a tab was dragged to a new place on the bar
+            28 => tab_detach(h, lp as usize), // a tab was dragged out of the bar: open it in a new window
+            29 => tab_give(h, lp as usize), // a tab was dropped on another explorer window: remove it, or close this window if it was the last
             21 => { if let Some(p) = ui::crumb_path(lp as usize) { load(h, p); } } // a part of the path in the address pill
             _ => {}
         }
@@ -162,7 +195,7 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
 /// LVN_BEGINLABELEDIT puts the typed text back and selects it (#683).
 pub(super) unsafe fn retry_rename(h: HWND) {
     let Some((i, _, _)) = RETRY.with_borrow(|r| r.clone()) else { return };
-    warn(h, t!("Имя файла не может содержать ни один из следующих символов:\n\\ / : * ? \" < > |", "A file name can't contain any of the following characters:\n\\ / : * ? \" < > |", ja: "ファイル名に次の文字を含めることはできません:\n\\ / : * ? \" < > |", pt: "Um nome de arquivo não pode conter nenhum dos seguintes caracteres:\n\\ / : * ? \" < > |", zh: "文件名不能包含以下任何字符:\n\\ / : * ? \" < > |", es: "Un nombre de archivo no puede contener ninguno de los siguientes caracteres:\n\\ / : * ? \" < > |", de: "Ein Dateiname darf keines der folgenden Zeichen enthalten:\n\\ / : * ? \" < > |", fr: "Un nom de fichier ne peut contenir aucun des caractères suivants :\n\\ / : * ? \" < > |", tr: "Dosya adı aşağıdaki karakterlerden hiçbirini içeremez:\n\\ / : * ? \" < > |", tw: "檔案名稱不能包含以下任何字元:\n\\ / : * ? \" < > |"));
+    warn(h, t!("Имя файла не может содержать ни один из следующих символов:\n\\ / : * ? \" < > |", "A file name can't contain any of the following characters:\n\\ / : * ? \" < > |", ja: "ファイル名に次の文字を含めることはできません:\n\\ / : * ? \" < > |", pt: "Um nome de arquivo não pode conter nenhum dos seguintes caracteres:\n\\ / : * ? \" < > |", zh: "文件名不能包含以下任何字符:\n\\ / : * ? \" < > |", es: "Un nombre de archivo no puede contener ninguno de los siguientes caracteres:\n\\ / : * ? \" < > |", de: "Ein Dateiname darf keines der folgenden Zeichen enthalten:\n\\ / : * ? \" < > |", fr: "Un nom de fichier ne peut contenir aucun des caractères suivants :\n\\ / : * ? \" < > |", tr: "Dosya adı aşağıdaki karakterlerden hiçbirini içeremez:\n\\ / : * ? \" < > |", tw: "檔案名稱不能包含以下任何字元:\n\\ / : * ? \" < > |", uk: "Ім'я файлу не може містити жодного з таких символів:\n\\ / : * ? \" < > |"));
     let list = ST.with_borrow(|st| st.list);
     SetFocus(list);
     put(list, LVM_EDITLABELW, i, 0); // LVN_BEGINLABELEDIT consumes RETRY and restores the text
@@ -187,8 +220,7 @@ unsafe fn renamed(h: HWND, i: usize, old: &str, from: &Path, new: &str, dir: &Pa
     SEEN_CHANGE.set(changed_at(dir)); // the folder's own change is this rename: do not reload and re-sort for it
     ABSORB_POLLS.set(2); // the folder's write time can land after the rename returns: take it late without a reload
     if is_dir && size != SIZE_UNKNOWN { remember_size(&dir.join(&stored), time, size); }
-    let payload = Box::into_raw(Box::new((i, stored)));
-    if PostMessageW(h, WM_RENAMED, payload as usize, 0) == 0 { show_renamed(*Box::from_raw(payload)); }
+    if let Err(payload) = wm::RENAMED.post(h as isize, (i, stored)) { show_renamed(payload); }
 }
 
 /// Shows the new name of row `i` after the rename box closed: the grouped icon list keeps its items' text outside
@@ -205,6 +237,11 @@ pub(super) unsafe fn show_renamed((i, name): (usize, String)) {
         put(list, LVM_SETITEMTEXTW, i, &it as *const _ as isize);
     }
     put(list, LVM_REDRAWITEMS, i, i as isize);
+}
+
+thread_local! {
+    /// The folder and name the open name box belongs to.
+    static EDITING: std::cell::RefCell<Option<(PathBuf, String)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Number of UTF-16 code units of `s` that fit in `limit` without splitting a surrogate pair.
@@ -263,7 +300,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                     if it.mask & LVIF_TEXT != 0 && it.cchTextMax > 0 {
                         let s = if drives { ui::drive_text(&r.name, it.iSubItem) }
                             else if r.hdr { if it.iSubItem == 0 { r.name[1..].to_string() } else { String::new() } }
-                            else { match it.iSubItem { 0 if *thumbs => {
+                            else { match it.iSubItem { 0 if *thumbs && !viewmode::small() => {
                                 // thumbnail labels are built only for the items the list asks for (visible ones)
                                 if labels.len() != n { labels.resize(n, String::new()); }
                                 if labels[i].is_empty() { labels[i] = ui::thumb_label(list, &shown_name(&r.name, false)); }
@@ -276,11 +313,9 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                     if r.hdr { if it.mask & LVIF_IMAGE != 0 { it.iImage = I_IMAGENONE; } return None; }
                     // the thumbnail view's own drawing dims a cut file's picture (LVIS_CUT); the details rows are painted by hand (ui.rs)
                     if it.mask & LVIF_STATE != 0 && it.stateMask & LVIS_CUT != 0 && !drives && clipcue::state(&dir.join(&r.name)) == clipcue::CUT { it.state |= LVIS_CUT; }
-                    if it.mask & LVIF_IMAGE != 0 && *thumbs && !drives {
-                        if r.thumb == -2 {
-                            r.thumb = -1;
-                            if let Some(tx) = TX.get() { let _ = tx.send((GEN.load(std::sync::atomic::Ordering::Relaxed), i, dir.join(&r.name))); }
-                        }
+                    if it.mask & LVIF_IMAGE != 0 && *thumbs && !drives && !viewmode::small() {
+                        if r.thumb < 0 { look_soon(list, i); }
+                        ask_picture(dir, r, i);
                         it.iImage = if r.thumb >= 0 { r.thumb } else { I_IMAGENONE };
                         // until the picture comes: the file type's icon, not an empty square (made below, outside the borrow).
                         // Not in the date-grouped icon view: its pictures sit in their own, taller image list (ghiml).
@@ -294,6 +329,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                 });
                 if let Some((cached, fetch, i, thumb_list)) = need_icon {
                     let sys = match fetch {
+                        Some((dir, name, is_dir)) if !desk() => icon_soon(h, &dir, i, &name, is_dir),
                         Some((dir, name, is_dir)) => {
                             let idx = icon_of(&dir.join(&name), is_dir);
                             store_row_icon(&dir, i, &name, is_dir, idx);
@@ -357,10 +393,11 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                 SORT_ASC.store(asc, Relaxed);
                 let n = ST.with_borrow_mut(|st| sort_and_regroup(st, c, asc));
                 ui::measure_columns(list, true); // the sort arrow moved: keep the widths the user set, widen if the arrow needs it
-                reset_thumbs();
+                // a new era would also stop a search still streaming in; its list has no pictures to drop
+                if !search_live() { reset_thumbs(); }
                 if ST.with_borrow(|st| st.thumbs) { ui::thumb_spacing(list); } // rows moved: fit their labels again
                 put(list, LVM_REDRAWITEMS, 0, n as isize - 1);
-                if c == 3 && !desk() { calc_dir_folder_sizes(h, true); }
+                if c == 3 && !desk() { calc_dir_folder_sizes(h, true, None); }
             }
             LVN_BEGINDRAG => {
                 let (_, _, paths) = selected();
@@ -372,17 +409,18 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                     desk::drag_icon(h, list);
                 }
                 if !paths.is_empty() {
-                    if desk() { let p = (*(lp as *const NMLISTVIEW)).ptAction; desk::drag_start((p.x, p.y)); }
-                    let drag_bmp = if desk() {
-                        let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-                        let sys = usize::try_from(i).map_or(-1, row_icon);
-                        let px = ui::sc(desk_metrics::desktop_metrics(desktop_scale()).0).max(1);
-                        (sys >= 0).then(|| desk_icons::make_drag_hbitmap(sys, px, paths.len()))
-                    } else { None };
-                    let r = sh::drag(h, list as _, &paths, drag_bmp);
+                    let is_desk = desk();
+                    if is_desk {
+                        let p = (*(lp as *const NMLISTVIEW)).ptAction;
+                        desk::drag_start((p.x, p.y));
+                        desk::drag_preview_begin(list);
+                    }
+                    // Desktop drags draw their own snapped target preview; the OLE drag gets no separate floating image.
+                    let r = if is_desk { sh::drag(h, std::ptr::null_mut(), &paths) } else { sh::drag(h, list as _, &paths) };
                     drag_log(&format!("drag finished: {r:?}"));
+                    if desk() { desk::forget_if_cancelled(); }
                     // dropped on the desktop itself: the icons were moved (or went into a folder icon), no reload needed
-                    let handled = desk() && desk::drag_end(h, list);
+                    let handled = is_desk && desk::drag_end(h, list);
                     drag_log(&format!("moved on the desktop: {handled}"));
                     if !handled { reload(h); }
                 }
@@ -392,11 +430,13 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
 
             }
             LVN_BEGINLABELEDITW => {
+                EDITING.take();
                 if showing_drives() { return 1; }
                 let idx = usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem).ok();
                 let row = idx.and_then(|i| ST.with_borrow(|st| st.rows.get(i).map(|r| (r.hdr, r.dir, r.name.clone()))));
                 if row.as_ref().is_some_and(|(hdr, _, name)| *hdr || name == BIN) { return 1; } // a heading or the Recycle Bin cannot be renamed
                 let orig = row.as_ref().map(|r| r.2.clone());
+                EDITING.set(orig.clone().map(|name| (cur_dir(), name)));
                 let e = SendMessageW(list, LVM_GETEDITCONTROL, 0, 0) as HWND;
                 if e != 0 as HWND {
                     LABEL_OLD.store(SetWindowLongPtrW(e, GWLP_WNDPROC, label_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
@@ -407,8 +447,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                     if let Some((at, for_name, typed)) = RETRY.with_borrow_mut(|r| r.take()) {
                         if idx == Some(at) && orig.as_deref() == Some(for_name.as_str()) {
                             // a refused rename reopening (#683): the typed text back in, selected to fix; posted so it lands after begin_rename's own label and selection
-                            let full = Box::into_raw(Box::new((w(&typed), usize::MAX))); // usize::MAX: select it all
-                            PostMessageW(e, WM_LABEL_FULL, 0, full as isize);
+                            let _ = wm::LABEL_FULL.post(e as isize, (w(&typed), usize::MAX)); // usize::MAX: select it all
                         }
                     }
                 }
@@ -417,23 +456,21 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
             LVN_ENDLABELEDITW => {
                 if !desk() { ui::end_rename(list); }
                 let it = &(*(lp as *const NMLVDISPINFOW)).item;
+                // the rows may have shifted under the name box (a reload): go by the name it opened on, never by the index
+                let row = EDITING.take().and_then(|(dir, old)| ST.with_borrow(|st| {
+                    if st.dir != dir { return None; }
+                    let i = st.rows.iter().position(|r| !r.hdr && r.name == old)?;
+                    Some((i, dir, old, st.rows[i].dir))
+                }));
                 if !it.pszText.is_null() {
                     let new = wstr(it.pszText);
                     if !new.is_empty() && ui::has_invalid_name_chars(&new) {
                         // refused (#683): returning FALSE ends this editor, so retry_rename reopens it on the typed text with an explanation; separators alone would also move the item
-                        if let Ok(i) = usize::try_from(it.iItem) {
-                            let orig = ST.with_borrow(|st| st.rows.get(i).map(|r| r.name.clone()));
-                            if let Some(orig) = orig {
-                                RETRY.with_borrow_mut(|r| *r = Some((i, orig, new)));
-                                PostMessageW(h, WM_RETRY, 0, 0);
-                            }
+                        if let Some((i, _, orig, _)) = row {
+                            RETRY.with_borrow_mut(|r| *r = Some((i, orig, new)));
+                            PostMessageW(h, WM_RETRY, 0, 0);
                         }
                     } else if !new.is_empty() {
-                        let row = ST.with_borrow(|st| {
-                            let i = usize::try_from(it.iItem).ok()?;
-                            let r = st.rows.get(i)?;
-                            Some((i, st.dir.clone(), r.name.clone(), r.dir))
-                        });
                         if let Some((i, dir, old, is_dir)) = row {
                             let from = dir.join(&old);
                             let new = ui::keep_link_ext(&from, new);
@@ -465,9 +502,9 @@ unsafe fn list_menu(h: HWND, i: isize, at: POINT) {
     if showing_drives() {
         if let Some(drive) = drive_at(i) {
             let menu = CreatePopupMenu();
-            menu::item(menu, 1, "\u{E838}", t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기"), false);
+            menu::item(menu, 1, "\u{E838}", t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기", uk: "Відкрити"), false);
             menu::item(menu, 3, "\u{E8A7}", open_tab_label(), false);
-            menu::item(menu, 2, "\u{E946}", t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容"), false);
+            menu::item(menu, 2, "\u{E946}", t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容", uk: "Властивості"), false);
             match menu::track(h, menu) { 1 => load(h, drive), 3 => tab_open(drive), 2 => properties(&drive), _ => {} }
         } else { bg_menu(h, Some(at)); }
         return;
@@ -530,6 +567,7 @@ fn resolve_explorer_shortcut(table: &winrust_common::shortcuts::Table, vk: u32, 
         Action::ExplorerRename,
         Action::ExplorerDelete,
         Action::ExplorerCopyPath,
+        Action::ExplorerPasteShortcut,
         Action::ExplorerNewFolder,
         Action::ExplorerToggleHidden,
         Action::ExplorerRefresh,
@@ -592,6 +630,11 @@ pub(super) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
             Action::ExplorerCopyPath => if !paths.is_empty() {
                 let _ = sh::clip_text(h, &path_text(&paths));
             }
+            Action::ExplorerPasteShortcut => if !this_pc(&dir) && !in_zip() {
+                let made = paste_shortcuts(h, &dir);
+                reload(h);
+                if !desk() && !made.is_empty() { select_paths(&made); }
+            }
             Action::ExplorerNewFolder => if !this_pc(&dir) && !in_zip() {
                 create_entry(h, &dir, true);
             }
@@ -608,12 +651,12 @@ pub(super) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
     }
     if mods == sc::MOD_SHIFT && vk == 0x2E && !paths.is_empty() && !in_zip() {
         // permanent delete: ask first (like Explorer), then background, multi-threaded, so a huge folder never freezes the UI
-        let title = t!("Удаление файлов", "Delete File", ja: "ファイルの削除", pt: "Excluir arquivo", zh: "删除文件", es: "Eliminar archivo", de: "Datei löschen", fr: "Supprimer le fichier", tr: "Dosyayı sil", tw: "刪除檔案", ko: "파일 삭제");
+        let title = t!("Удаление файлов", "Delete File", ja: "ファイルの削除", pt: "Excluir arquivo", zh: "删除文件", es: "Eliminar archivo", de: "Datei löschen", fr: "Supprimer le fichier", tr: "Dosyayı sil", tw: "刪除檔案", ko: "파일 삭제", uk: "Видалення файлу");
         let prompt = if paths.len() == 1 {
             let name = paths[0].file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            tf!("Вы действительно хотите безвозвратно удалить «{}»?", "Are you sure you want to permanently delete \"{}\"?", ja: "「{}」を完全に削除してもよろしいですか?", pt: "Tem certeza de que deseja excluir \"{}\" permanentemente?", zh: "确实要永久删除“{}”吗？", es: "¿Seguro que quieres eliminar \"{}\" de forma permanente?", de: "Möchten Sie \"{}\" wirklich endgültig löschen?", fr: "Voulez-vous vraiment supprimer définitivement « {} » ?", tr: "\"{}\" öğesini kalıcı olarak silmek istediğinizden emin misiniz?", tw: "確定要永久刪除「{}」嗎？", ko: "\"{}\"을(를) 영구적으로 삭제하시겠습니까?", name)
+            tf!("Вы действительно хотите безвозвратно удалить «{}»?", "Are you sure you want to permanently delete \"{}\"?", ja: "「{}」を完全に削除してもよろしいですか?", pt: "Tem certeza de que deseja excluir \"{}\" permanentemente?", zh: "确实要永久删除“{}”吗？", es: "¿Seguro que quieres eliminar \"{}\" de forma permanente?", de: "Möchten Sie \"{}\" wirklich endgültig löschen?", fr: "Voulez-vous vraiment supprimer définitivement « {} » ?", tr: "\"{}\" öğesini kalıcı olarak silmek istediğinizden emin misiniz?", tw: "確定要永久刪除「{}」嗎？", ko: "\"{}\"을(를) 영구적으로 삭제하시겠습니까?", uk: "Ви дійсно хочете назавжди видалити «{}»?", name)
         } else {
-            tf!("Вы действительно хотите безвозвратно удалить эти элементы ({})?", "Are you sure you want to permanently delete these {} items?", ja: "これらの {} 個の項目を完全に削除してもよろしいですか?", pt: "Tem certeza de que deseja excluir estes {} itens permanentemente?", zh: "确定要永久删除这 {} 个项目吗？", es: "¿Seguro que quieres eliminar estos {} elementos de forma permanente?", de: "Möchten Sie diese {} Elemente wirklich endgültig löschen?", fr: "Voulez-vous vraiment supprimer définitivement ces {} éléments ?", tr: "Bu {} öğeyi kalıcı olarak silmek istediğinizden emin misiniz?", tw: "確定要永久刪除這 {} 個項目嗎？", ko: "이 {}개 항목을 영구적으로 삭제하시겠습니까?", paths.len())
+            tf!("Вы действительно хотите безвозвратно удалить эти элементы ({})?", "Are you sure you want to permanently delete these {} items?", ja: "これらの {} 個の項目を完全に削除してもよろしいですか?", pt: "Tem certeza de que deseja excluir estes {} itens permanentemente?", zh: "确定要永久删除这 {} 个项目吗？", es: "¿Seguro que quieres eliminar estos {} elementos de forma permanente?", de: "Möchten Sie diese {} Elemente wirklich endgültig löschen?", fr: "Voulez-vous vraiment supprimer définitivement ces {} éléments ?", tr: "Bu {} öğeyi kalıcı olarak silmek istediğinizden emin misiniz?", tw: "確定要永久刪除這 {} 個項目嗎？", ko: "이 {}개 항목을 영구적으로 삭제하시겠습니까?", uk: "Ви дійсно хочете назавжди видалити ці елементи ({})?", paths.len())
         };
         if MessageBoxW(h, w(&prompt).as_ptr(), w(title).as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
             if paths.iter().all(|p| p.has_root() && fs::symlink_metadata(p).is_ok()) {
@@ -631,7 +674,7 @@ pub(super) unsafe fn handle_list_key(h: HWND, vk: u32, mods: u32) -> bool {
     }
     if mods == (sc::MOD_CONTROL | sc::MOD_SHIFT) {
         if !desk() && matches!(vk, 0x31..=0x34 | 0x36) {
-            if vk == 0x36 { set_thumbs(h, false); } else { set_thumb_size(h, [256, 96, 48, 48][vk as usize - 0x31]); }
+            if vk == 0x36 { set_thumbs(h, false); } else { set_thumb_size(h, [256, 96, 48, viewmode::SMALL][vk as usize - 0x31]); }
             return true;
         }
         if desk() && matches!(vk, 0x32..=0x34) {
@@ -712,6 +755,10 @@ mod tests {
         assert_eq!(super::resolve_explorer_shortcut(&t, 0x43, MOD_CONTROL | MOD_SHIFT, false, false), Some(Action::ExplorerCopyPath));
         assert_eq!(super::resolve_explorer_shortcut(&t, 0x2E, 0, true, false), Some(Action::ExplorerDelete));
         assert_eq!(super::resolve_explorer_shortcut(&t, 0x43, MOD_CONTROL | MOD_SHIFT, true, false), Some(Action::ExplorerCopyPath));
+        // Ctrl+Shift+V: Paste shortcut, in folders and on the desktop; plain Ctrl+V stays the fixed Paste key
+        assert_eq!(super::resolve_explorer_shortcut(&t, 0x56, MOD_CONTROL | MOD_SHIFT, false, false), Some(Action::ExplorerPasteShortcut));
+        assert_eq!(super::resolve_explorer_shortcut(&t, 0x56, MOD_CONTROL | MOD_SHIFT, true, false), Some(Action::ExplorerPasteShortcut));
+        assert_eq!(super::resolve_explorer_shortcut(&t, 0x56, MOD_CONTROL, false, false), None);
 
         let mut custom = t;
         custom[Action::ExplorerCopyPath as usize] = Shortcut::new(MOD_CONTROL | MOD_SHIFT, 0x50);

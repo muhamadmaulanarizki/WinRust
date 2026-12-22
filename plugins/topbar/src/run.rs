@@ -4,13 +4,148 @@ use super::*;
 use i18n::shortcuts::{self as sc, Action};
 pub(super) static WIN_ALONE: AtomicBool = AtomicBool::new(false);
 pub(super) static REMOTE_FG: AtomicBool = AtomicBool::new(false);
-use std::sync::atomic::{AtomicU32, AtomicUsize};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
 
+const PROBE_TAG: usize = 0x5752_5442;
 static TILE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static TILE_VK: AtomicU32 = AtomicU32::new(0);
-static WIN_DOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // LWin 1, RWin 2, from every event the hook sees
+static WIN_DOWN: AtomicU8 = AtomicU8::new(0); // LWin 1, RWin 2, from every event the hook sees
+static SWALLOWED_WIN: AtomicU8 = AtomicU8::new(0); // LWin 1, RWin 2 swallowed at key-down when SendInput was blocked
+static SWALLOWED_L: AtomicBool = AtomicBool::new(false);
+static CHORD_NEEDS_E8: AtomicBool = AtomicBool::new(false);
+static SENDINPUT_BLOCKED: AtomicBool = AtomicBool::new(false);
+static SUPPRESS_STOCK_START_UNTIL: AtomicU64 = AtomicU64::new(0);
 static WIN_HELD: AtomicU32 = AtomicU32::new(0); // Win+key still down: auto-repeat must not re-fire the action
 static PREV_DESKTOP: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+thread_local! {
+    static SWALLOWED_KEYS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SynthKey {
+    Mask { tag: usize },
+    Release { vk: u16, extended: bool },
+}
+
+static SYNTH: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<SynthKey>>> = std::sync::OnceLock::new();
+
+/// Spawns the dedicated worker thread that runs `SendInput` off the `WH_KEYBOARD_LL` thread.
+/// Called during startup via `update_remote_fg` before `SetWindowsHookExW` so `kb_hook` never spawns an OS thread
+/// or calls `SendInput` synchronously, which deadlocks upstream hooks blocked in `CallNextHookEx` until `LowLevelHooksTimeout` (#1069).
+fn init_synth() {
+    SYNTH.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SynthKey>(16);
+        std::thread::Builder::new().name("kb-synth".into()).spawn(move || {
+            for cmd in rx {
+                let ok = unsafe {
+                    match cmd {
+                        SynthKey::Mask { tag } => tap_e8(tag),
+                        SynthKey::Release { vk, extended } => masked_release(vk, extended),
+                    }
+                };
+                if !ok {
+                    SENDINPUT_BLOCKED.store(true, Relaxed);
+                    if matches!(cmd, SynthKey::Release { .. }) {
+                        unsafe { note_suppress(false) };
+                    }
+                } else if !matches!(cmd, SynthKey::Mask { tag: PROBE_TAG }) {
+                    SENDINPUT_BLOCKED.store(false, Relaxed);
+                }
+            }
+        }).ok().map(|_| tx)
+    });
+}
+
+fn send_synth(tx: Option<&std::sync::mpsc::SyncSender<SynthKey>>, blocked: bool, cmd: SynthKey) -> bool {
+    if blocked {
+        return false;
+    }
+    tx.is_some_and(|tx| tx.try_send(cmd).is_ok())
+}
+
+fn queue_mask(tag: usize) -> bool {
+    send_synth(SYNTH.get().and_then(Option::as_ref), SENDINPUT_BLOCKED.load(Relaxed), SynthKey::Mask { tag })
+}
+
+fn queue_release(vk: u16, extended: bool) -> bool {
+    send_synth(SYNTH.get().and_then(Option::as_ref), SENDINPUT_BLOCKED.load(Relaxed), SynthKey::Release { vk, extended })
+}
+
+/// True when the foreground process rejects our `TOKEN_QUERY` (elevated under UIPI or protected anti-cheat),
+/// meaning `SendInput` from this process will be blocked.
+unsafe fn fg_blocks_synth(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, GetLastError},
+        Security::TOKEN_QUERY,
+        System::Threading::{OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if proc.is_null() {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    let mut tok: HANDLE = null_mut();
+    let ok = OpenProcessToken(proc, TOKEN_QUERY, &mut tok);
+    let err = if ok == 0 { GetLastError() } else { 0 };
+    CloseHandle(proc);
+    if ok != 0 {
+        CloseHandle(tok);
+        false
+    } else {
+        err == ERROR_ACCESS_DENIED
+    }
+}
+
+fn should_probe_win(fullscreen: bool, blocked: bool, already_down: bool) -> bool {
+    !already_down && (fullscreen || blocked)
+}
+
+fn arm_suppress(now: u64, sent: bool, fullscreen: bool) -> u64 {
+    if !sent || fullscreen { now.saturating_add(1200) } else { 0 }
+}
+
+pub(super) unsafe fn suppressing_stock_start() -> bool {
+    now_ms() <= SUPPRESS_STOCK_START_UNTIL.load(Relaxed)
+}
+
+pub(super) unsafe fn is_stock_start(w: HWND) -> bool {
+    !w.is_null() && exe_of(w).to_lowercase().ends_with("\\startmenuexperiencehost.exe")
+}
+
+pub(super) unsafe fn launcher_hwnd() -> HWND {
+    let mut h: HWND = null_mut();
+    EnumWindows(Some(find_launcher), &mut h as *mut _ as LPARAM);
+    h
+}
+
+pub(super) unsafe fn allow_fg(w: HWND) {
+    let mut pid = 0;
+    GetWindowThreadProcessId(w, &mut pid);
+    if pid != 0 {
+        AllowSetForegroundWindow(pid);
+    }
+}
+
+unsafe fn note_suppress(sent: bool) {
+    let until = arm_suppress(now_ms(), sent, FULLSCREEN.load(Relaxed));
+    if until > 0 {
+        SUPPRESS_STOCK_START_UNTIL.store(until, Relaxed);
+    }
+}
+
+/// A key between Win down and up, so Windows does not open its Start on the release. When SendInput is blocked (a protected
+/// game in front) the Win release retries it, and a stock Start that opens anyway is pushed back behind ours.
+unsafe fn suppress_start() {
+    WIN_ALONE.store(false, Relaxed);
+    let queued = queue_mask(0);
+    if !queued {
+        CHORD_NEEDS_E8.store(true, Relaxed);
+    }
+    note_suppress(queued);
+}
 
 /// The Win keys Windows still holds down although their release already went by.
 fn stuck_win(seen: u8, system: u8) -> u8 {
@@ -54,18 +189,34 @@ fn is_remote_desktop_window(class: &str, exe_file: &str) -> bool {
     ) || file.starts_with("qemu-system-")
 }
 
-/// Updates `REMOTE_FG` on the UI thread so `kb_hook` never queries process or window state.
+/// A key while a remote desktop client is in front, once the client's own hook has seen it: (is Win still held alone, open
+/// Start now). `taken` = the client kept the key for the remote PC. One it leaves (Parsec outside immersive mode, a windowed
+/// mstsc) would open Windows' own Start here, so ours opens in its place.
+fn remote_win(taken: bool, win: bool, down: bool, repeat: bool, alone: bool) -> (bool, bool) {
+    match (taken, win, down) {
+        (true, ..) => (false, false),
+        (_, true, true) => (alone || !repeat, false),
+        (_, true, false) => (false, alone),
+        _ => (alone && !down, false),
+    }
+}
+
+/// Updates `REMOTE_FG` and `SENDINPUT_BLOCKED` on the UI thread so `kb_hook` never queries process or window state.
 pub(super) unsafe fn update_remote_fg(fg: HWND) {
+    init_synth();
     if fg.is_null() || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
         REMOTE_FG.store(false, Relaxed);
+        SENDINPUT_BLOCKED.store(false, Relaxed);
         return;
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(fg, &mut pid);
     if pid == std::process::id() {
         REMOTE_FG.store(false, Relaxed);
+        SENDINPUT_BLOCKED.store(false, Relaxed);
         return;
     }
+    SENDINPUT_BLOCKED.store(fg_blocks_synth(pid), Relaxed);
     let mut cls = [0u16; 64];
     let n = GetClassNameW(fg, cls.as_mut_ptr(), 64).max(0) as usize;
     let class = String::from_utf16_lossy(&cls[..n]);
@@ -100,12 +251,7 @@ fn switch_desktop(target: usize, with_win: bool) {
     if target == cur || target >= count { return }
     PREV_DESKTOP.store(cur, Relaxed);
     let key = if target > cur { VK_RIGHT } else { VK_LEFT };
-    let tap = |vk: u16, up: bool| {
-        let mut i: INPUT = unsafe { zeroed() };
-        i.r#type = INPUT_KEYBOARD;
-        i.Anonymous.ki = KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 };
-        i
-    };
+    let tap = |vk: u16, up: bool| key_input(vk, if up { KEYEVENTF_KEYUP } else { 0 }, 0);
     for _ in 0..cur.abs_diff(target) {
         if with_win {
             let seq = [tap(VK_LWIN, false), tap(VK_CONTROL, false), tap(key, false), tap(key, true), tap(VK_CONTROL, true), tap(0xE8, false), tap(0xE8, true), tap(VK_LWIN, true)];
@@ -123,15 +269,15 @@ fn switch_desktop(target: usize, with_win: bool) {
 pub(crate) unsafe fn desktops_menu(x: i32) {
     let (cur, count) = desktops().map_or((0, 1), |(c, n)| (c, n.clamp(1, 9)));
     let mut items: Vec<fly::MItem> = (0..count)
-        .map(|i| fly::MItem::new(tf!("Рабочий стол {}", "Desktop {}", ja: "デスクトップ {}", pt: "Área de trabalho {}", zh: "桌面 {}", es: "Escritorio {}", de: "Desktop {}", fr: "Bureau {}", tr: "Masaüstü {}", tw: "桌面 {}", ko: "데스크톱 {}", i + 1)).on(i == cur))
+        .map(|i| fly::MItem::new(tf!("Рабочий стол {}", "Desktop {}", ja: "デスクトップ {}", pt: "Área de trabalho {}", zh: "桌面 {}", es: "Escritorio {}", de: "Desktop {}", fr: "Bureau {}", tr: "Masaüstü {}", tw: "桌面 {}", ko: "데스크톱 {}", uk: "Робочий стіл {}", i + 1)).on(i == cur))
         .collect();
-    items.push(fly::MItem::new(t!("Новый рабочий стол", "New desktop", ja: "新しいデスクトップ", pt: "Nova área de trabalho", zh: "新建桌面", es: "Nuevo escritorio", de: "Neuer Desktop", fr: "Nouveau bureau", tr: "Yeni masaüstü", tw: "新增桌面", ko: "새 데스크톱")).hint("Ctrl+Win+D").sep());
+    items.push(fly::MItem::new(t!("Новый рабочий стол", "New desktop", ja: "新しいデスクトップ", pt: "Nova área de trabalho", zh: "新建桌面", es: "Nuevo escritorio", de: "Neuer Desktop", fr: "Nouveau bureau", tr: "Yeni masaüstü", tw: "新增桌面", ko: "새 데스크톱", uk: "Новий робочий стіл")).hint("Ctrl+Win+D").sep());
     if count > 1 {
-        items.push(fly::MItem::new(t!("Закрыть этот рабочий стол", "Close this desktop", ja: "このデスクトップを閉じる", pt: "Fechar esta área de trabalho", zh: "关闭此桌面", es: "Cerrar este escritorio", de: "Diesen Desktop schließen", fr: "Fermer ce bureau", tr: "Bu masaüstünü kapat", tw: "關閉此桌面", ko: "이 데스크톱 닫기")).hint("Ctrl+Win+F4"));
+        items.push(fly::MItem::new(t!("Закрыть этот рабочий стол", "Close this desktop", ja: "このデスクトップを閉じる", pt: "Fechar esta área de trabalho", zh: "关闭此桌面", es: "Cerrar este escritorio", de: "Diesen Desktop schließen", fr: "Fermer ce bureau", tr: "Bu masaüstünü kapat", tw: "關閉此桌面", ko: "이 데스크톱 닫기", uk: "Закрити цей робочий стіл")).hint("Ctrl+Win+F4"));
     }
-    items.push(fly::MItem::new(t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas", zh: "任务视图", es: "Vista de tareas", de: "Aktive Anwendungen", fr: "Affichage des tâches", tr: "Görev Görünümü", tw: "工作檢視", ko: "작업 보기")).hint("Win+Tab").sep());
-    let title = t!("Рабочие столы", "Desktops", ja: "デスクトップ", pt: "Áreas de trabalho", zh: "桌面", es: "Escritorios", de: "Desktops", fr: "Bureaux", tr: "Masaüstleri", tw: "桌面", ko: "데스크톱");
-    let sub = t!("Колесо мыши на кнопке тоже переключает", "The mouse wheel on the button switches too", ja: "ボタン上のホイールでも切り替え", pt: "A roda do mouse no botão também alterna", zh: "在按钮上滚动滚轮也可切换", es: "La rueda del ratón en el botón también cambia", de: "Das Mausrad auf der Schaltfläche wechselt auch", fr: "La molette sur le bouton change aussi de bureau", tr: "Düğme üzerinde fare tekerleği de geçiş yapar", tw: "在按鈕上捲動滾輪也可切換", ko: "버튼 위에서 마우스 휠로도 전환");
+    items.push(fly::MItem::new(t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas", zh: "任务视图", es: "Vista de tareas", de: "Aktive Anwendungen", fr: "Affichage des tâches", tr: "Görev Görünümü", tw: "工作檢視", ko: "작업 보기", uk: "Подання завдань")).hint("Win+Tab").sep());
+    let title = t!("Рабочие столы", "Desktops", ja: "デスクトップ", pt: "Áreas de trabalho", zh: "桌面", es: "Escritorios", de: "Desktops", fr: "Bureaux", tr: "Masaüstleri", tw: "桌面", ko: "데스크톱", uk: "Робочі столи");
+    let sub = t!("Колесо мыши на кнопке тоже переключает", "The mouse wheel on the button switches too", ja: "ボタン上のホイールでも切り替え", pt: "A roda do mouse no botão também alterna", zh: "在按钮上滚动滚轮也可切换", es: "La rueda del ratón en el botón también cambia", de: "Das Mausrad auf der Schaltfläche wechselt auch", fr: "La molette sur le bouton change aussi de bureau", tr: "Düğme üzerinde fare tekerleği de geçiş yapar", tw: "在按鈕上捲動滾輪也可切換", ko: "버튼 위에서 마우스 휠로도 전환", uk: "Коліщатко миші на кнопці також перемикає");
     fly::menu(x, Some((null_mut(), "\u{E7C4}", title.to_string(), sub.to_string())), items, move |i| match i {
         i if i < count => step_desktops(i as isize - cur as isize),
         i if i == count => keys(&[VK_CONTROL, VK_LWIN, b'D' as u16]),
@@ -150,15 +296,11 @@ pub(crate) unsafe fn step_desktops(by: isize) {
 /// The Windows "Run" box. `rundll32 shell32.dll,#61` cannot do it: ordinal 61 is RunFileDlg(hwnd, icon, dir, title,
 /// prompt, flags) and rundll32 passes other arguments. Its own thread: the box runs a modal loop until closed.
 pub(crate) fn run_dialog() {
-    static PROC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     std::thread::spawn(|| unsafe {
-        let addr = *PROC.get_or_init(|| {
-            let sh = LoadLibraryW(wide("shell32.dll").as_ptr());
-            GetProcAddress(sh, 61 as *const u8).map_or(0, |f| f as usize)
-        });
-        if addr != 0 {
+        let sh = LoadLibraryW(wide("shell32.dll").as_ptr());
+        if let Some(f) = GetProcAddress(sh, 61 as *const u8) {
             type RunFileDlg = unsafe extern "system" fn(HWND, HICON, *const u16, *const u16, *const u16, u32);
-            std::mem::transmute::<_, RunFileDlg>(addr)(null_mut(), null_mut(), null(), null(), null(), 0);
+            std::mem::transmute::<_, RunFileDlg>(f)(null_mut(), null_mut(), null(), null(), null(), 0);
         }
     });
 }
@@ -166,14 +308,27 @@ pub(crate) fn run_dialog() {
 /// Win+R and the Start menu's "Run": rs-launcher's own Run mode when it runs (history, folder completion, the WinRust
 /// look), else the Windows box.
 pub(crate) unsafe fn run_box() {
-    let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
+    let h = launcher_hwnd();
     if h.is_null() {
         return run_dialog();
     }
-    let mut pid = 0;
-    GetWindowThreadProcessId(h, &mut pid);
-    AllowSetForegroundWindow(pid); // the card must take the keyboard, or the typing goes to the window below
+    allow_fg(h); // the card must take the keyboard, or the typing goes to the window below
     PostMessageW(h, WM_HOTKEY, 2, 0); // id 2: Run mode (1 is its Alt+Space)
+}
+
+fn lock_pressed(held: &AtomicBool, down: bool) -> bool {
+    !held.swap(down, Relaxed) && down
+}
+
+#[test]
+fn lock_key_repeat_and_release_do_not_retrigger() {
+    let num = AtomicBool::new(false);
+    let caps = AtomicBool::new(false);
+    assert!(lock_pressed(&num, true));
+    assert!(!lock_pressed(&num, true));
+    assert!(lock_pressed(&caps, true));
+    assert!(!lock_pressed(&num, false));
+    assert!(lock_pressed(&num, true));
 }
 
 /// Win key on its own opens our Start. Runs on its own thread so a busy bar can never stall the system keyboard.
@@ -186,14 +341,12 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             WIN_ALONE.store(false, Relaxed); // Win+something: letting Win go must not open Start
             return 1;
         }
-        // the island shows Caps Lock and the volume the moment the key goes down (the keys do their work as ever)
-        if k.vkCode == VK_CAPITAL as u32 {
-            static HELD: AtomicBool = AtomicBool::new(false); // a held key repeats, but switches only once
-            if !down0 {
-                HELD.store(false, Relaxed);
-            } else if !HELD.swap(true, Relaxed) {
-                island::keys(1);
-            }
+        // Auto-repeat must not flash a second state. The two locks are independent.
+        if matches!(k.vkCode as u16, VK_CAPITAL | VK_NUMLOCK) {
+            static CAPS: AtomicBool = AtomicBool::new(false);
+            static NUM: AtomicBool = AtomicBool::new(false);
+            let held = if k.vkCode == VK_NUMLOCK as u32 { &NUM } else { &CAPS };
+            if lock_pressed(held, down0) { island::keys(k.vkCode as usize); }
         } else if down0 && [VK_VOLUME_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE].iter().any(|&vk| k.vkCode == vk as u32) {
             island::keys(0);
         }
@@ -225,8 +378,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
                 if !h.is_null() {
                     if down0 {
-                        keybd_event(0xE8, 0, 0, 0);
-                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                        queue_mask(0);
                         let mut pid = 0;
                         GetWindowThreadProcessId(h, &mut pid);
                         AllowSetForegroundWindow(pid);
@@ -235,6 +387,10 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     return 1;
                 }
             }
+        }
+        // Ignore our own SendInput capability probe so it never clears WIN_ALONE.
+        if k.vkCode == 0xE8 && k.dwExtraInfo == PROBE_TAG {
+            return CallNextHookEx(null_mut(), n, w, l);
         }
         // 0xE8 means "Win was used"
         if k.vkCode == 0xE8 && down0 {
@@ -248,39 +404,94 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 WIN_ALONE.store(false, Relaxed); // Win+L release goes to the Secure Desktop
             }
         } else if !matches!(k.vkCode as u16, VK_LWIN | VK_RWIN) && down0 && k.flags & LLKHF_INJECTED == 0 {
-            // a lost release leaves Win held: typing G then opened the Game Bar (#308)
+            // a lost release leaves Win held: typing G then opened the Game Bar (#308). Win+V's panel steals the keyboard
+            // while Win is mid-release and can leave it held the same way: swallow the key that catches the stuck state, so
+            // it is not read as a Win+shortcut (typing e opened Explorer, Win+E) while the release lands.
             let sys = (GetAsyncKeyState(VK_LWIN as i32) < 0) as u8 | ((GetAsyncKeyState(VK_RWIN as i32) < 0) as u8) << 1;
             let stuck = stuck_win(next_win, sys);
-            for (bit, vk) in [(1, VK_LWIN), (2, VK_RWIN)] {
-                if stuck & bit != 0 {
-                    win_release(vk);
+            if stuck != 0 {
+                for (bit, vk) in [(1, VK_LWIN), (2, VK_RWIN)] {
+                    if stuck & bit != 0 {
+                        queue_release(vk, true);
+                    }
                 }
+                return 1;
             }
         }
         if k.flags & LLKHF_INJECTED == 0 {
             if !down0 && WIN_HELD.load(Relaxed) == k.vkCode {
                 WIN_HELD.store(0, Relaxed); // also when Win was let go first
             }
-            // Let remote desktop / VM clients handle Win, Win+<key>, and Alt+Tab themselves (#771).
+            // the release of a key swallowed at key-down (SendInput blocked) is swallowed too
+            if !down0 {
+                if k.vkCode == b'L' as u32 && SWALLOWED_L.swap(false, Relaxed) {
+                    return 1;
+                }
+                let swallowed_key = SWALLOWED_KEYS.with_borrow_mut(|keys| {
+                    keys.iter().position(|&vk| vk == k.vkCode).map(|i| keys.swap_remove(i)).is_some()
+                });
+                if swallowed_key {
+                    return 1;
+                }
+            }
+            // Let remote desktop / VM clients handle Win, Win+<key>, and Alt+Tab themselves (#771). A lone Win the client does
+            // not take opens our Start instead of Windows' own.
             if REMOTE_FG.load(Relaxed) && !SWITCHING.load(Relaxed) {
-                WIN_ALONE.store(false, Relaxed);
-                return CallNextHookEx(null_mut(), n, w, l);
+                let r = CallNextHookEx(null_mut(), n, w, l);
+                let win = matches!(k.vkCode as u16, VK_LWIN | VK_RWIN);
+                let (alone, start) = remote_win(r != 0, win, down0, next_win == prev_win, WIN_ALONE.load(Relaxed));
+                WIN_ALONE.store(alone, Relaxed);
+                if start && queue_release(k.vkCode as u16, true) {
+                    note_suppress(true);
+                    PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
+                    return 1;
+                }
+                return r;
+            }
+            // The clipboard panel is WS_EX_NOACTIVATE: it never owns the focus, so its navigation keys
+            // must be routed here instead of arriving as WM_KEYDOWN. Eat them so the window behind it
+            // (Start's search box, an input field) does not act on the same press.
+            if down0
+                && crate::hist::is_open()
+                && GetAsyncKeyState(VK_LWIN as i32) >= 0
+                && GetAsyncKeyState(VK_RWIN as i32) >= 0
+                && GetAsyncKeyState(VK_CONTROL as i32) >= 0
+                && GetAsyncKeyState(VK_MENU as i32) >= 0
+                && matches!(k.vkCode as u16, VK_UP | VK_DOWN | VK_RETURN | VK_DELETE | VK_ESCAPE)
+            {
+                crate::hist::forward_key(k.vkCode as u16);
+                return 1;
             }
             // Win+Shift+S is our own region clipper (also under Explorer); without explorer nobody opens the screen
             // capture either: PrtSc (when Windows is set to snip with it; otherwise it copies the screen by itself) does it here
             let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+            // Win counts as held also when it was swallowed (SendInput blocked): Windows then never saw it go down
+            let held_win = || held(VK_LWIN) || held(VK_RWIN) || WIN_DOWN.load(Relaxed) != 0;
+            // Win+L while Win was swallowed: Windows never sees the chord, so lock here
+            if k.vkCode == b'L' as u32 && down0 && SWALLOWED_WIN.load(Relaxed) != 0 && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
+                if !SWALLOWED_L.swap(true, Relaxed) {
+                    WIN_ALONE.store(false, Relaxed);
+                    CHORD_NEEDS_E8.store(false, Relaxed);
+                    WIN_DOWN.store(0, Relaxed);
+                    let _ = Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).creation_flags(NO_WINDOW).spawn();
+                }
+                return 1;
+            }
             // the shortcuts are the configurable ones (rust-shortcuts); only the lock-free cached table is read here
             let cur = (if held(VK_MENU) || k.flags & LLKHF_ALTDOWN != 0 { sc::MOD_ALT } else { 0 })
                 | (if held(VK_CONTROL) { sc::MOD_CONTROL } else { 0 })
                 | (if held(VK_SHIFT) { sc::MOD_SHIFT } else { 0 })
-                | (if held(VK_LWIN) || held(VK_RWIN) { sc::MOD_WIN } else { 0 });
+                | (if held_win() { sc::MOD_WIN } else { 0 });
             let is = |a: Action| sc::cached(a).matches(cur, k.vkCode);
             // a key between Win/Alt down and up: no Start menu or window menu bar on release
             let eat_win = || {
-                WIN_ALONE.store(false, Relaxed);
-                if cur & (sc::MOD_ALT | sc::MOD_WIN) != 0 {
-                    keybd_event(0xE8, 0, 0, 0);
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                if cur & sc::MOD_WIN != 0 {
+                    suppress_start();
+                } else {
+                    WIN_ALONE.store(false, Relaxed);
+                    if cur & sc::MOD_ALT != 0 {
+                        queue_mask(0);
+                    }
                 }
             };
             // the tiling shortcut (default Ctrl+Alt+T) runs the same action as the bar settings window, once per key press
@@ -295,6 +506,25 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 1;
             }
+            // Win+Shift+R: record the screen, or end the recording
+            if opt(Opt::NoSnip) == 0 {
+                for (action, command) in [(Action::BarPinClipboard, 6), (Action::BarPinsVisible, 7), (Action::BarPinsPass, 8)] {
+                    if is(action) {
+                        if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
+                            eat_win();
+                            PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 8, command);
+                        }
+                        return 1;
+                    }
+                }
+            }
+            if crate::snip::records(opt(Opt::NoSnip) != 0, sc::cached(Action::BarRecord), cur, k.vkCode) {
+                if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
+                    eat_win();
+                    PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 6, 0);
+                }
+                return 1;
+            }
             let capture = crate::snip::owned(
                 opt(Opt::NoSnip) != 0,
                 crate::snip::external_capture_running(),
@@ -306,13 +536,19 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 k.vkCode,
                 down0,
             );
-            if let Some(capture) = capture {
+            // ShareX owns PrtSc while it runs (#1079); the process list is read only on that key press
+            if let Some(capture) = capture.filter(|_| k.vkCode != VK_SNAPSHOT as u32 || !winrust_common::proc::list().iter().any(|(_, n)| n.eq_ignore_ascii_case("ShareX.exe"))) {
                 if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
-                    WIN_ALONE.store(false, Relaxed);
-                    if cur & (sc::MOD_ALT | sc::MOD_WIN) != 0 {
-                        // a key between Win/Alt down and up, so Windows does not open Start or the window's menu on release
-                        keybd_event(0xE8, 0, 0, 0);
-                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    if cur & sc::MOD_WIN != 0 {
+                        // a key between Win down and up, so Windows does not open Start on release (the same key keeps a
+                        // released Alt from opening the window's menu)
+                        suppress_start();
+                    } else {
+                        WIN_ALONE.store(false, Relaxed);
+                        if cur & sc::MOD_ALT != 0 {
+                            // a key between Alt down and up, so Windows does not open the window's menu on release
+                            queue_mask(0);
+                        }
                     }
                     let wp = match capture {
                         crate::snip::Snip::Region => 0,
@@ -324,11 +560,9 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 return 1;
             }
             // Win+1..9: the n-th app button of the bar (Windows 11 taskbar behaviour)
-            if (0x31..=0x39).contains(&k.vkCode) && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
+            if (0x31..=0x39).contains(&k.vkCode) && held_win() && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
                 if down0 {
-                    WIN_ALONE.store(false, Relaxed);
-                    keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    suppress_start(); // a key between Win down and up: no Start menu on release
                     PostMessageW(BAR.load(Relaxed) as HWND, WIN_NUM, k.vkCode as usize - 0x31, 0);
                 }
                 return 1;
@@ -352,11 +586,9 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // Win+Space / Win+Shift+Space: without explorer nobody switches the keyboard layout (Alt+Shift still works, the
             // system handles that one itself). Our own Start in front: the system switcher's request never reaches the elevated
             // bar (UIPI drops it), so it is done here too (#105).
-            if (!system_switcher() || own_foreground()) && k.vkCode == VK_SPACE as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) {
+            if (!system_switcher() || own_foreground()) && k.vkCode == VK_SPACE as u32 && held_win() && !held(VK_CONTROL) && !held(VK_MENU) {
                 if down0 {
-                    WIN_ALONE.store(false, Relaxed);
-                    keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release
-                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    suppress_start(); // a key between Win down and up: no Start menu on release
                     PostMessageW(BAR.load(Relaxed) as HWND, NEXT_LANG, held(VK_SHIFT) as usize, 0);
                 }
                 return 1;
@@ -366,12 +598,13 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             if let Some(act) = match_shell_hook(&sc::cached_table(), cur, k.vkCode) {
                 if !sc::is_modifier_vk(k.vkCode) {
                     let files_default = sc::cached(Action::ShellOpenFiles) == Action::ShellOpenFiles.default();
-                    if owns_shell_hook(act, files_default, file_manager::has_replacement()) {
+                    if owns_shell_hook(act, files_default, file_manager::replacement().is_some()) {
                         if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
                             eat_win();
                             match act {
                                 ShellHook::Files => { std::thread::spawn(|| unsafe { open(&wide(winrust_common::THIS_PC)); }); }
-                                ShellHook::Desktop => { std::thread::spawn(winrust_common::desktop::toggle); }
+                                // Show desktop: the shortcut alone may be primary-only (setting read on each press)
+                                ShellHook::Desktop => { std::thread::spawn(winrust_common::desktop::toggle_shortcut); }
                                 ShellHook::Settings => { std::thread::spawn(|| winrust_common::settings::open("ms-settings:")); }
                                 ShellHook::Terminal => { std::thread::spawn(|| unsafe { open_terminal(); }); }
                             }
@@ -390,13 +623,11 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             }
             // Win+S / Win+Q: our search card when it runs (rust-search switches Windows' own search off, so they opened nothing)
             if is(Action::SearchWinS) || matches_win_q_fallback(&sc::cached_table(), cur, k.vkCode) {
-                let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
+                let h = launcher_hwnd();
                 if !h.is_null() {
                     if down0 {
                         eat_win();
-                        let mut pid = 0;
-                        GetWindowThreadProcessId(h, &mut pid);
-                        AllowSetForegroundWindow(pid);
+                        allow_fg(h);
                         PostMessageW(h, WM_HOTKEY, 1, 0); // id 1: search mode, like Win+S
                     }
                     return 1;
@@ -467,7 +698,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                                 // Enter: switch now; the Alt release afterwards must not open the menu bar
                                 SWITCHING.store(false, Relaxed);
                                 PostMessageW(bar, ALT_UP, 0, 0);
-                                keys(&[0xE8]);
+                                queue_mask(0);
                             }
                         }
                     }
@@ -475,13 +706,42 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 if matches!(k.vkCode as u16, VK_LMENU | VK_RMENU | VK_MENU) && !down {
                     SWITCHING.store(false, Relaxed);
-                    keys(&[0xE8]); // the target app must not take the lone Alt release as "open the menu bar"
+                    // Swallow the real Alt release and send [0xE8, Alt-up] atomically off-hook so the real Alt-up
+                    // cannot outrun the mask and open the target app's menu bar.
+                    let queued = queue_release(k.vkCode as u16, k.vkCode as u16 == VK_RMENU);
                     PostMessageW(bar, ALT_UP, 0, 0);
+                    if queued {
+                        return 1;
+                    }
                 }
             }
             if k.vkCode == VK_LWIN as u32 || k.vkCode == VK_RWIN as u32 {
+                let win_bit = if k.vkCode == VK_LWIN as u32 { 1 } else { 2 };
                 if down {
-                    WIN_ALONE.store(true, Relaxed);
+                    let already_down = prev_win & win_bit != 0;
+                    if !already_down {
+                        // Clear any stale bit left behind by Win+L switching straight to the Secure Desktop.
+                        SWALLOWED_WIN.fetch_and(!win_bit, Relaxed);
+                        WIN_ALONE.store(true, Relaxed);
+                    }
+                    if SWALLOWED_WIN.load(Relaxed) & win_bit != 0 {
+                        return 1;
+                    }
+                    // a protected game blocks SendInput: then no 0xE8 can keep the stock Start shut, so Win is swallowed
+                    if should_probe_win(FULLSCREEN.load(Relaxed), SENDINPUT_BLOCKED.load(Relaxed), already_down) {
+                        if SENDINPUT_BLOCKED.load(Relaxed) {
+                            SWALLOWED_WIN.fetch_or(win_bit, Relaxed);
+                            return 1;
+                        }
+                        queue_mask(PROBE_TAG);
+                    }
+                } else if SWALLOWED_WIN.fetch_and(!win_bit, Relaxed) & win_bit != 0 {
+                    if WIN_ALONE.swap(false, Relaxed) {
+                        note_suppress(false);
+                        PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
+                    }
+                    CHORD_NEEDS_E8.store(false, Relaxed);
+                    return 1;
                 } else if WIN_ALONE.swap(false, Relaxed) {
                     // A lone Win *release* is what opens Windows' own Start. An E8 sent from here used to be queued behind
                     // the release already being dispatched, so the shell sometimes saw no other key in time and opened its
@@ -489,14 +749,30 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     // it sees a key between down and up (so no Start), and the synthetic up still clears the Win key for
                     // everything else (our own hook skips it: injected). A Win+key chord never reaches here: the key down
                     // clears WIN_ALONE before the release.
-                    let sent = win_release(k.vkCode as u16);
-                    PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
-                    if sent {
-                        return 1; // not sent (UIPI, secure desktop): the real release must get through
+                    let queued = queue_release(k.vkCode as u16, true);
+                    if queued {
+                        note_suppress(true);
+                        PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
+                        return 1; // otherwise (UIPI/blocked, queue full, or worker unavailable) let the real release through without double Start
                     }
+                    note_suppress(false);
+                } else if CHORD_NEEDS_E8.swap(false, Relaxed) {
+                    // If a chord's 0xE8 failed while a protected game had focus, try masked_release now that focus may have moved.
+                    if queue_release(k.vkCode as u16, true) {
+                        return 1;
+                    }
+                    note_suppress(false);
                 }
             } else if down {
                 WIN_ALONE.store(false, Relaxed); // Win+something else: a shortcut, not a Start press
+                if SWALLOWED_WIN.load(Relaxed) != 0 && !sc::is_modifier_vk(k.vkCode) {
+                    SWALLOWED_KEYS.with_borrow_mut(|keys| {
+                        if !keys.contains(&k.vkCode) {
+                            keys.push(k.vkCode);
+                        }
+                    });
+                    return 1; // prevent unhandled Win+key (e.g. Win+Tab, Win+G) from leaking a bare key into the game
+                }
             }
         }
     }
@@ -573,7 +849,7 @@ fn matches_emoji_hook(table: &i18n::shortcuts::Table, cur: u32, vk: u32, explore
 
 #[cfg(test)]
 mod tests {
-    use super::{index_in, is_remote_desktop_window, stuck_win, touchpad_search_tap, win_down_after};
+    use super::{arm_suppress, index_in, is_remote_desktop_window, remote_win, should_probe_win, stuck_win, touchpad_search_tap, win_down_after};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
 
     #[test]
@@ -583,6 +859,57 @@ mod tests {
         assert!(!touchpad_search_tap(false, true, true, false));
         assert!(!touchpad_search_tap(true, false, true, false));
         assert!(!touchpad_search_tap(true, true, false, false));
+    }
+
+    #[test]
+    fn send_synth_is_nonblocking_and_respects_blocked_and_unavailable_states() {
+        use super::{send_synth, SynthKey};
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let lwin = SynthKey::Release { vk: VK_LWIN, extended: true };
+        let rwin = SynthKey::Release { vk: VK_RWIN, extended: true };
+        assert!(!send_synth(None, false, lwin), "uninitialized worker falls back to real release");
+        assert!(!send_synth(Some(&tx), true, lwin), "UIPI-blocked foreground falls back to real release");
+        assert!(send_synth(Some(&tx), false, SynthKey::Mask { tag: 0 }));
+        assert!(send_synth(Some(&tx), false, lwin));
+        assert!(!send_synth(Some(&tx), false, rwin), "full channel must not block");
+        assert_eq!(rx.recv().unwrap(), SynthKey::Mask { tag: 0 });
+        assert_eq!(rx.recv().unwrap(), lwin);
+        drop(rx);
+        assert!(!send_synth(Some(&tx), false, lwin), "disconnected worker falls back to real release");
+    }
+
+    #[test]
+    fn probe_skips_auto_repeat_and_normal_desktop() {
+        assert!(!should_probe_win(false, false, false));
+        assert!(!should_probe_win(true, true, true));
+        assert!(should_probe_win(true, false, false));
+        assert!(should_probe_win(false, true, false));
+    }
+
+    #[test]
+    fn a_win_key_the_remote_client_leaves_opens_our_start() {
+        // feeds (taken by the client, Win, down, auto-repeat) events and says whether Start opened
+        let run = |keys: &[(bool, bool, bool, bool)]| {
+            keys.iter().fold((false, false), |(alone, opened), &(taken, win, down, repeat)| {
+                let (alone, start) = remote_win(taken, win, down, repeat, alone);
+                (alone, opened || start)
+            }).1
+        };
+        let (down, held, up) = ((false, true, true, false), (false, true, true, true), (false, true, false, false));
+        assert!(run(&[down, up]));
+        assert!(run(&[down, held, held, up]));
+        assert!(!run(&[(true, true, true, false), (true, true, false, false)]), "the client took Win");
+        assert!(!run(&[(true, true, true, false), up]), "the client took only the press");
+        assert!(!run(&[down, (false, false, true, false), (false, false, false, false), up]), "Win+key");
+        assert!(!run(&[down, (false, false, true, false), held, up]), "a repeat after Win+key");
+        assert!(!run(&[up]), "Win was pressed before the client came to the front");
+    }
+
+    #[test]
+    fn stock_start_suppress_window_arms_when_blocked_or_fullscreen() {
+        assert_eq!(arm_suppress(1000, true, false), 0);
+        assert_eq!(arm_suppress(1000, false, false), 2200);
+        assert_eq!(arm_suppress(1000, true, true), 2200);
     }
 
     #[test]
@@ -753,6 +1080,33 @@ mod tests {
         assert!(!owns_shell_hook(ShellHook::Files, true, false)); // default Win+E goes to Windows / Arke
         assert!(owns_shell_hook(ShellHook::Desktop, true, false));
         assert!(owns_shell_hook(ShellHook::Terminal, true, false));
+    }
+
+    #[test]
+    fn show_desktop_shortcut_picks_primary_only_when_opted_in() {
+        use super::{match_shell_hook, owns_shell_hook, ShellHook};
+        use crate::i18n::shortcuts::{defaults, Action, Shortcut, MOD_CONTROL, MOD_SHIFT, MOD_WIN, NONE};
+        use winrust_common::desktop::{shortcut_action, toggle, toggle_primary};
+        let all: fn() = toggle;
+        let primary: fn() = toggle_primary;
+        // default Win+D and a user's remap both reach the Desktop hook, which the bar owns
+        let t = defaults();
+        let mut remap = t;
+        remap[Action::ShellShowDesktop as usize] = Shortcut::new(MOD_CONTROL | MOD_SHIFT, b'M' as u32);
+        for (table, cur, vk) in [(&t, MOD_WIN, b'D' as u32), (&remap, MOD_CONTROL | MOD_SHIFT, b'M' as u32)] {
+            let hook = match_shell_hook(table, cur, vk);
+            assert_eq!(hook, Some(ShellHook::Desktop));
+            assert!(owns_shell_hook(hook.unwrap(), true, false));
+        }
+        assert_eq!(match_shell_hook(&remap, MOD_WIN, b'D' as u32), None); // remapped away: Win+D is not ours
+        let mut off = t;
+        off[Action::ShellShowDesktop as usize] = NONE;
+        assert_eq!(match_shell_hook(&off, MOD_WIN, b'D' as u32), None);
+        // the hook's worker dispatches through this selector: every monitor by default, the primary one when opted in
+        assert!(std::ptr::fn_addr_eq(shortcut_action(false), all));
+        assert!(std::ptr::fn_addr_eq(shortcut_action(true), primary));
+        assert!(!std::ptr::fn_addr_eq(shortcut_action(false), primary));
+        assert!(!std::ptr::fn_addr_eq(shortcut_action(true), all));
     }
 }
 

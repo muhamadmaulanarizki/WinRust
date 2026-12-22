@@ -12,6 +12,28 @@ pub(super) fn key_line(k: &(String, String)) -> String {
     format!("{}|{}", k.0, k.1)
 }
 
+/// Where a pin sits in the user's order: by its key first (a shortcut Windows renamed, recreated or duplicated keeps
+/// its place after a restart), then by its file name (the format older versions wrote), else after everything listed.
+fn order_rank(order: &[String], key: &(String, String), file: &str) -> usize {
+    if !key.0.is_empty() {
+        if let Some(i) = order.iter().position(|l| l.eq_ignore_ascii_case(&key_line(key))) {
+            return i;
+        }
+    }
+    order.iter().position(|l| l.eq_ignore_ascii_case(file)).unwrap_or(usize::MAX)
+}
+
+/// The bar runs elevated and the folders under %APPDATA% are the user's to change: it deletes there only when no part
+/// of the path below %APPDATA% is a junction or a symlink.
+fn real_dir(dir: &std::path::Path) -> bool {
+    let Some(mut p) = std::env::var_os("APPDATA").map(PathBuf::from) else { return false };
+    let Ok(rest) = dir.strip_prefix(&p) else { return false };
+    rest.components().all(|c| {
+        p.push(c);
+        std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir())
+    })
+}
+
 /// Windows keeps every taskbar pin, in order, as serialized shortcuts in `Taskband\FavoritesResolve` (also those with no
 /// .lnk in the TaskBar folder: Steam, Chrome app shortcuts, #93). Each one is written out as a .lnk of our own, named by
 /// target and arguments so the name stays the same between runs. Returns (key = target + args, file) in the taskbar's order.
@@ -32,6 +54,9 @@ pub(super) unsafe fn taskband_links() -> Vec<((String, String), PathBuf)> {
     let dir = appdata_file("topbar-taskband");
     let _ = std::fs::create_dir_all(&dir);
     // copies from an earlier run: a pin removed in Windows since must not linger
+    if !real_dir(&dir) {
+        return vec![];
+    }
     std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))).for_each(|e| {
         let _ = std::fs::remove_file(e.path());
     });
@@ -109,7 +134,7 @@ pub(super) unsafe fn load_pins() {
     files.sort_by_key(|f| at[f]); // stable: pins the taskbar does not list keep the most-used order, after the listed ones
     // an order the user set (Move left / right) wins; pins not in it keep the order above, after the listed ones
     let order: Vec<String> = std::fs::read_to_string(pin_order_file()).unwrap_or_default().lines().map(|l| l.to_lowercase()).collect();
-    files.sort_by_key(|f| order.iter().position(|n| *n == f.file_name().unwrap_or_default().to_string_lossy().to_lowercase()).unwrap_or(usize::MAX));
+    files.sort_by_key(|f| order_rank(&order, &key_of(f), &f.file_name().unwrap_or_default().to_string_lossy()));
     let suppressed = std::fs::read_to_string(unpinned_file()).unwrap_or_default().lines().any(|s| s == file_manager::UNPINNED);
     PINS.set(load_pin_files(files, replacement.as_deref(), suppressed));
     // topbar-taskband\pins.log: one line per pin, problems marked, so a blank icon or a dead pin shows up without looking at the bar
@@ -210,7 +235,10 @@ pub(super) unsafe fn unpin(i: usize) {
         let _ = std::fs::create_dir_all(appdata_file("topbar-taskband"));
         let _ = std::fs::write(unpinned_file(), t);
     }
-    let _ = std::fs::remove_file(String::from_utf16_lossy(&p.lnk[..n]));
+    let lnk = PathBuf::from(String::from_utf16_lossy(&p.lnk[..n]));
+    if lnk.parent().is_some_and(real_dir) {
+        let _ = std::fs::remove_file(lnk);
+    }
     DestroyIcon(p.icon);
 }
 
@@ -344,9 +372,9 @@ pub(super) unsafe fn drop_files(hwnd: HWND, h: i32, files: Vec<String>) {
             fly::toggle(fly::Kind::Start);
         }
         fly::note(&match added.len() {
-            0 => "Already in Start".to_string(),
-            1 => format!("Added to Start: {}", name(added[0])),
-            n => format!("Added {n} items to Start"),
+            0 => t!("Already in Start", "Already in Start", tw: "已釘選到「開始」", uk: "Уже в Пуску").to_string(),
+            1 => tf!("Added to Start: {}", "Added to Start: {}", tw: "已將「{}」釘選到「開始」", uk: "Додано до Пуску: {}", name(added[0])),
+            n => tf!("Added {n} items to Start", "Added {n} items to Start", tw: "已將 {n} 個項目釘選到「開始」", uk: "Додано елементів до Пуску: {n}"),
         });
     } else if let Some((exe, args, manager)) = button_app(h) {
         // the app that starts from here must be allowed to come to the front, the bar never holds the foreground
@@ -363,4 +391,20 @@ pub(super) unsafe fn drop_files(hwnd: HWND, h: i32, files: Vec<String>) {
         refresh_buttons();
     }
     InvalidateRect(hwnd, null(), 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::order_rank;
+
+    #[test]
+    fn a_renamed_shortcut_keeps_its_place() {
+        let order = vec![r"c:\apps\chrome.exe|".to_string(), "opencode.lnk".to_string()];
+        // the key matches even when the .lnk is now called "Chrome (2).lnk"
+        assert_eq!(order_rank(&order, &(r"c:\apps\chrome.exe".into(), String::new()), "Chrome (2).lnk"), 0);
+        // the old file-name format still works
+        assert_eq!(order_rank(&order, &(r"c:\apps\oc.exe".into(), String::new()), "OpenCode.lnk"), 1);
+        // unlisted pins go after the listed ones
+        assert_eq!(order_rank(&order, &(r"c:\apps\x.exe".into(), String::new()), "x.lnk"), usize::MAX);
+    }
 }

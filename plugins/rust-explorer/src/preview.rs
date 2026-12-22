@@ -9,7 +9,7 @@ use windows_sys::Win32::{
     UI::{Controls::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
-const WM_IMAGE: u32 = WM_APP + 20; // worker -> list: wp = which hover asked, lp = HBITMAP
+use crate::wm::WM_IMAGE;
 const WM_QUICKLOOK: u32 = WM_APP + 21; // worker -> list: wp = ql seq, lp = Box<QuickData>
 const SIZE: i32 = 400;
 const QL_SIZE: i32 = 520;

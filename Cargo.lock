@@ -2140,7 +2140,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugin-launcher"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "ed25519-dalek",
  "embed-resource",
@@ -2381,6 +2381,7 @@ version = "0.1.0"
 dependencies = [
  "embed-resource",
  "windows-sys 0.61.2",
+ "winrust-common",
 ]
 
 [[package]]
@@ -3856,9 +3857,11 @@ name = "winrust-common"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide 0.9.1",
+ "sha2",
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]

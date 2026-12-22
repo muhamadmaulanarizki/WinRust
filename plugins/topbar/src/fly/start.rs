@@ -3,6 +3,84 @@
 
 use super::*;
 
+#[derive(Clone)]
+pub(super) struct AppEntry {
+    pub(super) name: String,
+    pub(super) lower: String,
+    pub(super) initials: String,
+    pub(super) pinyin: Vec<(String, String)>, // (full pinyin, initials) per reading of a name with Han characters: 音乐 -> yinle/yl, yinyue/yy
+    pub(super) path: Vec<u16>,
+    pub(super) path_str: String,
+    pub(super) is_store: bool,
+    pub(super) is_group: bool,
+    pub(super) loose: bool,
+    pub(super) group: Option<String>, // the folder row it is listed under: its Start menu folder, or Windows Tools
+}
+
+/// Pinyin search keys of a name with Han characters: (full pinyin, initials) per reading of every polyphonic character.
+/// Empty when the name has no Han characters at all, so other names keep matching by their own letters only.
+fn pinyin_keys(name: &str) -> Vec<(String, String)> {
+    use pinyin::ToPinyinMulti;
+    const MAX: usize = 32; // readings multiply: a sane ceiling for names with many polyphonic characters
+    let mut han = false;
+    let mut keys: Vec<(String, String)> = vec![(String::new(), String::new())];
+    for c in name.chars() {
+        let parts: Vec<(String, String)> = if let Some(multi) = c.to_pinyin_multi() {
+            han = true;
+            let mut v: Vec<(String, String)> = Vec::new();
+            for p in multi {
+                let plain = p.plain();
+                let full = plain.to_string();
+                let first = plain.chars().next().map(String::from).unwrap_or_default();
+                if !v.iter().any(|x| x.0 == full) {
+                    v.push((full, first));
+                }
+            }
+            v
+        } else if c.is_ascii_alphanumeric() {
+            let lower = c.to_ascii_lowercase().to_string();
+            vec![(lower.clone(), lower)]
+        } else {
+            continue;
+        };
+        let mut next = Vec::with_capacity((keys.len() * parts.len()).min(MAX));
+        'outer: for (full, ini) in &keys {
+            for (f, i) in &parts {
+                if next.len() >= MAX {
+                    break 'outer;
+                }
+                next.push((format!("{full}{f}"), format!("{ini}{i}")));
+            }
+        }
+        keys = next;
+    }
+    if han { keys } else { Vec::new() }
+}
+
+impl AppEntry {
+    pub(super) fn new(name: String, path: Vec<u16>, loose: bool) -> Self {
+        let lower = name.to_lowercase();
+        let initials: String = lower.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.chars().next()).collect();
+        let pinyin = pinyin_keys(&name);
+        let path_str = wstr(&path);
+        let is_store = path_str.starts_with("shell:");
+        let is_group = path_str.starts_with(GROUP);
+        let group = group_of(&path_str).map(str::to_string);
+        Self { name, lower, initials, pinyin, path, path_str, is_store, is_group, loose, group }
+    }
+}
+
+pub(super) static APPS: Mutex<Vec<AppEntry>> = Mutex::new(Vec::new()); // Start menu shortcuts + precomputed search keys
+pub(super) static APPS_GEN: AtomicU64 = AtomicU64::new(0);
+pub(super) static LAST_APPS_LOAD: AtomicU64 = AtomicU64::new(0);
+pub(super) static APPS_LOADING: AtomicBool = AtomicBool::new(false);
+pub(super) static START_HW: AtomicIsize = AtomicIsize::new(0); // current open Start HWND for background worker notifications
+
+/// The names apps go by in the Start menu, once load_apps has read it: by exe path and by store app id (both lower case).
+pub(crate) static APP_NAMES: Mutex<Option<(std::collections::HashMap<String, String>, std::collections::HashMap<String, String>)>> = Mutex::new(None);
+/// Shortcuts already opened for APP_NAMES: (target exe, has arguments), by .lnk path.
+pub(super) static LNK_SEEN: Mutex<Option<std::collections::HashMap<Vec<u16>, (String, bool)>>> = Mutex::new(None);
+
 /// Start's banner: the mod store lives in the search card (rs-launcher), opened on its "mods" page (hotkey id 3).
 pub(super) unsafe fn open_store() -> bool {
     let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
@@ -44,7 +122,25 @@ pub fn touch_keyboard() {
 /// the list's caption.
 pub(super) fn list_y() -> i32 { fav_y() + fav_h() + cap_h() }
 /// Where the favourites row would start: under the store banner, or in its place.
-pub(super) fn fav_y() -> i32 { if store_on() { 128 } else { 66 } }
+pub(super) fn fav_y() -> i32 { start_top() + if store_on() { 62 } else { 0 } }
+
+fn search_visible(hide_empty: bool, empty: bool, composing: bool) -> bool {
+    !hide_empty || !empty || composing
+}
+
+pub(super) fn show_start_search() -> bool {
+    search_visible(opt(Opt::NoStartSearch) != 0, QUERY.with_borrow(|s| s.is_empty()), ime::composing())
+}
+
+pub(super) fn start_top() -> i32 { if show_start_search() { 66 } else { 14 } }
+
+#[test]
+fn hidden_search_returns_for_typing_and_ime() {
+    assert!(search_visible(false, true, false));
+    assert!(!search_visible(true, true, false));
+    assert!(search_visible(true, false, false));
+    assert!(search_visible(true, true, true));
+}
 /// The mod store's row: WinRust's styles show it unless it is switched off, the macOS style only when asked to.
 pub(super) fn store_on() -> bool {
     if crate::mac() { i18n::style::glass_cfg().store } else { crate::opt(crate::Opt::NoStore) == 0 }
@@ -57,7 +153,7 @@ fn fav_full() -> i32 { if fav_show() { FAV_H + FAV_ROW * (fav_rows() - 1) } else
 // The macOS style's Start: narrower, rows a little lower, the list led by the recent apps under a caption, and a
 // column of places and tools at its right while nothing is typed.
 /// Start's width in logical px.
-pub(super) fn start_w() -> i32 { if crate::mac() { 500 } else { 560 } }
+pub(super) fn start_w() -> i32 { if crate::mac() { 500 } else if i18n::style::style() == i18n::style::Style::Win7 { win7::WIN7_W } else { 560 } }
 /// One row of the list.
 pub(super) fn row_h() -> i32 { if crate::mac() { 36 } else { 40 } }
 /// Start's height below its app list.
@@ -77,6 +173,13 @@ pub(super) fn links() -> Vec<usize> {
     v.truncate(((start_h() - fav_y() - fav_full() - foot() - LINK_PAD) / LINK_H).max(0) as usize);
     v
 }
+/// Win7 Start's right-column links: the configured list, cut to the rows that clear the shut-down button at height h.
+pub(super) fn win7_links(h: i32) -> Vec<usize> {
+    let mut v = i18n::style::start_links(i18n::style::glass_cfg().links);
+    let n = win7::link_count(h, v.len());
+    v.truncate(n);
+    v
+}
 /// The column is there in the macOS style while nothing is typed (results take the whole width) and Start is a list.
 pub(super) fn links_on() -> bool {
     crate::mac() && i18n::style::glass_cfg().links != 0 && QUERY.with_borrow(|q| q.is_empty()) && !grid()
@@ -87,7 +190,7 @@ fn list_right(w: i32) -> i32 { if links_on() { w - SIDE_W - 8 } else { w - 12 } 
 /// Opens a link of the column.
 pub(super) unsafe fn link_go(i: usize) {
     use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::{FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath}};
-    let Some(&(_, _, _, to)) = i18n::style::START_LINKS.get(i) else { return };
+    let Some(&(_, _, _, _, _, _, to)) = i18n::style::START_LINKS.get(i) else { return };
     match to {
         "!term" => crate::open_terminal(),
         "!run" => crate::run_box(),
@@ -198,7 +301,7 @@ fn pin_name(p: &str) -> String {
     let stem = std::path::Path::new(p).file_stem().unwrap_or_default().to_string_lossy().to_string();
     let plain: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
     if !p.to_lowercase().ends_with(".exe") {
-        return plain;
+        return winrust_common::tables::start_name(&plain).to_owned();
     }
     let exe = p.to_lowercase();
     let known = unsafe { crate::mac::real_name(&exe, null_mut(), "") };
@@ -255,7 +358,8 @@ fn favorites_now() -> Vec<usize> {
     });
     // the rows the settings ask for, more when the pins need them; the most opened apps fill up what the pins leave.
     // Never so many that the list under them has no room for three apps.
-    let room = (unsafe { pop_room() } as f32 / SCALE.get()) as i32;
+    let px = match BAR_ROOM.get() { 0 => unsafe { pop_room() }, other => other };
+    let room = (px as f32 / SCALE.get()) as i32;
     let fit = ((room - fav_y() - FAV_H - CAP_H - row_h() * 3 - foot()) / FAV_ROW + 1).max(1) as usize;
     let want = (i18n::style::glass_cfg().rows as usize).max(kept_pins.div_ceil(FAV_N));
     v.truncate(want.clamp(1, FAV_ROWS.min(fit)) * FAV_N);
@@ -270,8 +374,14 @@ pub(super) fn start_h() -> i32 {
     if crate::mac() {
         // as tall as its favourites and eight rows under their caption need (ten links fit beside those); the same
         // while a search is typed
-        let top = fav_y() + fav_full();
+        let top = 66 + (if store_on() { 62 } else { 0 }) + fav_full();
         return room.min(top + CAP_H + MAC_ROWS * row_h() + foot()).max(top + CAP_H + row_h() * 3 + foot());
+    }
+    if style() == i18n::style::Style::Win7 {
+        // Win7: two columns; the layout (win7.rs) moves its controls with the real height. Never taller than the
+        // room, even when it is shorter than WIN7_MIN_H (#474).
+        let hi = room.min(win7::WIN7_MAX_H);
+        return hi.max(win7::WIN7_MIN_H.min(hi)).max(1);
     }
     room.min(640 + fav_h()).max(list_y() + 40 * 3 + START_FOOT)
 }
@@ -294,7 +404,15 @@ pub(super) fn start_step() -> usize {
     if grid() { GRID_COLS } else { 1 }
 }
 
-/// Where the `i`th visible app of Start sits.
+/// Whether `app` is listed under the expanded Start folder `open`.
+pub(super) fn is_open_folder_child(app: &AppEntry, open: &str) -> bool {
+    !app.is_group && !open.is_empty() && group_of(&app.path_str) == Some(open)
+}
+
+/// Apps under an expanded Start folder shift right by half an icon (the macOS style's list icon is 24 px).
+pub(super) const FOLDER_HALF_ICON: i32 = 12;
+
+/// Where the `i`th row of the macOS style's Start list sits.
 pub(super) fn app_rect(w: i32, i: usize) -> RECT {
     if grid() {
         let (c, row, cw) = ((i % GRID_COLS) as i32, (i / GRID_COLS) as i32, (w - 24) / GRID_COLS as i32);
@@ -357,7 +475,7 @@ pub fn load_apps() {
             } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk") || x.eq_ignore_ascii_case("appref-ms")) {
                 // .appref-ms: a ClickOnce app's Start entry (it has no .lnk, and the Apps folder ids below skip it)
                 let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
-                let entry = AppEntry::new(name, wide(&p.to_string_lossy()), false);
+                let entry = AppEntry::new(winrust_common::tables::start_name(&name).to_owned(), wide(&p.to_string_lossy()), false);
                 if !entry.lower.contains("uninstall") {
                     // On Windows the directory enumeration already returned these timestamps.
                     if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
@@ -443,11 +561,11 @@ pub fn load_apps() {
     // the classic panels Windows' own search finds and neither list above has (#307)
     let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     for (name, file) in [
-        (t!("Программы и компоненты", "Programs and Features", ja: "プログラムと機能", pt: "Programas e Recursos", zh: "程序和功能", es: "Programas y características", de: "Programme und Features", fr: "Programmes et fonctionnalités", tr: "Programlar ve Özellikler", tw: "程式和功能"), "appwiz.cpl"),
-        (t!("Диспетчер устройств", "Device Manager", ja: "デバイス マネージャー", pt: "Gerenciador de Dispositivos", zh: "设备管理器", es: "Administrador de dispositivos", de: "Geräte-Manager", fr: "Gestionnaire de périphériques", tr: "Aygıt Yöneticisi", tw: "裝置管理員"), "devmgmt.msc"),
-        (t!("Управление дисками", "Disk Management", ja: "ディスクの管理", pt: "Gerenciamento de Disco", zh: "磁盘管理", es: "Administración de discos", de: "Datenträgerverwaltung", fr: "Gestion des disques", tr: "Disk Yönetimi", tw: "磁碟管理"), "diskmgmt.msc"),
-        (t!("Сетевые подключения", "Network Connections", ja: "ネットワーク接続", pt: "Conexões de Rede", zh: "网络连接", es: "Conexiones de red", de: "Netzwerkverbindungen", fr: "Connexions réseau", tr: "Ağ Bağlantıları", tw: "網路連線"), "ncpa.cpl"),
-        (t!("Свойства системы", "System Properties", ja: "システムのプロパティ", pt: "Propriedades do Sistema", zh: "系统属性", es: "Propiedades del sistema", de: "Systemeigenschaften", fr: "Propriétés système", tr: "Sistem Özellikleri", tw: "系統內容"), "sysdm.cpl"),
+        (t!("Программы и компоненты", "Programs and Features", ja: "プログラムと機能", pt: "Programas e Recursos", zh: "程序和功能", es: "Programas y características", de: "Programme und Features", fr: "Programmes et fonctionnalités", tr: "Programlar ve Özellikler", tw: "程式和功能", uk: "Програми та засоби"), "appwiz.cpl"),
+        (t!("Диспетчер устройств", "Device Manager", ja: "デバイス マネージャー", pt: "Gerenciador de Dispositivos", zh: "设备管理器", es: "Administrador de dispositivos", de: "Geräte-Manager", fr: "Gestionnaire de périphériques", tr: "Aygıt Yöneticisi", tw: "裝置管理員", uk: "Диспетчер пристроїв"), "devmgmt.msc"),
+        (t!("Управление дисками", "Disk Management", ja: "ディスクの管理", pt: "Gerenciamento de Disco", zh: "磁盘管理", es: "Administración de discos", de: "Datenträgerverwaltung", fr: "Gestion des disques", tr: "Disk Yönetimi", tw: "磁碟管理", uk: "Керування дисками"), "diskmgmt.msc"),
+        (t!("Сетевые подключения", "Network Connections", ja: "ネットワーク接続", pt: "Conexões de Rede", zh: "网络连接", es: "Conexiones de red", de: "Netzwerkverbindungen", fr: "Connexions réseau", tr: "Ağ Bağlantıları", tw: "網路連線", uk: "Мережеві підключення"), "ncpa.cpl"),
+        (t!("Свойства системы", "System Properties", ja: "システムのプロパティ", pt: "Propriedades do Sistema", zh: "系统属性", es: "Propiedades del sistema", de: "Systemeigenschaften", fr: "Propriétés système", tr: "Sistem Özellikleri", tw: "系統內容", uk: "Властивості системи"), "sysdm.cpl"),
     ] {
         v.push(AppEntry::new(name.to_string(), wide(&format!(r"{sys}\System32\{file}")), false));
     }
@@ -535,7 +653,7 @@ pub(super) enum Shown {
 
 /// The folder row Windows 11 has in place of Administrative Tools, Accessories, System Tools and Windows PowerShell.
 pub(super) fn windows_tools() -> &'static str {
-    t!("Инструменты Windows", "Windows Tools", ja: "Windows ツール", pt: "Ferramentas do Windows", zh: "Windows 工具", es: "Herramientas de Windows", de: "Windows-Tools", fr: "Outils Windows", tr: "Windows Araçları", tw: "Windows 工具", ko: "Windows 도구")
+    t!("Инструменты Windows", "Windows Tools", ja: "Windows ツール", pt: "Ferramentas do Windows", zh: "Windows 工具", es: "Herramientas de Windows", de: "Windows-Tools", fr: "Outils Windows", tr: "Windows Araçları", tw: "Windows 工具", ko: "Windows 도구", uk: "Інструменти Windows")
 }
 
 /// How Windows' own Start shows an entry. `folder`: its Start menu folder (None at the top), `target`: what it opens, in lower
@@ -680,9 +798,9 @@ pub(super) unsafe fn on_files(hw: HWND, hd: HDROP) {
     }
     DragFinish(hd);
     note(&match added.len() {
-        0 => t!("Уже в Пуске", "Already in Start", ja: "すでにスタートにあります", pt: "Já está no Iniciar", zh: "已在开始菜单中", es: "Ya está en Inicio", de: "Bereits im Start", fr: "Déjà dans Démarrer", tr: "Zaten Başlat'ta", tw: "已在開始功能表中").to_string(),
-        1 => format!("Added to Start: {}", added[0]),
-        n => format!("Added {n} items to Start"),
+        0 => t!("Уже в Пуске", "Already in Start", ja: "すでにスタートにあります", pt: "Já está no Iniciar", zh: "已在开始菜单中", es: "Ya está en Inicio", de: "Bereits im Start", fr: "Déjà dans Démarrer", tr: "Zaten Başlat'ta", tw: "已在開始功能表中", uk: "Уже в «Пуску»").to_string(),
+        1 => winrust_common::tf!("Added to Start: {}", "Added to Start: {}", tw: "已將「{}」釘選到「開始」", uk: "Додано до Пуску: {}", added[0]),
+        n => winrust_common::tf!("Added {n} items to Start", "Added {n} items to Start", tw: "已將 {n} 個項目釘選到「開始」", uk: "Додано елементів до Пуску: {n}"),
     });
     KillTimer(hw, 6);
     InvalidateRect(hw, null(), 0);
@@ -806,7 +924,7 @@ pub(super) fn clear_windows_recent() {
 }
 
 pub(super) fn note_windows_recent(path: &str) {
-    if crate::mac() || crate::opt(crate::Opt::StartRecent) == 0 {
+    if crate::mac() || crate::start_recent_layout() == crate::StartRecentLayout::Off {
         return;
     }
     WINDOWS_RECENT.with_borrow_mut(|recent| push_windows_recent(recent, path));
@@ -821,7 +939,7 @@ fn push_windows_recent(recent: &mut Vec<String>, path: &str) {
 
 /// Do not remember document/folder shortcuts when the optional unfiltered Start list is enabled.
 pub(super) unsafe fn note_windows_recent_launch(app: &AppEntry) {
-    if crate::mac() || crate::opt(crate::Opt::StartRecent) == 0 || app.loose || !windows_recent_candidate(app) {
+    if crate::mac() || crate::start_recent_layout() == crate::StartRecentLayout::Off || app.loose || !windows_recent_candidate(app) {
         return;
     }
     if !app.is_store && app.path_str.to_ascii_lowercase().ends_with(".lnk") {
@@ -844,7 +962,7 @@ fn select_windows_recent(history: &[String], eligible: impl Fn(&str) -> Option<u
 
 /// Prepend Recent to the visible list while keeping All complete, so all row actions share the same indices.
 fn windows_recent(all: Vec<usize>) -> (Vec<usize>, Seg) {
-    if crate::opt(crate::Opt::StartRecent) == 0 || !QUERY.with_borrow(|q| q.is_empty()) {
+    if crate::start_recent_layout() == crate::StartRecentLayout::Off || !QUERY.with_borrow(|q| q.is_empty()) {
         return (all, Seg { at: 0, n: 0, new: 0 });
     }
     if WINDOWS_RECENT.with_borrow(Vec::is_empty) {
@@ -1083,5 +1201,41 @@ mod navigation_tests {
         assert_eq!(enter_choice(false, None, true, 2, Some(8)), EnterTarget::Row(2));
         assert_eq!(enter_choice(false, None, false, 0, Some(8)), EnterTarget::Favorite(8));
         assert_eq!(enter_choice(false, None, false, 0, None), EnterTarget::Row(0));
+    }
+}
+
+#[cfg(test)]
+mod pinyin_tests {
+    use super::*;
+
+    fn has(name: &str, full: &str, ini: &str) -> bool {
+        pinyin_keys(name).iter().any(|(f, i)| f == full && i == ini)
+    }
+
+    #[test]
+    fn han_names_get_full_pinyin_and_initials() {
+        let keys = pinyin_keys("微信");
+        assert_eq!(keys[0], ("weixin".to_string(), "wx".to_string())); // the common reading comes first
+        assert!(keys.contains(&("weixin".to_string(), "wx".to_string())));
+        assert!(has("音乐", "yinyue", "yy"));
+        assert!(has("音乐", "yinle", "yl"));
+        assert!(has("重庆", "chongqing", "cq"));
+        assert!(has("银行", "yinhang", "yh"));
+        assert!(has("QQ音乐", "qqyinyue", "qqyy"));
+        assert!(has("WPS 文字", "wpswenzi", "wpswz"));
+    }
+
+    #[test]
+    fn names_without_han_get_no_pinyin_keys() {
+        assert!(pinyin_keys("Visual Studio Code").is_empty());
+        assert!(pinyin_keys("7-Zip").is_empty());
+    }
+
+    #[test]
+    fn pinyin_matches_by_score_pre() {
+        let (full, ini) = &pinyin_keys("微信")[0];
+        assert_eq!(score_pre(full, ini, "weixin", 6), Some(0));
+        assert_eq!(score_pre(full, ini, "wx", 2), Some(2));
+        assert_eq!(score_pre(full, ini, "xin", 3), Some(3));
     }
 }

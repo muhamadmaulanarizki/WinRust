@@ -6,6 +6,7 @@ use super::*;
 pub(super) const START_HEADER_H: i32 = 34;
 pub(super) const PIN_H: i32 = 86;
 pub(super) const LIST_H: i32 = 40;
+const RECENT_H: i32 = 64;
 pub(super) const LETTER_H: i32 = 24;
 pub(super) const SECTION_GAP: i32 = 20;
 pub(super) const WHEEL_STEP: i32 = 80;
@@ -14,7 +15,7 @@ pub(super) const GROUP_CARD_W: i32 = 400;
 pub(super) const GROUP_TITLE_H: i32 = 48;
 pub(super) const GROUP_ANIM_MS: f32 = 140.0;
 pub(super) const TILE_GLIDE_MS: f32 = 220.0;
-pub(super) const CARET_TIMER_ID: usize = 7;
+pub(super) const CARET_TIMER_ID: usize = 9;
 
 #[derive(Clone, Copy)]
 pub(super) struct OpenPinGroup {
@@ -112,7 +113,7 @@ pub(super) fn default_group_name() -> &'static str {
         fr: "Nouveau groupe",
         tr: "Yeni grup",
         tw: "新群組",
-        ko: "새 그룹"
+        ko: "새 그룹", uk: "Нова група"
     )
 }
 
@@ -129,7 +130,8 @@ pub(super) struct StartLayout {
     pub(super) filtered: Vec<usize>,
     pub(super) content_h: i32,
     pub(super) pin_count: usize,
-    recent_count: usize,
+    pub(super) recent_count: usize,
+    pub(super) horizontal_recent: bool,
     pub(super) app_count: usize,
     pub(super) all_grid: bool,
 }
@@ -155,11 +157,28 @@ fn visible_pin_count(query_empty: bool) -> usize {
     crate::start_pins::visible_pin_count(crate::opt(crate::Opt::NoStartPins), query_empty, pin_count)
 }
 
+/// Apps listed under an expanded Start folder shift right by half an app icon, so the folder reads as their parent.
+fn folder_indent() -> i32 {
+    (crate::app_icon::logical(i18n::style::bar_size(), i18n::style::icon_size(), crate::opt(crate::Opt::AppIconPx)) / 2).max(1)
+}
+
 pub(super) fn letter_bucket(name: &str) -> String {
     match name.trim_start().chars().next() {
         Some(c) if c.is_alphabetic() => c.to_uppercase().to_string(),
         _ => "#".to_string(),
     }
+}
+
+// Keep the six columns aligned with Pinned and the optional All grid, even for one shortcut.
+fn recent_column(w: i32, idx: usize) -> (i32, i32) {
+    let pad = (w / 4).clamp(0, 12);
+    let span = (w - 2 * pad).max(0);
+    let edge = |i| pad + span * i as i32 / GRID_COLS as i32;
+    (edge(idx), edge(idx + 1))
+}
+
+fn recent_horizontal(cur: usize, first: usize, size: usize, right: bool) -> usize {
+    if right { (cur + 1).min(first + size - 1) } else { cur.saturating_sub(1).max(first) }
 }
 
 /// Unified vertical layout for Start's single scrollable page in logical px relative to `list_y()`.
@@ -169,6 +188,7 @@ pub(super) fn start_layout(w: i32) -> StartLayout {
     let pin_count = visible_pin_count(query_empty);
     let f = filtered();
     let recent_count = SEG.get().n;
+    let horizontal_recent = crate::start_recent_layout() == crate::StartRecentLayout::Horizontal;
     let app_count = f.len();
     let mut nodes = Vec::with_capacity(pin_count + app_count + 32);
     let mut y = 0;
@@ -187,7 +207,7 @@ pub(super) fn start_layout(w: i32) -> StartLayout {
                 fr: "Épinglés",
                 tr: "Sabitlenenler",
                 tw: "已釘選",
-                ko: "고정됨"
+                ko: "고정됨", uk: "Закріплені"
             ),
             top: y,
             bottom: y + START_HEADER_H,
@@ -211,25 +231,25 @@ pub(super) fn start_layout(w: i32) -> StartLayout {
 
     if recent_count > 0 {
         nodes.push(StartNode::SectionHeader {
-            text: t!("Недавние", "Recent", zh: "最近使用", tw: "最近使用"),
+            text: t!("Недавние", "Recent", zh: "最近使用", tw: "最近使用", uk: "Нещодавні"),
             top: y,
             bottom: y + START_HEADER_H,
         });
         y += START_HEADER_H;
-        let cw = (w - 24) / GRID_COLS as i32;
         for idx in 0..recent_count {
-            let (left, right, height) = if grid_all {
-                (12 + idx as i32 * cw, 12 + (idx + 1) as i32 * cw, GRID_H)
+            let (left, right, height) = if horizontal_recent {
+                let (left, right) = recent_column(w, idx);
+                (left, right, RECENT_H)
             } else {
                 (12, w - 12, LIST_H)
             };
-            nodes.push(StartNode::AppRow { idx, left, top: y, right, bottom: y + height, tile: grid_all });
-            if !grid_all {
+            nodes.push(StartNode::AppRow { idx, left, top: y, right, bottom: y + height, tile: horizontal_recent });
+            if !horizontal_recent {
                 y += height;
             }
         }
-        if grid_all {
-            y += GRID_H;
+        if horizontal_recent {
+            y += RECENT_H;
         }
         y += SECTION_GAP;
     }
@@ -248,7 +268,7 @@ pub(super) fn start_layout(w: i32) -> StartLayout {
                 fr: "Tout",
                 tr: "Tümü",
                 tw: "全部",
-                ko: "모두"
+                ko: "모두", uk: "Усі"
             ),
             top: y,
             bottom: y + START_HEADER_H,
@@ -274,11 +294,14 @@ pub(super) fn start_layout(w: i32) -> StartLayout {
     } else if query_empty {
         let apps = lock_apps();
         let open_folder = lock_open_group().clone();
+        let indent = folder_indent();
         let mut last_bucket: Option<String> = None;
         for (idx, &ai) in f.iter().enumerate().skip(recent_count) {
+            let mut left = 12;
             if let Some(app) = apps.get(ai) {
-                let is_folder_child = !app.is_group && !open_folder.is_empty() && group_of(&app.path_str) == Some(open_folder.as_str());
-                if !is_folder_child {
+                if is_open_folder_child(app, &open_folder) {
+                    left += indent;
+                } else {
                     let bucket = letter_bucket(&app.name);
                     if last_bucket.as_deref() != Some(bucket.as_str()) {
                         nodes.push(StartNode::LetterHeader { label: bucket.clone(), top: y, bottom: y + LETTER_H });
@@ -287,7 +310,7 @@ pub(super) fn start_layout(w: i32) -> StartLayout {
                     }
                 }
             }
-            nodes.push(StartNode::AppRow { idx, left: 12, top: y, right: w - 12, bottom: y + LIST_H, tile: false });
+            nodes.push(StartNode::AppRow { idx, left, top: y, right: w - 12, bottom: y + LIST_H, tile: false });
             y += LIST_H;
         }
     } else {
@@ -297,7 +320,7 @@ pub(super) fn start_layout(w: i32) -> StartLayout {
         }
     }
 
-    StartLayout { nodes, filtered: f, content_h: y, pin_count, recent_count, app_count, all_grid: grid_all }
+    StartLayout { nodes, filtered: f, content_h: y, pin_count, recent_count, horizontal_recent, app_count, all_grid: grid_all }
 }
 
 pub(super) fn start_node_rect(left: i32, top: i32, right: i32, bottom: i32, scroll_y: i32) -> RECT {
@@ -320,6 +343,12 @@ pub(super) fn pin_tile_rect(w: i32, idx: usize) -> Option<RECT> {
 }
 
 pub(super) fn clamp_start_scroll(w: i32) {
+    if style() == i18n::style::Style::Win7 {
+        let (_, total) = win7_rows();
+        SCROLL_Y.set(SCROLL_Y.get().clamp(0, win7_max_scroll()));
+        SEL.set(SEL.get().min(total.saturating_sub(1)));
+        return;
+    }
     let layout = start_layout(w);
     let max_y = max_scroll_y(layout.content_h);
     SCROLL_Y.set(SCROLL_Y.get().clamp(0, max_y));
@@ -328,6 +357,37 @@ pub(super) fn clamp_start_scroll(w: i32) {
 }
 
 pub(super) fn move_start_sel(w: i32, wp: usize) -> bool {
+    // Win7: single-column linear list — Down/Up/Left/Right all move by one row.
+    if style() == i18n::style::Style::Win7 {
+        let (_, total) = win7_rows();
+        if total == 0 {
+            return false;
+        }
+        let cur = SEL.get().min(total - 1);
+        let down = wp == VK_DOWN as usize || wp == VK_RIGHT as usize;
+        let up = wp == VK_UP as usize || wp == VK_LEFT as usize;
+        if !down && !up {
+            return false;
+        }
+        let next = if down { (cur + 1).min(total - 1) } else { cur.saturating_sub(1) };
+        SEL.set(next);
+        // Scroll to keep the selected row in view (logical px; the list ends at the real panel height).
+        let (_, h) = size(Kind::Start);
+        let avail = win7::rows_avail(h);
+        let row_top = win7::TOP_MARGIN + next as i32 * win7::ROW_H;
+        let row_bottom = row_top + win7::ROW_H;
+        let sy = SCROLL_Y.get();
+        let vp_top = win7::TOP_MARGIN + sy;
+        let vp_bottom = vp_top + avail;
+        let mut next_sy = sy;
+        if row_top < vp_top {
+            next_sy = (row_top - win7::TOP_MARGIN).max(0);
+        } else if row_bottom > vp_bottom {
+            next_sy = (row_bottom - avail - win7::TOP_MARGIN).max(0);
+        }
+        SCROLL_Y.set(next_sy.clamp(0, win7::max_scroll(h, total)));
+        return true;
+    }
     let layout = start_layout(w);
     let total = layout.pin_count + layout.app_count;
     if total == 0 {
@@ -336,10 +396,14 @@ pub(super) fn move_start_sel(w: i32, wp: usize) -> bool {
     let cur = SEL.get().min(total - 1);
     let in_pin = cur < layout.pin_count;
     let is_lr = wp == VK_LEFT as usize || wp == VK_RIGHT as usize;
-    if is_lr && !in_pin && !layout.all_grid {
+    let in_recent = !in_pin && cur - layout.pin_count < layout.recent_count;
+    let horizontal_keys = in_pin || if in_recent { layout.horizontal_recent } else { layout.all_grid };
+    if is_lr && !horizontal_keys {
         return false;
     }
-    let next = if layout.recent_count > 0 && !is_lr {
+    let next = if in_recent && is_lr {
+        recent_horizontal(cur, layout.pin_count, layout.recent_count, wp == VK_RIGHT as usize)
+    } else if layout.recent_count > 0 && !is_lr {
         let rects = layout.nodes.iter().filter_map(|n| match *n {
             StartNode::PinTile { idx, left, top, right, .. } => Some((idx, left + right, top)),
             StartNode::AppRow { idx, left, top, right, .. } => Some((layout.pin_count + idx, left + right, top)),
@@ -421,6 +485,37 @@ pub(super) fn move_start_sel(w: i32, wp: usize) -> bool {
 }
 
 pub(super) unsafe fn activate_start_sel(w: i32) -> bool {
+    // Win7: sel is a row index (0..N in the left-column linear list).
+    if style() == i18n::style::Style::Win7 {
+        let (pin_n, total) = win7_rows();
+        if total == 0 {
+            return false;
+        }
+        let sel = SEL.get().min(total - 1);
+        if sel < pin_n {
+            // Activate pinned item: open its app or group.
+            let item = lock_pins().items.get(sel).cloned();
+            match item {
+                Some(crate::start_pins::StartItem::App(path)) => {
+                    launch_path(&path);
+                    return true;
+                }
+                Some(crate::start_pins::StartItem::Group { .. }) => {
+                    // Enter on a group row opens the group card, as in the other styles; Start stays open.
+                    open_pin_group_at(sel, win7::left_row(sel, SCROLL_Y.get()));
+                    return false;
+                }
+                _ => { return false; }
+            }
+        } else {
+            // Launch from filtered list.
+            let ai = sel - pin_n;
+            if launch(ai) {
+                return true;
+            }
+            return false;
+        }
+    }
     let query_empty = QUERY.with_borrow(|q| q.is_empty());
     let pin_count = visible_pin_count(query_empty);
     let sel = SEL.get();
@@ -456,12 +551,18 @@ pub(super) unsafe fn activate_pin_item(w: i32, idx: usize) -> bool {
         }
         Some(crate::start_pins::StartItem::Group { .. }) => {
             let from = pin_tile_rect(w, idx).unwrap_or_else(|| r(w / 2 - 44, list_y(), w / 2 + 44, list_y() + PIN_H));
-            OPEN_PIN_GROUP.set(Some(OpenPinGroup { idx, from, t0: std::time::Instant::now(), scroll_row: 0, sel: 0 }));
-            cancel_group_rename(FH.get());
+            open_pin_group_at(idx, from);
             false
         }
         None => false,
     }
+}
+
+/// Opens the Pinned Group card for pin `idx`, growing from `from` (the clicked tile or row). Shared by every style
+/// that can open a group card, including Win7, where the card grows out of the group's left-column row.
+pub(super) unsafe fn open_pin_group_at(idx: usize, from: RECT) {
+    OPEN_PIN_GROUP.set(Some(OpenPinGroup { idx, from, t0: std::time::Instant::now(), scroll_row: 0, sel: 0 }));
+    cancel_group_rename(FH.get());
 }
 
 pub(super) fn pt_in_rect(rc: RECT, x: i32, y: i32) -> bool {
@@ -1265,5 +1366,30 @@ pub(super) unsafe fn finish_pin_drag(hw: HWND, d: PinDrag, x: i32, y: i32) {
     }
     if FLY.get().is_some() {
         InvalidateRect(hw, null(), 0);
+    }
+}
+
+#[cfg(test)]
+mod recent_tiles_tests {
+    use super::*;
+
+    #[test]
+    fn six_columns_fill_one_row_without_overflow_at_normal_and_narrow_widths() {
+        for w in [560, 320, 185, 80] {
+            let cols = (0..GRID_COLS).map(|i| recent_column(w, i)).collect::<Vec<_>>();
+            assert!(cols.iter().all(|&(left, right)| 0 <= left && left < right && right <= w));
+            assert!(cols.windows(2).all(|a| a[0].1 == a[1].0));
+            assert_eq!(cols[0].0, w - cols[GRID_COLS - 1].1);
+        }
+        const { assert!(RECENT_H < 2 * LIST_H) };
+    }
+
+    #[test]
+    fn horizontal_recent_navigation_stays_in_the_row_after_pins() {
+        assert_eq!(recent_horizontal(3, 3, 2, false), 3);
+        assert_eq!(recent_horizontal(3, 3, 2, true), 4);
+        assert_eq!(recent_horizontal(4, 3, 2, true), 4);
+        assert_eq!(recent_horizontal(4, 3, 2, false), 3);
+        assert_eq!(recent_horizontal(0, 0, 1, true), 0);
     }
 }

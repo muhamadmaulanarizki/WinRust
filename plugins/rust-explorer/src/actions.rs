@@ -43,16 +43,16 @@ pub(super) fn properties_many(h: HWND, paths: &[PathBuf]) {
 }
 
 /// "New" as the menus show it.
-pub(super) fn new_label() -> &'static str { t!("Создать", "New", ja: "新規作成", pt: "Novo", zh: "新建", es: "Nuevo", de: "Neu", fr: "Nouveau", tr: "Yeni", tw: "新增", ko: "새로 만들기") }
+pub(super) fn new_label() -> &'static str { t!("Создать", "New", ja: "新規作成", pt: "Novo", zh: "新建", es: "Nuevo", de: "Neu", fr: "Nouveau", tr: "Yeni", tw: "新增", ko: "새로 만들기", uk: "Створити") }
 
 /// The menu entry that makes a folder.
-pub(super) fn new_folder_label() -> &'static str { t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾", ko: "새 폴더") }
+pub(super) fn new_folder_label() -> &'static str { t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾", ko: "새 폴더", uk: "Нова тека") }
 
 /// The menu entry that makes a text document.
-pub(super) fn new_text_label() -> &'static str { t!("Новый текстовый файл", "New text file", ja: "新しいテキスト ドキュメント", pt: "Novo arquivo de texto", zh: "新建文本文件", es: "Nuevo archivo de texto", de: "Neue Textdatei", fr: "Nouveau fichier texte", tr: "Yeni metin dosyası", tw: "新增文字檔", ko: "새 텍스트 파일") }
+pub(super) fn new_text_label() -> &'static str { t!("Новый текстовый файл", "New text file", ja: "新しいテキスト ドキュメント", pt: "Novo arquivo de texto", zh: "新建文本文件", es: "Nuevo archivo de texto", de: "Neue Textdatei", fr: "Nouveau fichier texte", tr: "Yeni metin dosyası", tw: "新增文字檔", ko: "새 텍스트 파일", uk: "Новий текстовий файл") }
 
 /// The name a new text document gets on disk.
-pub(super) fn new_text_name() -> &'static str { t!("Новый текстовый документ.txt", "New text document.txt", ja: "新しいテキスト ドキュメント.txt", pt: "Novo documento de texto.txt", zh: "新建文本文档.txt", es: "Nuevo documento de texto.txt", de: "Neues Textdokument.txt", fr: "Nouveau document texte.txt", tr: "Yeni metin belgesi.txt", tw: "新增文字文件.txt", ko: "새 텍스트 문서.txt") }
+pub(super) fn new_text_name() -> &'static str { t!("Новый текстовый документ.txt", "New text document.txt", ja: "新しいテキスト ドキュメント.txt", pt: "Novo documento de texto.txt", zh: "新建文本文档.txt", es: "Nuevo documento de texto.txt", de: "Neues Textdokument.txt", fr: "Nouveau document texte.txt", tr: "Yeni metin belgesi.txt", tw: "新增文字文件.txt", ko: "새 텍스트 문서.txt", uk: "Новий текстовий документ.txt") }
 
 /// True when the current view can get new items: a real folder (not This PC, an archive, a phone or the Recycle Bin) and not search results.
 pub(super) fn can_create(dir: &Path) -> bool {
@@ -66,16 +66,20 @@ pub(super) fn new_entry_name(base: &str, folder: bool, n: u32) -> String {
     format!("{stem} ({n}){ext}")
 }
 
-fn creation_error(dir: &Path, name: &str, e: &std::io::Error) -> String {
-    tf!("Не удалось создать «{}» в папке {}: {}", "Couldn't create \"{}\" in {}: {}", ja: "{} を {} に作成できませんでした: {}", pt: "Não foi possível criar \"{}\" em {}: {}", zh: "无法创建“{}”（{}）：{}", es: "No se pudo crear \"{}\" en {}: {}", de: "\"{}\" konnte in {} nicht erstellt werden: {}", fr: "Impossible de créer « {} » dans {} : {}", tr: "\"{}\" {} klasöründe oluşturulamadı: {}", tw: "無法建立「{}」（{}）：{}", ko: "{}을(를) {}에 만들 수 없습니다: {}", name, dir.display(), e)
+pub(super) fn creation_error(dir: &Path, name: &str, e: &std::io::Error) -> String {
+    tf!("Не удалось создать «{}» в папке {}: {}", "Couldn't create \"{}\" in {}: {}", ja: "{} を {} に作成できませんでした: {}", pt: "Não foi possível criar \"{}\" em {}: {}", zh: "无法创建“{}”（{}）：{}", es: "No se pudo crear \"{}\" en {}: {}", de: "\"{}\" konnte in {} nicht erstellt werden: {}", fr: "Impossible de créer « {} » dans {} : {}", tr: "\"{}\" {} klasöründe oluşturulamadı: {}", tw: "無法建立「{}」（{}）：{}", ko: "{}을(를) {}에 만들 수 없습니다: {}", uk: "Не вдалося створити «{}» у теці {}: {}", name, dir.display(), e)
 }
 
 /// New folder / new empty file with a free name ("New folder", "New folder (2)", ...); returns the name it got.
 /// An existing item is never opened or truncated: folders are made with mkdir, files with CREATE_NEW, and a name taken
 /// since the last try is simply the next number. Failures come back as a text for the user, never as a silent None.
 pub(super) fn new_entry(dir: &PathBuf, base: &str, folder: bool) -> Result<String, String> {
+    new_entry_with(dir, base, folder, |_| Ok(()))
+}
+
+pub(super) fn new_entry_with(dir: &PathBuf, base: &str, folder: bool, mut fill: impl FnMut(&mut fs::File) -> std::io::Result<()>) -> Result<String, String> {
     if zipx::split_zip(dir).is_some() {
-        return Err(t!("Эта папка находится внутри архива: здесь нельзя создавать файлы и папки", "This folder is inside an archive: new items cannot be created here", ja: "このフォルダーはアーカイブ内にあります: ここでは新しい項目を作成できません", pt: "Esta pasta está dentro de um arquivo: não é possível criar novos itens aqui", zh: "此文件夹位于压缩文件内：无法在此创建新项目", es: "Esta carpeta está dentro de un archivo: no se pueden crear elementos nuevos aquí", de: "Dieser Ordner liegt in einem Archiv: Hier können keine neuen Elemente erstellt werden", fr: "Ce dossier se trouve dans une archive : impossible d’y créer de nouveaux éléments", tr: "Bu klasör bir arşivin içinde: burada yeni öğe oluşturulamaz", tw: "此資料夾位於壓縮檔內：無法在此建立新項目", ko: "이 폴더는 압축 파일 안에 있어 새 항목을 만들 수 없습니다").to_string());
+        return Err(t!("Эта папка находится внутри архива: здесь нельзя создавать файлы и папки", "This folder is inside an archive: new items cannot be created here", ja: "このフォルダーはアーカイブ内にあります: ここでは新しい項目を作成できません", pt: "Esta pasta está dentro de um arquivo: não é possível criar novos itens aqui", zh: "此文件夹位于压缩文件内：无法在此创建新项目", es: "Esta carpeta está dentro de un archivo: no se pueden crear elementos nuevos aquí", de: "Dieser Ordner liegt in einem Archiv: Hier können keine neuen Elemente erstellt werden", fr: "Ce dossier se trouve dans une archive : impossible d’y créer de nouveaux éléments", tr: "Bu klasör bir arşivin içinde: burada yeni öğe oluşturulamaz", tw: "此資料夾位於壓縮檔內：無法在此建立新項目", ko: "이 폴더는 압축 파일 안에 있어 새 항목을 만들 수 없습니다", uk: "Ця тека всередині архіву: тут не можна створювати файли й теки").to_string());
     }
     let mut last = (new_entry_name(base, folder, 1), None);
     for n in 1..=9999u32 {
@@ -84,7 +88,17 @@ pub(super) fn new_entry(dir: &PathBuf, base: &str, folder: bool) -> Result<Strin
         let made = if folder {
             fs::create_dir(&path)
         } else {
-            fs::OpenOptions::new().write(true).create_new(true).open(&path).map(drop)
+            match fs::File::create_new(&path) {
+                Ok(mut file) => {
+                    if let Err(e) = fill(&mut file) {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(creation_error(dir, &name, &e));
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
         };
         match made {
             Ok(()) => {
@@ -198,10 +212,11 @@ pub(super) fn finish_move(h: HWND) {
 }
 
 /// Pastes that arrived while a job was running: one job at a time (see `paste`).
-struct Queued { paths: Vec<PathBuf>, dir: PathBuf, cut: bool }
+struct Queued { paths: Vec<PathBuf>, dir: PathBuf, cut: Option<u32> }
 
 thread_local! {
     static QUEUED: RefCell<Vec<Queued>> = const { RefCell::new(Vec::new()) };
+    static CUT_PENDING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Our own copier can take `paths` into `dir` directly: no name clash other than the items themselves, and writable.
@@ -216,6 +231,8 @@ pub(super) fn paste(h: HWND, dir: &PathBuf) {
     if zipx::split_zip(dir).is_some() { return; } // an archive is read-only here
     let clipboard = clipboard_sequence();
     if MOVING.with_borrow(|m| m.as_ref().is_some_and(|job| job.clipboard == clipboard)) { return; }
+    // this cut is already on its way (the clipboard keeps it until it has arrived)
+    if clipboard != 0 && CUT_PENDING.get() == clipboard && (jobs::busy() || QUEUED.with_borrow(|q| !q.is_empty())) { return; }
     // shortcut: "cut" on a phone pastes as a copy, the originals stay
     let Some((paths, cut)) = sh::clip_get() else {
         match sh::paste_items(h, dir) {
@@ -235,16 +252,44 @@ pub(super) fn paste(h: HWND, dir: &PathBuf) {
     // A copy into the folder the file is already in is not a clash: our copier makes "name (2)" instead of the shell's
     // "source and destination names are the same" box.
     let fast = direct_copy(&paths, dir, cut);
+    let seq = cut.then_some(clipboard);
     if fast && !jobs::busy() {
-        jobs::copy(h as isize, paths, dir.clone(), cut);
+        if jobs::copy(h as isize, paths, dir.clone(), seq) { CUT_PENDING.set(seq.unwrap_or(0)); }
     } else if fast {
         // One job runs at a time: hold this paste until the running one finishes. Falling through to the shell would
         // start a second copy of the same folder onto itself — "the destination folder is the same as the source folder".
-        QUEUED.with_borrow_mut(|q| q.push(Queued { paths, dir: dir.clone(), cut }));
-    } else {
-        shell_paste(h, cut, &paths, dir);
+        QUEUED.with_borrow_mut(|q| q.push(Queued { paths, dir: dir.clone(), cut: seq }));
+        CUT_PENDING.set(seq.unwrap_or(0));
+    } else if shell_paste(h, cut, &paths, dir) && clear_cut(cut, clipboard, clipboard_sequence()) {
+        sh::clip_clear();
     }
-    if cut { sh::clip_clear(); }
+}
+
+/// "Paste shortcut", as in Explorer: a `.lnk` in `dir` for each file or folder on the clipboard ("name - Shortcut",
+/// numbered when taken). The clipboard keeps what it holds, also after a cut. Returns the shortcuts made.
+pub(super) fn paste_shortcuts(h: HWND, dir: &PathBuf) -> Vec<PathBuf> {
+    if zipx::split_zip(dir).is_some() { return Vec::new(); } // an archive is read-only here
+    let Some((paths, _)) = sh::clip_get() else { return Vec::new() };
+    let mut made = Vec::new();
+    for p in &paths {
+        match sh::create_shortcut(p, dir) {
+            Ok(lnk) => made.push(lnk),
+            Err(e) => {
+                warn(h, &e); // one box, not one per item: the rest would fail the same way (a read-only folder)
+                break;
+            }
+        }
+    }
+    made
+}
+
+pub(super) fn paste_shortcut_label() -> &'static str {
+    t!("Вставить ярлык", "Paste shortcut", ja: "ショートカットの貼り付け", pt: "Colar atalho", zh: "粘贴快捷方式", cs: "Vložit zástupce", es: "Pegar acceso directo", de: "Verknüpfung einfügen", fr: "Coller le raccourci", tr: "Kısayol yapıştır", tw: "貼上捷徑", ko: "바로 가기 붙여넣기", uk: "Вставити ярлик")
+}
+
+/// A job moved everything that was cut: the clipboard is emptied, unless something else was copied meanwhile.
+pub(super) fn cut_arrived(clipboard: u32) {
+    if clear_cut(true, clipboard, clipboard_sequence()) { sh::clip_clear(); }
 }
 
 /// Starts pastes held while another job was running (see `paste`); called when a job finishes.
@@ -252,10 +297,12 @@ pub(super) fn drain_queued(h: HWND) {
     if jobs::busy() { return; }
     while let Some(Queued { paths, dir, cut }) = QUEUED.with_borrow_mut(|q| (!q.is_empty()).then(|| q.remove(0))) {
         // The disk may have changed while it waited (a name appeared, a source went away): judge it again as a fresh paste.
-        if direct_copy(&paths, &dir, cut) {
+        if direct_copy(&paths, &dir, cut.is_some()) {
             if jobs::copy(h as isize, paths, dir, cut) { return; }
         } else {
-            shell_paste(h, cut, &paths, &dir);
+            if shell_paste(h, cut.is_some(), &paths, &dir) {
+                if let Some(seq) = cut { cut_arrived(seq); }
+            }
             if jobs::busy() { return; }
         }
     }
@@ -287,13 +334,34 @@ pub(super) fn materialize(arc: &Path, names: &[String]) -> Result<Vec<PathBuf>, 
     static N: AtomicUsize = AtomicUsize::new(0);
     let root = env::temp_dir().join("WinRust-zip");
     for e in fs::read_dir(&root).into_iter().flatten().flatten() {
-        if e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > std::time::Duration::from_secs(86_400)) {
-            let _ = fs::remove_dir_all(e.path());
+        if e.path().is_dir() && e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > std::time::Duration::from_secs(86_400)) {
+            // a folder somebody has worked in stays: those edits exist nowhere else
+            let marker = e.path().with_extension("done");
+            let since = fs::metadata(&marker).and_then(|m| m.modified())
+                .or_else(|_| e.metadata().and_then(|m| m.created()).map(|t| t + std::time::Duration::from_secs(60)));
+            if since.is_ok_and(|since| !changed_after(&e.path(), since)) {
+                let _ = fs::remove_dir_all(e.path());
+                let _ = fs::remove_file(marker);
+            }
         }
     }
-    let out = root.join(format!("{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
+    // never into a folder an earlier run (same process id) left behind
+    let out = loop {
+        let out = root.join(format!("{}-{}", std::process::id(), N.fetch_add(1, Relaxed)));
+        if !out.exists() { break out; }
+    };
     zipx::extract_some(arc, names, &out)?;
+    let _ = fs::write(out.with_extension("done"), ""); // newer than anything just taken out
     Ok(names.iter().map(|n| out.join(n.rsplit('/').next().unwrap_or(n))).collect())
+}
+
+/// Some file under `dir` was written after `since`.
+fn changed_after(dir: &Path, since: std::time::SystemTime) -> bool {
+    fs::read_dir(dir).into_iter().flatten().flatten().any(|e| match e.metadata() {
+        Ok(m) if m.is_dir() => changed_after(&e.path(), since),
+        Ok(m) => m.modified().is_ok_and(|t| t > since),
+        Err(_) => true,
+    })
 }
 
 /// `paths` as files on disk: unchanged, or taken out of the archive they are in first.
@@ -405,6 +473,18 @@ mod new_entry_tests {
         assert!(d.join(&folder).is_dir());
         fs::write(d.join("New text document (2).txt"), "").unwrap();
         assert_eq!(new_entry(&d, "New text document.txt", false).unwrap(), "New text document (3).txt");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_edited_temp_folder_is_noticed() {
+        let d = temp_dir("edited");
+        fs::create_dir(d.join("sub")).unwrap();
+        fs::write(d.join("sub/a.txt"), "a").unwrap();
+        let now = std::time::SystemTime::now();
+        let hour = std::time::Duration::from_secs(3600);
+        assert!(!changed_after(&d, now + hour));
+        assert!(changed_after(&d, now - hour));
         let _ = fs::remove_dir_all(&d);
     }
 

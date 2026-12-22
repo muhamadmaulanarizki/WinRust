@@ -16,6 +16,7 @@ thread_local! {
 }
 
 /// 0..1 over 260 ms after an icon first appears on the dock: a new window's icon pops in instead of snapping into place.
+/// With Windows' animation effects off it is there at its full size at once.
 unsafe fn appear(key: isize) -> f32 {
     let now = now_ms();
     let t0 = SEEN.with_borrow_mut(|m| {
@@ -24,6 +25,9 @@ unsafe fn appear(key: isize) -> f32 {
         }
         *m.entry(key).or_insert(now)
     });
+    if !winrust_common::motion::enabled() {
+        return 1.0;
+    }
     let t = now.saturating_sub(t0) as f32 / 260.0;
     if t >= 1.0 {
         return 1.0;
@@ -499,9 +503,15 @@ pub(crate) unsafe fn bounce(key: isize, attention: bool) {
 }
 
 /// How high the icon of `key` is in its bounce now (0 = resting). `running`: its window is up, the launch bounce ends
-/// with the hop it is in.
+/// with the hop it is in. With Windows' animation effects off the icon rests, bounce asked for or not.
 unsafe fn hop(key: isize, running: bool, attention: bool) -> f32 {
     const PERIOD: f32 = 420.0;
+    if !winrust_common::motion::enabled() {
+        BOUNCE.with_borrow_mut(|m| {
+            m.remove(&key);
+        });
+        return 0.0;
+    }
     let now = now_ms();
     if attention {
         BOUNCE.with_borrow_mut(|m| {
@@ -546,23 +556,17 @@ fn apply_legacy_mask(px: &mut [u8], mask: &[u8]) {
     }
 }
 
-/// GDI+ bitmap of an icon with its alpha (GdipCreateBitmapFromHICON drops it), cached by handle.
-unsafe fn bitmap_of(ic: HICON) -> *mut GpBitmap {
-    if ic.is_null() {
-        return null_mut();
-    }
-    if let Some(b) = BMPS.with_borrow(|m| m.get(&(ic as isize)).map(|b| b.0)) {
-        return b as *mut GpBitmap;
-    }
+/// Reads `ic` into a GDI+ bitmap and keeps the pixels alive for it. The caller disposes the image.
+unsafe fn load_bitmap(ic: HICON) -> Option<(*mut GpBitmap, Vec<u8>)> {
     let mut ii: ICONINFO = zeroed();
     if GetIconInfo(ic, &mut ii) == 0 {
-        return null_mut();
+        return None;
     }
     let mut bm: BITMAP = zeroed();
     let src = if ii.hbmColor.is_null() { ii.hbmMask } else { ii.hbmColor };
     GetObjectW(src, size_of::<BITMAP>() as i32, &mut bm as *mut _ as _);
     let (w, h) = (bm.bmWidth, if ii.hbmColor.is_null() { bm.bmHeight / 2 } else { bm.bmHeight });
-    let mut out = null_mut();
+    let mut out = None;
     if w > 0 && h > 0 && !ii.hbmColor.is_null() {
         let mut bi: BITMAPINFO = zeroed();
         bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: 0, ..zeroed() };
@@ -578,13 +582,7 @@ unsafe fn bitmap_of(ic: HICON) -> *mut GpBitmap {
         ReleaseDC(null_mut(), dc);
         let mut b: *mut GpBitmap = null_mut();
         if GdipCreateBitmapFromScan0(w, h, w * 4, PIXEL_FORMAT_32BPP_ARGB, px.as_mut_ptr(), &mut b) == 0 && !b.is_null() {
-            BMPS.with_borrow_mut(|m| {
-                if m.len() > 400 {
-                    forget_icons_in(m);
-                }
-                m.insert(ic as isize, (b as usize, px));
-            });
-            out = b;
+            out = Some((b, px));
         }
     }
     if !ii.hbmColor.is_null() {
@@ -594,6 +592,26 @@ unsafe fn bitmap_of(ic: HICON) -> *mut GpBitmap {
         DeleteObject(ii.hbmMask);
     }
     out
+}
+
+/// GDI+ bitmap of an icon with its alpha (GdipCreateBitmapFromHICON drops it), cached by handle.
+unsafe fn bitmap_of(ic: HICON) -> *mut GpBitmap {
+    if ic.is_null() {
+        return null_mut();
+    }
+    if let Some(b) = BMPS.with_borrow(|m| m.get(&(ic as isize)).map(|b| b.0)) {
+        return b as *mut GpBitmap;
+    }
+    let Some((b, px)) = load_bitmap(ic) else {
+        return null_mut();
+    };
+    BMPS.with_borrow_mut(|m| {
+        if m.len() > 400 {
+            forget_icons_in(m);
+        }
+        m.insert(ic as isize, (b as usize, px));
+    });
+    b
 }
 
 unsafe fn forget_icons_in(m: &mut HashMap<isize, (usize, Vec<u8>)>) {
@@ -620,13 +638,14 @@ pub(crate) unsafe fn canvas(dc: HDC) -> *mut GpGraphics {
     g
 }
 
-/// Draws `ic` at (x, y) `s` px wide, smoothly scaled; `dark` 0..1 dims it (pressed). Falls back to DrawIconEx.
-pub(crate) unsafe fn draw_icon(dc: HDC, ic: HICON, x: f32, y: f32, s: f32, dark: f32) {
-    let b = bitmap_of(ic);
-    let g = if b.is_null() { null_mut() } else { canvas(dc) };
+/// Draws bitmap `b` at (x, y) `s` px wide, smoothly scaled; `dark` 0..1 dims it (pressed).
+unsafe fn draw_bitmap(dc: HDC, b: *mut GpBitmap, x: f32, y: f32, s: f32, dark: f32) -> bool {
+    if b.is_null() {
+        return false;
+    }
+    let g = canvas(dc);
     if g.is_null() {
-        DrawIconEx(dc, x as i32, y as i32, ic, s as i32, s as i32, 0, null_mut(), DI_NORMAL);
-        return;
+        return false;
     }
     let (mut bw, mut bh) = (0u32, 0u32);
     windows_sys::Win32::Graphics::GdiPlus::GdipGetImageWidth(b as *mut GpImage, &mut bw);
@@ -652,6 +671,30 @@ pub(crate) unsafe fn draw_icon(dc: HDC, ic: HICON, x: f32, y: f32, s: f32, dark:
         GdipDisposeImageAttributes(attrs);
     }
     GdipDeleteGraphics(g);
+    true
+}
+
+/// Draws `ic` at (x, y) `s` px wide, smoothly scaled; `dark` 0..1 dims it (pressed). Falls back to DrawIconEx.
+pub(crate) unsafe fn draw_icon(dc: HDC, ic: HICON, x: f32, y: f32, s: f32, dark: f32) {
+    let b = bitmap_of(ic);
+    if !b.is_null() && draw_bitmap(dc, b, x, y, s, dark) {
+        return;
+    }
+    DrawIconEx(dc, x as i32, y as i32, ic, s as i32, s as i32, 0, null_mut(), DI_NORMAL);
+}
+
+/// Draws `ic` smoothly at `s` px through a bitmap that is not kept in the handle-keyed cache: for icons that apps and
+/// the tray replace and destroy (their handles may be reused). False when GDI+ could not read or draw the icon.
+pub(crate) unsafe fn draw_icon_temp(dc: HDC, ic: HICON, x: f32, y: f32, s: f32) -> bool {
+    if ic.is_null() {
+        return false;
+    }
+    let Some((b, _px)) = load_bitmap(ic) else {
+        return false;
+    };
+    let ok = draw_bitmap(dc, b, x, y, s, 0.0);
+    GdipDisposeImage(b as *mut GpImage);
+    ok
 }
 
 /// A rounded rectangle path (`rad` = corner radius) in `g`.
@@ -839,7 +882,7 @@ pub(crate) unsafe fn real_name(exe: &str, w: HWND, pin_id: &str) -> String {
     match found {
         Some(n) => n,
         None if low.is_empty() || is_host(exe) => String::new(),
-        None if low.ends_with("\\explorer.exe") => t!("Проводник", "File Explorer", ja: "エクスプローラー", pt: "Explorador de Arquivos", zh: "文件资源管理器").into(),
+        None if low.ends_with("\\explorer.exe") => t!("Проводник", "File Explorer", ja: "エクスプローラー", pt: "Explorador de Arquivos", zh: "文件资源管理器", tw: "檔案總管", uk: "Провідник").into(),
         None => app_name(exe),
     }
 }
@@ -861,7 +904,7 @@ unsafe fn button_app(i: usize) -> Option<(String, HWND, String, String)> {
 /// The name label of dock button `i`: the app's name (not a window title, as on a Mac).
 pub(crate) unsafe fn label(i: i32) -> String {
     if i == 0 {
-        return t!("Пуск", "Start", ja: "スタート", pt: "Iniciar", zh: "开始").into();
+        return t!("Пуск", "Start", ja: "スタート", pt: "Iniciar", zh: "开始", tw: "開始", uk: "Пуск").into();
     }
     let Some((exe, w, pin_id, stem)) = button_app(i as usize) else { return String::new() };
     let name = real_name(&exe, w, &pin_id);
@@ -926,7 +969,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         field(dc, r, hv(SEARCH, hot == SEARCH) + press_t(SEARCH), (r.bottom - r.top) / 2);
         magnifier(dc, (r.left + sc(19)) as f32, mid as f32, sc(13) as f32, ink, 0.6);
         SelectObject(dc, f_txt);
-        text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索"), RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, pal().dim, DT_LEFT);
+        text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", tw: "搜尋", uk: "Пошук"), RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, pal().dim, DT_LEFT);
     }
     if n > 1 {
         divider(dc, apps_x0() - divider_room() / 2, h);
@@ -955,10 +998,10 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             let act = b.wins.contains(&fg);
             let tp = press_t(k);
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
-            let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w)));
+            let att = !act && flash_phase() && flashing_in(&b.wins);
             wash(dc, tile(x, l.bw), if act { 0.13 } else { 0.0 } + lit(k, hot == k), sc(9));
             let s = (app_rest * (0.7 + 0.3 * appear(key))).round();
-            let lift = hop(key, !b.wins.is_empty(), att) * sc(4) as f32;
+            let lift = hop(key, !b.wins.is_empty(), att && attention_mode() == attention::Mode::Blink) * sc(4) as f32;
             let ic = match b.pin {
                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
                 None => b.icon,
@@ -1000,8 +1043,12 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             let x = l.apps.0 + tray::tray_slot(k, has_chevron) as i32 * sc(24);
             wash(dc, cell(x, sc(24)), lit(TAPP + i as i32, hot == TAPP + i as i32), sc(8));
             if !ti.icon.is_null() {
-                let size = icon_sc(16);
-                DrawIconEx(dc, x + (sc(24) - size) / 2, mid - size / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                let size = sc(tray::tray_px());
+                let (dx, dy) = (x + (sc(24) - size) / 2, mid - size / 2);
+                if !draw_icon_temp(dc, ti.icon, dx as f32, dy as f32, size as f32) {
+                    DrawIconEx(dc, dx, dy, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                }
+                tray_attention(dc, ix, dx, dy, size);
             }
         }
     });
@@ -1038,7 +1085,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             windows_sys::Win32::Graphics::GdiPlus::GdipDrawPath(g, pen, o);
             GdipDeletePen(pen);
             GdipDeletePath(o);
-            let col = if ac { GOOD } else if pct <= 15 { BAD } else { ink };
+            let col = battery_color(pct, ac, SAVER.load(Relaxed), ink);
             let fw = ((bw - sc(4)) as f32 * pct as f32 / 100.0).max(sc(2) as f32);
             let f = round_path(x as f32 + sc(2) as f32, by as f32 + sc(2) as f32, fw, (bh - sc(4)) as f32, sc(1) as f32 + 0.5);
             let mut br: *mut GpSolidFill = null_mut();

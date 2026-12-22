@@ -1,5 +1,5 @@
 // WinRust installer (plugin-launcher.exe): a small dark Win32 window and a command line that install / remove the plugins.
-// The plugin exes are embedded (payload.txt, build.rs); payload\ next to this exe wins over them. Needs admin (see app.manifest).
+// The plugin exes are embedded (payload.txt, build.rs); a cargo target\release build reads payload\ two levels up in the repository. Needs admin (see app.manifest).
 //   main.rs     the plugin table (PLUGINS) and shared state
 //   install/    what each plugin changes in the system and how it is undone
 //   cli.rs      the command line;  ui.rs  the window
@@ -10,10 +10,12 @@ extern crate winrust_common;
 use winrust_common as i18n;
 mod cli;
 mod install;
+mod notify_ui;
 mod selection;
 mod task;
 mod ui;
 mod update;
+mod updater_ui;
 use {cli::*, install::*, selection::*, ui::*, update::*};
 use std::{
     cell::Cell,
@@ -235,9 +237,14 @@ const PLUGINS: &[Plugin] = &[
 static BUSY: AtomicBool = AtomicBool::new(false);
 static JOB: AtomicUsize = AtomicUsize::new(usize::MAX); // what BUSY is working on: plugin index, or PLUGINS.len() = rollback
 static INSTALLED: [AtomicBool; PLUGINS.len()] = [const { AtomicBool::new(false) }; PLUGINS.len()];
+/// Installed components whose files differ from the copies this installer carries: the Update page offers only these (#1411).
+static STALE: [AtomicBool; PLUGINS.len()] = [const { AtomicBool::new(false) }; PLUGINS.len()];
 fn refresh() {
-    for (p, f) in PLUGINS.iter().zip(&INSTALLED) {
-        f.store((p.installed)(), Relaxed);
+    let mut check = update::StaleCheck::new();
+    for ((p, f), stale) in PLUGINS.iter().zip(&INSTALLED).zip(&STALE) {
+        let on = (p.installed)();
+        f.store(on, Relaxed);
+        stale.store(on && p.actions.is_some() && p.bulk && check.is_stale(p.name), Relaxed);
     }
 }
 // Initialized when the window opens. Refreshing installed state preserves the user's checkbox choices.
@@ -248,6 +255,25 @@ thread_local! { static HOVER: Cell<Option<usize>> = const { Cell::new(None) }; }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--apply-uri") {
+        let raw = args.get(1).map(String::as_str).unwrap_or("");
+        if let Some(ver) = notify_ui::parse_apply_uri(raw) {
+            notify_ui::launch_update(&ver);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--notify") {
+        let ver = args.get(1).map(String::as_str).unwrap_or("latest");
+        let force = cfg!(debug_assertions) && args.iter().any(|a| a == "--force");
+        notify_ui::show(ver, force);
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--updater") {
+        let demo = cfg!(debug_assertions) && args.iter().any(|a| a == "--demo-update");
+        let apply = args.iter().position(|a| a == "--apply").and_then(|i| args.get(i + 1)).cloned();
+        updater_ui::run(demo, apply);
+        return;
+    }
     if !args.is_empty() {
         std::process::exit(cli(&args));
     }

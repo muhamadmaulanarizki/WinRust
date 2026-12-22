@@ -7,7 +7,7 @@ powershell -ExecutionPolicy Bypass -File scripts\check.ps1            # clippy (
 powershell -ExecutionPolicy Bypass -File scripts\check.ps1 -p topbar  # one workspace package
 ```
 
-It covers the workspace, `plugins/rust-search` and `plugins/chrome-rs`. If `payload\` has no exes it builds the plugins first, because
+It covers the workspace and `plugins/rust-search`. If `payload\` has no exes it builds the plugins first, because
 the installer embeds them (`build.rs`) and does not compile with an empty payload.
 
 `vendor/rust-glass` is a separate project: run `cargo test` inside it if you change it.
@@ -25,7 +25,7 @@ Every workspace exe lands in `target\release`. Close a running `plugin-launcher.
 
 ## Tests
 
-- `cargo test --workspace` for the workspace, `cargo test` inside `plugins\rust-search` and `plugins\chrome-rs`.
+- `cargo test --workspace` for the workspace, `cargo test` inside `plugins\rust-search`.
 - Plain `cargo test` at the root runs only the installer's extra test targets (see `docs/agents/gotchas.md`).
 - Put logic that needs no Windows call in small pure modules with tests (examples: `plugins/topbar/src/pinmatch.rs`, `fit.rs`).
 - Tests expect Russian texts: use `lang!()` / `en!()`.
@@ -59,5 +59,5 @@ the person presses Yes. Do not bypass UAC or change its settings. Afterwards:
 1. A crate in `plugins/` and a line in `members` of the root `Cargo.toml`.
 2. A line in `payload.txt`.
 3. A file in `src/install/` with the install and uninstall pair; save old values in the journal before changing anything.
-4. An entry in `PLUGINS` (`src/main.rs`) and in `targets()` (`src/update/mod.rs`).
+4. An entry in `PLUGINS` (`src/main.rs`), plus `targets()` and (if `bulk: true`) `plugin_files()` in `src/update/mod.rs`.
 5. Texts through `t!`/`tf!`; mention the plugin in the READMEs.

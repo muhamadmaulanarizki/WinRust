@@ -18,9 +18,9 @@ pub fn off() -> u32 { mix(pal().dim, pal().bg, 0.45) }
 
 pub const CHROME_H: i32 = 88;
 pub const STATUS_H: i32 = 26;
-const LIST_MARGIN: i32 = 14; // before Name and after Size, inside the scrollbar
+const LIST_MARGIN: i32 = 32; // before Name and after Size, inside the scrollbar
 
-pub const WM_UI: u32 = WM_APP + 4; // chrome -> window: wp = action (see Hit), lp = tab index
+use crate::wm::WM_UI;
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
 
 // what the pointer is over / what a click does
@@ -97,6 +97,9 @@ fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
     }).collect()
 }
 
+#[derive(Clone, Copy)]
+struct TabDrag { from: usize, x0: i32, y0: i32, x: i32, moved: bool, slot: usize, outside: bool, target: HWND }
+
 thread_local! {
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
     static HV: RefCell<HashMap<i32, (f32, u64)>> = RefCell::new(HashMap::new()); // eased hover per element: (0..1, last update)
@@ -106,7 +109,10 @@ thread_local! {
     static BRUSH: Cell<isize> = const { Cell::new(0) }; // address box background
     static TIPWND: Cell<isize> = const { Cell::new(0) }; // the toolbar tooltip popup
     static TIPTEXT: RefCell<String> = const { RefCell::new(String::new()) };
+    static TIPSIZE: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // size of the tooltip popup's last text
     static NEW_W: Cell<i32> = const { Cell::new(0) }; // width of the New button at this DPI and font
+    static TABDRAG: Cell<Option<TabDrag>> = const { Cell::new(None) }; // a tab pressed on the bar: dragging reorders it, dragging out opens a window
+    static REMOTE_HOVER: Cell<Option<usize>> = const { Cell::new(None) }; // slot shown while a tab dragged from another explorer window is over this one
 
 }
 
@@ -140,10 +146,14 @@ pub(crate) fn mix(a: u32, b: u32, t: f32) -> u32 {
     ch(0) | ch(8) << 8 | ch(16) << 16
 }
 
-/// Eased 0..1 hover value of one element; keeps the painter running while it moves.
+/// Eased 0..1 hover value of one element; keeps the painter running while it moves. With Windows' animation effects
+/// off it is simply the target value (no frames scheduled).
 fn hv(key: i32, on: bool) -> f32 {
-    let t = now();
     let target = if on { 1.0 } else { 0.0 };
+    if !winrust_common::motion::enabled() {
+        return target;
+    }
+    let t = now();
     let v = HV.with_borrow_mut(|m| {
         let e = m.entry(key).or_insert((0.0, t));
         let dt = t.saturating_sub(e.1).min(50) as f32;
@@ -155,8 +165,11 @@ fn hv(key: i32, on: bool) -> f32 {
     ease(v)
 }
 
-/// 1.0 right after a click, easing to 0 over 320 ms.
+/// 1.0 right after a click, easing to 0 over 320 ms. No flash when Windows' animation effects are off.
 fn press_t(key: i32) -> f32 {
+    if !winrust_common::motion::enabled() {
+        return 0.0;
+    }
     let (k, t0) = PRESS.get();
     let t = now().saturating_sub(t0) as f32 / 320.0;
     if k != key || t >= 1.0 { return 0.0; }
@@ -485,8 +498,7 @@ pub unsafe fn begin_rename(list: HWND, edit: HWND, item: usize, is_dir: bool, na
     let (drives, thumbs) = ST.with(|c| c.try_borrow().map_or((false, true), |s| (this_pc(&s.dir) && !searching(), s.thumbs)));
     if thumbs && !drives {
         // the thumbnail view hands the list a shortened label: once the list has filled the box, put the full display name back
-        let full = Box::into_raw(Box::new((w(&crate::shown_name(name, false)), stem_utf16_len(name, is_dir))));
-        PostMessageW(edit, WM_LABEL_FULL, 0, full as isize);
+        let _ = crate::wm::LABEL_FULL.post(edit as isize, (w(&crate::shown_name(name, false)), stem_utf16_len(name, is_dir)));
         return;
     }
     PostMessageW(edit, EM_SETSEL, 0, stem_utf16_len(name, is_dir) as isize);
@@ -541,8 +553,8 @@ pub(crate) fn friendly_date(ft: u64) -> String {
     let now = (now.dwHighDateTime as u64) << 32 | now.dwLowDateTime as u64;
     let (today, yest) = (date_text(now), date_text(now.saturating_sub(864_000_000_000))); // 24 h in 100 ns ticks
     match s.get(..10) {
-        Some(d) if s.len() >= 16 && today.get(..10) == Some(d) => tf!("Сегодня, {}", "Today, {}", ja: "今日 {}", pt: "Hoje, {}", zh: "今天 {}", es: "Hoy, {}", de: "Heute, {}", fr: "Aujourd’hui, {}", tr: "Bugün, {}", tw: "今天 {}", &s[11..]),
-        Some(d) if s.len() >= 16 && yest.get(..10) == Some(d) => tf!("Вчера, {}", "Yesterday, {}", ja: "昨日 {}", pt: "Ontem, {}", zh: "昨天 {}", es: "Ayer, {}", de: "Gestern, {}", fr: "Hier, {}", tr: "Dün, {}", tw: "昨天 {}", &s[11..]),
+        Some(d) if s.len() >= 16 && today.get(..10) == Some(d) => tf!("Сегодня, {}", "Today, {}", ja: "今日 {}", pt: "Hoje, {}", zh: "今天 {}", es: "Hoy, {}", de: "Heute, {}", fr: "Aujourd’hui, {}", tr: "Bugün, {}", tw: "今天 {}", uk: "Сьогодні, {}", &s[11..]),
+        Some(d) if s.len() >= 16 && yest.get(..10) == Some(d) => tf!("Вчера, {}", "Yesterday, {}", ja: "昨日 {}", pt: "Ontem, {}", zh: "昨天 {}", es: "Ayer, {}", de: "Gestern, {}", fr: "Hier, {}", tr: "Dün, {}", tw: "昨天 {}", uk: "Учора, {}", &s[11..]),
         _ => s,
     }
 }
@@ -554,6 +566,11 @@ fn items_text(k: usize) -> String {
             (1, x) if x != 11 => format!("{k} объект"),
             (2..=4, x) if !(12..=14).contains(&x) => format!("{k} объекта"),
             _ => format!("{k} объектов"),
+        },
+        Lang::Uk => match (k % 10, k % 100) {
+            (1, x) if x != 11 => format!("{k} об'єкт"),
+            (2..=4, x) if !(12..=14).contains(&x) => format!("{k} об'єкти"),
+            _ => format!("{k} об'єктів"),
         },
         Lang::Ja => format!("{k} 個の項目"),
         Lang::Pt => format!("{k} ite{}", if k == 1 { "m" } else { "ns" }),
@@ -643,12 +660,12 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 SelectObject(dc, f_txt);
                 let msg = if SEARCHING.with_borrow(|s| s.is_some()) {
                     if crate::finding::search_live() {
-                        t!("Поиск…", "Searching…", ja: "検索中…", pt: "Procurando…", zh: "正在搜索…", es: "Buscando…", de: "Suche…", fr: "Recherche en cours…", tr: "Aranıyor…", tw: "搜尋中…", ko: "검색 중…")
+                        t!("Поиск…", "Searching…", ja: "検索中…", pt: "Procurando…", zh: "正在搜索…", es: "Buscando…", de: "Suche…", fr: "Recherche en cours…", tr: "Aranıyor…", tw: "搜尋中…", ko: "검색 중…", uk: "Пошук…")
                     } else {
-                        t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다")
+                        t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다", uk: "Нічого не знайдено")
                     }
                 } else {
-                    t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空", es: "Esta carpeta está vacía", de: "Dieser Ordner ist leer", fr: "Ce dossier est vide", tr: "Bu klasör boş", tw: "此資料夾是空的", ko: "이 폴더는 비어 있습니다")
+                    t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空", es: "Esta carpeta está vacía", de: "Dieser Ordner ist leer", fr: "Ce dossier est vide", tr: "Bu klasör boş", tw: "此資料夾是空的", ko: "이 폴더는 비어 있습니다", uk: "Ця тека порожня")
                 };
                 text(dc, msg, rc(0, mid + sc(14), cr.right, mid + sc(40)), pal().dim, DT_CENTER);
                 SelectObject(dc, of);
@@ -670,8 +687,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             });
             let Some((name, is_dir, time, size, mut icon, hdr, grp, fetch)) = row else { return CDRF_DODEFAULT as isize };
             if let Some((dir, fname, fdir)) = fetch {
-                icon = icon_of(&dir.join(&fname), fdir);
-                store_row_icon(&dir, i, &fname, fdir, icon);
+                icon = icon_soon(GetParent(list), &dir, i, &fname, fdir);
             }
             let clip = if hdr || !clipcue::any() { clipcue::NONE } else { clipcue::state(&ST.with_borrow(|st| st.dir.join(&name))) };
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
@@ -715,7 +731,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             SetBkMode(dc, TRANSPARENT as i32);
             let of = SelectObject(dc, f_name as HFONT);
             let p = Path::new(&name);
-            let hit_of_search = p.is_absolute(); // search hits are absolute paths: show the name, and where it lies in the type column
+            let hit_of_search = p.is_absolute(); // search hits are absolute paths: the name column shows only the file name
             let shown = if drives { drive_text(&name, 0) } else {
                 let raw = if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
                 crate::shown_name(&raw, false)
@@ -733,7 +749,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let dim = if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
             let details = if drives { drive_text(&name, 1) } else { friendly_date(time) };
             text(dc, &details, rc(x[1] + sc(10), pill.top, x[2] - sc(8), pill.bottom), dim, DT_LEFT);
-            let kind = if drives { drive_text(&name, 2) } else if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
+            let kind = if drives { drive_text(&name, 2) } else { type_text(&name, is_dir) };
             text(dc, &kind, rc(x[2] + sc(10), pill.top, x[3] - sc(8), pill.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
             if drives || size != SIZE_UNKNOWN { // folders show their size once the background walk has found it
                 let capacity = if drives { drive_text(&name, 3) } else { size_text(size) };
@@ -746,8 +762,8 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     }
 }
 
-/// The grouped view's pictures are padded by a DPI-scaled amount, so its image list follows the DPI. Resizing drops
-/// every picture: the rows are marked to be asked for again.
+/// The grouped view's pictures are padded by a DPI-scaled amount, so its image list follows the DPI. A new list
+/// replaces the old one: the rows are marked to be asked for again.
 unsafe fn resize_group_images() {
     let (himl, glist) = ST.with_borrow(|s| (s.ghiml, s.glist));
     let (mut cx, mut cy) = (0, 0);
@@ -827,7 +843,8 @@ unsafe fn icon_heading_bands(list: HWND) -> Vec<(usize, RECT, bool)> {
     }
     if header_h <= 0 { header_h = sc(26); }
     HDR_H.set(header_h);
-    heading_rows(found, columns_right(cr.right), cr.bottom, sc(ROW_H))
+    // small icons have no blank strip above their first row, as the pictures do: the heading keeps to its own band
+    heading_rows(found, columns_right(cr.right), cr.bottom, if viewmode::small() { header_h } else { sc(ROW_H) })
 }
 
 /// Builds the heading rows from the groups' boxes: `found` holds (bucket, group top, folded, band bottom) in any order.
@@ -861,11 +878,11 @@ unsafe fn draw_group_heading(dc: HDC, area: RECT, title: &str, folded: bool, hot
     let x0 = area.left + sc(14);
     let glyph = font(11, 400, winrust_common::style::icon_face()) as HFONT;
     let ofg = SelectObject(dc, glyph);
-    text(dc, if folded { "\u{E76C}" } else { "\u{E70D}" }, rc(x0, area.top + sc(7), x0 + sc(18), area.bottom), pal().dim, DT_LEFT);
+    text(dc, if folded { "\u{E76C}" } else { "\u{E70D}" }, rc(x0, area.top + sc(7).min((area.bottom - area.top - sc(23)).max(0)), x0 + sc(18), area.bottom), pal().dim, DT_LEFT);
     SelectObject(dc, ofg);
     DeleteObject(glyph);
     let of = SelectObject(dc, list_fonts().0 as HFONT);
-    text(dc, title, rc(x0 + sc(20), area.top + sc(8), area.right, area.bottom), pal().accent, DT_LEFT);
+    text(dc, title, rc(x0 + sc(20), area.top + sc(8).min((area.bottom - area.top - sc(22)).max(0)), area.right, area.bottom), pal().accent, DT_LEFT);
     SelectObject(dc, of);
     fill(dc, rc(area.left + sc(16), area.bottom - 1, area.right - sc(16), area.bottom), pal().line, 0);
 }
@@ -1131,10 +1148,10 @@ pub unsafe fn folder_size_fits(list: HWND, size: u64) {
 
 /// This PC shows free and total space where a folder shows date and size.
 pub fn drive_columns(list: HWND, drives: bool) {
-    let date = t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期");
-    let free = t!("Свободно", "Free space", ja: "空き領域", pt: "Espaço livre", zh: "可用空间");
-    let size = t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기");
-    let cap = t!("Ёмкость", "Capacity", ja: "容量", pt: "Capacidade", zh: "容量");
+    let date = t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期", uk: "Дата змінення");
+    let free = t!("Свободно", "Free space", ja: "空き領域", pt: "Espaço livre", zh: "可用空间", tw: "可用空間", uk: "Вільно");
+    let size = t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기", uk: "Розмір");
+    let cap = t!("Ёмкость", "Capacity", ja: "容量", pt: "Capacidade", zh: "容量", tw: "容量", uk: "Місткість");
     for (i, txt) in [(1, if drives { free } else { date }), (3, if drives { cap } else { size })] {
         let mut text = w(txt);
         let col = LVCOLUMNW { mask: LVCF_TEXT, pszText: text.as_mut_ptr(), ..Default::default() };
@@ -1333,7 +1350,7 @@ unsafe fn move_margin_drag(h: HWND, pt: POINT) {
     let (n, hdrs) = ST.with(|c| c.try_borrow().map_or((0, vec![]), |s| (s.rows.len(), s.rows.iter().map(|r| r.hdr).collect::<Vec<_>>())));
     let mut wanted = vec![false; n];
     if n > 0 && grid_view(h) {
-        let sp = SendMessageW(h, LVM_GETITEMSPACING, 0, 0) as u32;
+        let sp = SendMessageW(h, LVM_GETITEMSPACING, viewmode::small() as usize, 0) as u32;
         let (cx, cy) = ((sp & 0xFFFF) as i32, ((sp >> 16) & 0xFFFF) as i32);
         let mut r0 = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
         if cx > 0 && cy > 0 && SendMessageW(h, LVM_GETITEMRECT, 0, &mut r0 as *mut _ as isize) != 0 {
@@ -1493,10 +1510,12 @@ unsafe fn redraw_row(list: HWND, i: isize) {
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
 /// custom draw to its parent, the list, so the hook sits on the list.
 unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if m == WM_PAINT && viewmode::small() { crate::listing::small_columns(h); } // a new size reset them some messages ago
     if matches!(m, LVM_SETITEMCOUNT | WM_NCHITTEST) && ST.with(|c| c.try_borrow().is_ok_and(|s| s.main_list == h || s.glist == h)) {
         if m == LVM_SETITEMCOUNT && marquee_active(h) { finish_margin_drag(h, true, None); }
         let result = DefSubclassProc(h, m, wp, lp);
         if m == LVM_SETITEMCOUNT {
+            crate::listing::small_columns(h); // a new row count resets them
             if SendMessageW(h, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize { fit_browser_columns(h); } // the new row count may have added or removed the scrollbar
         } else if result == HTCLIENT as isize {
             // Margins do not belong to a row: they pass through to the window, which starts the margin drag or opens
@@ -1543,6 +1562,25 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                 if m == WM_LBUTTONDOWN { SetFocus(h); toggle_icon_group(h, b); }
                 return 0; // the second press of a double click must not fold it back
             }
+        }
+        // touch double-taps in margins/gaps can still reach SysListView32; ignore if outside every card (#1292)
+        if m == WM_LBUTTONDBLCLK {
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            let pt = POINT { x, y };
+            let grouped = ST.with(|c| c.try_borrow().is_ok_and(|st| st.grouped_icons && st.glist == h));
+            let miss = if custom_rows(h) {
+                !point_on_row(h, cr, pt)
+            } else if grid_view(h) {
+                !point_on_grid(h, cr, pt)
+            } else if grouped {
+                let mut ht: LVHITTESTINFO = std::mem::zeroed();
+                ht.pt = pt;
+                SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize) < 0
+            } else {
+                false
+            };
+            if miss { return 0; }
         }
     }
     if m == WM_MOUSEMOVE {
@@ -1685,6 +1723,73 @@ pub unsafe fn tab_at(chrome: HWND, x: i32, y: i32) -> Option<usize> {
     layout(r.right, n).tabs.iter().position(|t| inside(t, x, y))
 }
 
+/// The gap between the tabs (0..=len) nearest to client x: where a dragged tab lands.
+fn tab_gap(tabs: &[RECT], x: i32) -> usize {
+    tabs.iter().position(|t| x < (t.left + t.right) / 2).unwrap_or(tabs.len())
+}
+
+/// The other explorer window under the screen point `sp` (None: empty desktop, another app, or this same window).
+unsafe fn other_explorer_at(sp: POINT, own: HWND) -> HWND {
+    let hit = WindowFromPoint(sp);
+    if hit.is_null() { return ptr::null_mut(); }
+    let root = GetAncestor(hit, GA_ROOT);
+    if root.is_null() || root == own { return ptr::null_mut(); }
+    let mut cls = [0u16; 32];
+    let n = GetClassNameW(root, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+    if String::from_utf16_lossy(&cls[..n.min(cls.len())]) == "RustExplorer" { root } else { ptr::null_mut() }
+}
+
+/// Tells another explorer window that a dragged tab is over it at screen point `sp`; Some(slot) = it accepted the drop.
+unsafe fn send_tab_hover(target: HWND, sp: POINT) -> Option<usize> {
+    if target.is_null() { return None; }
+    let mut res = 0usize;
+    let ok = SendMessageTimeoutW(target, WM_TAB_DRAG, sp.x as isize as usize, sp.y as isize, SMTO_ABORTIFHUNG, 500, &mut res) != 0 && res > 0;
+    ok.then(|| res - 1)
+}
+
+unsafe fn send_tab_leave(target: HWND) {
+    if target.is_null() { return; }
+    let mut res = 0usize;
+    let _ = SendMessageTimeoutW(target, WM_TAB_DRAG_LEAVE, 0, 0, SMTO_ABORTIFHUNG, 300, &mut res);
+}
+
+/// Hands `dir` to the other window `target`, to become its tab at `slot`; true when it took it.
+unsafe fn send_tab_move(target: HWND, slot: usize, dir: &Path) -> bool {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    let text = format!("{slot}\0{}", dir.to_string_lossy());
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let c = COPYDATASTRUCT { dwData: TAB_MOVE_MAGIC, cbData: (wide.len() * 2) as u32, lpData: wide.as_ptr() as *mut _ };
+    let mut res = 0usize;
+    SendMessageTimeoutW(target, WM_COPYDATA, 0, &c as *const _ as isize, SMTO_ABORTIFHUNG, 3000, &mut res) != 0 && res == 1
+}
+
+/// Hover of a dragged tab from another explorer window: marks the gap in this window's tab bar (or the end when over the
+/// list). Returns the insert slot, or None when the point is outside this window.
+pub unsafe fn remote_tab_drag(h: HWND, sx: i32, sy: i32) -> Option<usize> {
+    let (chrome, n) = ST.with_borrow(|st| (st.tab, st.tabs.len()));
+    if chrome.is_null() { return None; }
+    let mut wr: RECT = std::mem::zeroed();
+    GetWindowRect(h, &mut wr);
+    if sx < wr.left || sx >= wr.right || sy < wr.top || sy >= wr.bottom {
+        clear_remote_tab_drag(h);
+        return None;
+    }
+    let mut p = POINT { x: sx, y: sy };
+    ScreenToClient(chrome, &mut p);
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(chrome, &mut cr);
+    let slot = if p.y >= 0 && p.y < sc(40) { tab_gap(&layout(cr.right, n).tabs, p.x) } else { n };
+    if REMOTE_HOVER.replace(Some(slot)) != Some(slot) { InvalidateRect(chrome, ptr::null(), 0); }
+    Some(slot)
+}
+
+pub unsafe fn clear_remote_tab_drag(_h: HWND) {
+    if REMOTE_HOVER.replace(None).is_some() {
+        let chrome = ST.with_borrow(|st| st.tab);
+        if !chrome.is_null() { InvalidateRect(chrome, ptr::null(), 0); }
+    }
+}
+
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
     for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
     for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
@@ -1708,6 +1813,19 @@ pub fn new_menu_anchor() -> Option<POINT> {
         GetClientRect(chrome, &mut cr);
         let l = layout(cr.right, n);
         (l.new.right > l.new.left).then(|| POINT { x: wr.left + l.new.left, y: wr.bottom + sc(2) })
+    }
+}
+
+/// Where the View button's menu opens.
+pub fn view_menu_anchor() -> Option<POINT> {
+    let (chrome, n) = ST.with_borrow(|st| (st.tab, st.tabs.len()));
+    if chrome.is_null() { return None; }
+    unsafe {
+        let (mut wr, mut cr): (RECT, RECT) = (std::mem::zeroed(), std::mem::zeroed());
+        GetWindowRect(chrome, &mut wr);
+        GetClientRect(chrome, &mut cr);
+        let v = layout(cr.right, n).view;
+        (v.right > v.left).then(|| POINT { x: wr.left + v.left, y: wr.bottom + sc(2) })
     }
 }
 
@@ -1813,11 +1931,15 @@ unsafe fn paint_chrome(hwnd: HWND) {
     let of = SelectObject(dc, f_txt);
 
     // tabs
+    let drag = TABDRAG.get().filter(|d| d.moved);
     for (i, t) in l.tabs.iter().enumerate() {
         let on = i == active;
         let (th, ta) = (hv(TAB + i as i32, hot == TAB + i as i32 || hot == CLOSE + i as i32), hv(1000 + i as i32, on));
         let p = press_t(TAB + i as i32);
-        fill(dc, *t, mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.35 * p), sc(8));
+        let base = mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.35 * p);
+        let (picked, pulled) = drag.map_or((false, false), |d| (d.from == i, d.from == i && d.outside && (l.tabs.len() > 1 || !d.target.is_null())));
+        // the dragged tab is dimmed in its old place (or lit while it is being pulled out into a new window)
+        fill(dc, *t, if pulled { mix(base, pal().accent, 0.45) } else if picked { mix(base, pal().bg, 0.55) } else { base }, sc(8));
         if ta > 0.01 { fill(dc, rc(t.left + (t.right - t.left) / 2 - sc(12), t.bottom - sc(3), t.left + (t.right - t.left) / 2 + sc(12), t.bottom), mix(pal().active, pal().accent, ta), sc(3)); }
         SelectObject(dc, f_txt);
         text(dc, &labels[i], rc(t.left + sc(14), t.top, t.right - sc(if labels.len() > 1 { 30 } else { 10 }), t.bottom), mix(pal().dim, pal().text, ta.max(th)), DT_LEFT);
@@ -1828,13 +1950,38 @@ unsafe fn paint_chrome(hwnd: HWND) {
             text(dc, "\u{E711}", c, mix(pal().dim, pal().text, if hot == CLOSE + i as i32 { 1.0 } else { 0.4 }), DT_CENTER);
         }
     }
+    // where a dragged tab would land: the halo in that gap (also while a tab from another explorer is over this window),
+    // and a ghost of a locally dragged tab following the pointer
+    let local = drag.filter(|d| !d.outside && l.tabs.len() > 1);
+    if let Some(slot) = local.map(|d| d.slot).or(REMOTE_HOVER.get()) {
+        let n = l.tabs.len();
+        let gx = if slot == 0 {
+            l.tabs.first().map_or(sc(12), |t| t.left - sc(2))
+        } else if slot >= n {
+            l.tabs.last().map_or(sc(12), |t| t.right + sc(2))
+        } else {
+            l.tabs[slot].left - sc(2)
+        };
+        fill(dc, rc(gx - sc(5), sc(12), gx + sc(5), sc(32)), mix(pal().bg, pal().accent, 0.28), sc(5));
+    }
+    if let Some(d) = local {
+        if let Some(from_t) = l.tabs.get(d.from) {
+            let gw = (from_t.right - from_t.left).clamp(sc(76), sc(180));
+            let gl = (d.x - gw / 2).clamp(sc(8), (cr.right - sc(8) - gw).max(sc(8)));
+            let g = rc(gl, sc(11), gl + gw, sc(33));
+            fill(dc, g, pal().accent, sc(8));
+            fill(dc, rc(g.left + 1, g.top + 1, g.right - 1, g.bottom - 1), mix(pal().active, pal().accent, 0.10), sc(7));
+            SelectObject(dc, f_txt);
+            text(dc, &labels[d.from], rc(g.left + sc(10), g.top, g.right - sc(10), g.bottom), pal().text, DT_LEFT);
+        }
+    }
     glow(dc, PLUS, l.plus, pal().bg, pal().hover, sc(6), hot == PLUS);
     SelectObject(dc, f_small);
     text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
 
     // toolbar buttons
     SelectObject(dc, f_glyph);
-    for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", true), (RELOAD, l.reload, "\u{E72C}", true), (SEARCH, l.search, "\u{E721}", true), (VIEW, l.view, if thumbs { "\u{E8FD}" } else { "\u{E80A}" }, true), (MORE, l.more, "\u{E712}", true)] {
+    for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", true), (RELOAD, l.reload, "\u{E72C}", true), (SEARCH, l.search, "\u{E721}", true), (VIEW, l.view, if thumbs { "\u{E80A}" } else { "\u{E8FD}" }, true), (MORE, l.more, "\u{E712}", true)] {
         if enabled { glow(dc, k, r, pal().bg, pal().hover, sc(8), hot == k); }
         text(dc, g, r, if enabled { pal().text } else { off() }, DT_CENTER);
     }
@@ -1993,7 +2140,7 @@ pub unsafe fn paint_status(h: HWND) {
         })
     });
     if let Some((n, sel, bytes, drives)) = snap {
-        let selected = |s: usize| tf!("выбрано: {}", "{} selected", ja: "{} 個選択", pt: "{} selecionado(s)", zh: "已选择 {} 项", es: "{} seleccionados", de: "{} ausgewählt", fr: "{} élément(s) sélectionné(s)", tr: "{} seçili", tw: "已選取 {} 個項目", s);
+        let selected = |s: usize| tf!("выбрано: {}", "{} selected", ja: "{} 個選択", pt: "{} selecionado(s)", zh: "已选择 {} 项", es: "{} seleccionados", de: "{} ausgewählt", fr: "{} élément(s) sélectionné(s)", tr: "{} seçili", tw: "已選取 {} 個項目", uk: "вибрано: {}", s);
         let left = match (sel, bytes) {
             (0, _) => items_text(n),
             (s, 0) => format!("{}  \u{00B7}  {}", items_text(n), selected(s)),
@@ -2001,10 +2148,10 @@ pub unsafe fn paint_status(h: HWND) {
         };
         let left = crate::jobs::status_text().unwrap_or(left); // a copy, packing or unpacking in progress
         let by = [
-            t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"),
-            t!("Дата", "Date", ja: "日付", pt: "Data", zh: "日期", es: "Fecha", de: "Datum", tr: "Tarih", tw: "日期", ko: "날짜"),
-            t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형"),
-            t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기"),
+            t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름", uk: "Ім'я"),
+            t!("Дата", "Date", ja: "日付", pt: "Data", zh: "日期", es: "Fecha", de: "Datum", tr: "Tarih", tw: "日期", ko: "날짜", uk: "Дата"),
+            t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型", es: "Tipo", de: "Typ", tr: "Tür", tw: "類型", ko: "유형", uk: "Тип"),
+            t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기", uk: "Розмір"),
         ][SORT_COL.load(Relaxed).min(3)];
         let right = format!("{by} {}", if SORT_ASC.load(Relaxed) { "\u{2191}" } else { "\u{2193}" });
         let f = font(12, 400, ui_face()) as HFONT;
@@ -2036,27 +2183,23 @@ const TIP_GAP: i32 = 6;
 /// Tooltip text of a toolbar element ("" = none), so every button says what it does.
 fn tip_text(k: i32) -> &'static str {
     match k {
-        BACK => t!("Назад", "Back", ja: "戻る", pt: "Voltar", zh: "后退", es: "Atrás", de: "Zurück", fr: "Précédent", tr: "Geri", tw: "上一頁"),
-        FWD => t!("Вперёд", "Forward", ja: "進む", pt: "Avançar", zh: "前进", es: "Adelante", de: "Vorwärts", fr: "Suivant", tr: "İleri", tw: "下一頁"),
-        UP => t!("Вверх", "Up", ja: "上へ", pt: "Acima", zh: "向上一级", es: "Subir", de: "Nach oben", fr: "Monter", tr: "Yukarı", tw: "上一層"),
-        RELOAD => t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理"),
+        BACK => t!("Назад", "Back", ja: "戻る", pt: "Voltar", zh: "后退", es: "Atrás", de: "Zurück", fr: "Précédent", tr: "Geri", tw: "上一頁", uk: "Назад"),
+        FWD => t!("Вперёд", "Forward", ja: "進む", pt: "Avançar", zh: "前进", es: "Adelante", de: "Vorwärts", fr: "Suivant", tr: "İleri", tw: "下一頁", uk: "Уперед"),
+        UP => t!("Вверх", "Up", ja: "上へ", pt: "Acima", zh: "向上一级", es: "Subir", de: "Nach oben", fr: "Monter", tr: "Yukarı", tw: "上一層", uk: "Угору"),
+        RELOAD => t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理", uk: "Оновити"),
         NEW => new_label(),
-        SEARCH => t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", de: "Suchen", fr: "Rechercher", tr: "Ara", tw: "搜尋"),
-        VIEW => if ST.with(|c| c.try_borrow().is_ok_and(|s| s.thumbs)) {
-            t!("Подробнее", "Details", ja: "詳細", pt: "Detalhes", zh: "详细信息", es: "Detalles", de: "Details", fr: "Détails", tr: "Ayrıntılar", tw: "詳細資料")
-        } else {
-            t!("Крупные значки", "Large icons", ja: "大きいアイコン", pt: "Ícones grandes", zh: "大图标", es: "Íconos grandes", de: "Große Symbole", fr: "Grandes icônes", tr: "Büyük simgeler", tw: "大圖示")
-        },
-        MORE => t!("Меню папки", "Folder menu", ja: "フォルダー メニュー", pt: "Menu da pasta", zh: "文件夹菜单", es: "Menú de carpeta", de: "Ordner-Menü", fr: "Menu du dossier", tr: "Klasör menüsü", tw: "資料夾功能表"),
-        SCOPE => t!("Область поиска (нажмите для смены)", "Search scope (click to switch)", ja: "検索範囲（クリックして切替）", pt: "Escopo da pesquisa (clique para alternar)", zh: "搜索范围（点击切换）", es: "Ámbito de búsqueda (clic para cambiar)", de: "Suchbereich (Klick zum Wechseln)", fr: "Portée de recherche (cliquer pour changer)", tr: "Arama kapsamı (değiştirmek için tıkla)", tw: "搜尋範圍（點擊切換）", ko: "검색 범위 (클릭하여 전환)"),
-        SIDE => t!("Панель сведений", "Details pane", ja: "詳細ウィンドウ", pt: "Painel de detalhes", zh: "详细信息窗格", es: "Panel de detalles", de: "Detailbereich", fr: "Volet Détails", tr: "Ayrıntılar bölmesi", tw: "詳細資料窗格", ko: "세부 정보 창"),
-        PLUS => t!("Новая вкладка", "New tab", ja: "新しいタブ", pt: "Nova guia", zh: "新建标签页", es: "Nueva pestaña", de: "Neuer Tab", fr: "Nouvel onglet", tr: "Yeni sekme", tw: "新增分頁"),
+        SEARCH => t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", es: "Buscar", de: "Suchen", fr: "Rechercher", tr: "Ara", tw: "搜尋", uk: "Пошук"),
+        VIEW => viewmode::title(),
+        MORE => t!("Меню папки", "Folder menu", ja: "フォルダー メニュー", pt: "Menu da pasta", zh: "文件夹菜单", es: "Menú de carpeta", de: "Ordner-Menü", fr: "Menu du dossier", tr: "Klasör menüsü", tw: "資料夾功能表", uk: "Меню теки"),
+        SCOPE => t!("Область поиска (нажмите для смены)", "Search scope (click to switch)", ja: "検索範囲（クリックして切替）", pt: "Escopo da pesquisa (clique para alternar)", zh: "搜索范围（点击切换）", es: "Ámbito de búsqueda (clic para cambiar)", de: "Suchbereich (Klick zum Wechseln)", fr: "Portée de recherche (cliquer pour changer)", tr: "Arama kapsamı (değiştirmek için tıkla)", tw: "搜尋範圍（點擊切換）", ko: "검색 범위 (클릭하여 전환)", uk: "Область пошуку (натисніть для зміни)"),
+        SIDE => t!("Панель сведений", "Details pane", ja: "詳細ウィンドウ", pt: "Painel de detalhes", zh: "详细信息窗格", es: "Panel de detalles", de: "Detailbereich", fr: "Volet Détails", tr: "Ayrıntılar bölmesi", tw: "詳細資料窗格", ko: "세부 정보 창", uk: "Панель відомостей"),
+        PLUS => t!("Новая вкладка", "New tab", ja: "新しいタブ", pt: "Nova guia", zh: "新建标签页", es: "Nueva pestaña", de: "Neuer Tab", fr: "Nouvel onglet", tr: "Yeni sekme", tw: "新增分頁", uk: "Нова вкладка"),
         k if (CMD..CMD + 5).contains(&k) => [
-            t!("Вырезать", "Cut", ja: "切り取り", pt: "Recortar", zh: "剪切", es: "Cortar", de: "Ausschneiden", fr: "Couper"),
-            t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copiar", de: "Kopieren", fr: "Copier", tr: "Kopyala", tw: "複製"),
-            t!("Вставить", "Paste", ja: "貼り付け", pt: "Colar", zh: "粘贴", es: "Pegar", de: "Einfügen", fr: "Coller", tr: "Yapıştır", tw: "貼上"),
-            t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기"),
-            t!("Удалить", "Delete", ja: "削除", pt: "Excluir", zh: "删除", es: "Eliminar", de: "Löschen", fr: "Supprimer", tr: "Sil", tw: "刪除"),
+            t!("Вырезать", "Cut", ja: "切り取り", pt: "Recortar", zh: "剪切", es: "Cortar", de: "Ausschneiden", fr: "Couper", tw: "剪下", uk: "Вирізати"),
+            t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copiar", de: "Kopieren", fr: "Copier", tr: "Kopyala", tw: "複製", uk: "Копіювати"),
+            t!("Вставить", "Paste", ja: "貼り付け", pt: "Colar", zh: "粘贴", es: "Pegar", de: "Einfügen", fr: "Coller", tr: "Yapıştır", tw: "貼上", uk: "Вставити"),
+            t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기", uk: "Перейменувати"),
+            t!("Удалить", "Delete", ja: "削除", pt: "Excluir", zh: "删除", es: "Eliminar", de: "Löschen", fr: "Supprimer", tr: "Sil", tw: "刪除", uk: "Видалити"),
         ][(k - CMD) as usize],
         _ => "",
     }
@@ -2153,6 +2296,49 @@ unsafe fn show_tip(hwnd: HWND, k: i32) {
     InvalidateRect(tw, ptr::null(), 1);
 }
 
+/// Floating hint that follows the pointer while a dragged tab is outside the tab bar.
+unsafe fn show_drag_hint(hwnd: HWND, x: i32, y: i32, text: &str) {
+    let mut tw = TIPWND.get() as HWND;
+    if tw.is_null() {
+        let inst = GetModuleHandleW(ptr::null());
+        let class = w("RxTip");
+        let wc = WNDCLASSW { lpfnWndProc: Some(tip_proc), hInstance: inst, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        RegisterClassW(&wc);
+        tw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, class.as_ptr(), ptr::null(), WS_POPUP, 0, 0, 1, 1, GetAncestor(hwnd, GA_ROOT), ptr::null_mut(), inst, ptr::null());
+        TIPWND.set(tw as isize);
+    }
+    if tw.is_null() { return; }
+    let fresh = TIPTEXT.with_borrow(|s| s.as_str() != text);
+    if fresh {
+        let dc = GetDC(tw);
+        let f = font(12, 400, ui_face()) as HFONT;
+        let of = SelectObject(dc, f);
+        let mut tr = rc(0, 0, 0, 0);
+        DrawTextW(dc, w(text).as_ptr(), -1, &mut tr, DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE);
+        SelectObject(dc, of);
+        DeleteObject(f);
+        ReleaseDC(tw, dc);
+        let (t_w, t_h) = (tr.right + sc(20), tr.bottom + sc(10));
+        TIPSIZE.set((t_w, t_h));
+        TIPTEXT.replace(text.to_owned());
+        SetWindowRgn(tw, CreateRoundRectRgn(0, 0, t_w + 1, t_h + 1, sc(8), sc(8)), 1);
+        InvalidateRect(tw, ptr::null(), 1);
+    }
+    let (t_w, t_h) = TIPSIZE.get();
+    let mut pt = POINT { x, y };
+    ClientToScreen(hwnd, &mut pt);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let area = if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+        mi.rcWork
+    } else {
+        rc(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    };
+    let px = (pt.x + sc(16)).clamp(area.left, (area.right - t_w).max(area.left));
+    let py = if pt.y + sc(18) + t_h <= area.bottom { pt.y + sc(18) } else { (pt.y - t_h - sc(12)).max(area.top) };
+    SetWindowPos(tw, HWND_TOPMOST, px, py, t_w, t_h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
 /// Hides the toolbar tooltip now (the window went inactive while the pointer still rested on a button).
 pub unsafe fn dismiss_tip() {
     let tab = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.tab));
@@ -2175,6 +2361,42 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
         WM_TIMER if wp == TIP_TIMER => { KillTimer(h, TIP_TIMER); show_tip(h, HOT.get()); }
         WM_MOUSEMOVE => {
+            if let Some(mut d) = TABDRAG.get() {
+                if !d.moved && (x - d.x0).abs().max((y - d.y0).abs()) > sc(6) { d.moved = true; }
+                if d.moved {
+                    let l = layout_now();
+                    let mut cr: RECT = std::mem::zeroed();
+                    GetClientRect(h, &mut cr);
+                    d.x = x;
+                    d.slot = tab_gap(&l.tabs, x);
+                    d.outside = x < 0 || x >= cr.right || y < 0 || y >= sc(40);
+                    // over another explorer window? then that window shows the gap and takes the tab on release
+                    let mut sp = POINT { x, y };
+                    ClientToScreen(h, &mut sp);
+                    let hit = other_explorer_at(sp, GetAncestor(h, GA_ROOT));
+                    if hit != d.target {
+                        send_tab_leave(d.target);
+                        d.target = ptr::null_mut();
+                    }
+                    if !hit.is_null() && send_tab_hover(hit, sp).is_some() { d.target = hit; }
+                    TABDRAG.set(Some(d));
+                    if d.outside {
+                        if !d.target.is_null() {
+                            let hint = t!("Отпустите, чтобы перенести в это окно", "Release to move to this window", ja: "離すとこのウィンドウに移動します", pt: "Solte para mover para esta janela", zh: "松开以移动到该窗口", es: "Suelta para mover a esta ventana", de: "Loslassen, um in dieses Fenster zu verschieben", fr: "Relâchez pour déplacer dans cette fenêtre", tr: "Bırakınca bu pencereye taşınır", tw: "放開即可移到此視窗", ko: "놓으면 이 창으로 이동합니다", uk: "Відпустіть, щоб перемістити в це вікно");
+                            show_drag_hint(h, x, y, hint);
+                        } else if l.tabs.len() > 1 {
+                            let hint = t!("Отпустите, чтобы открыть в новом окне", "Release to open in a new window", ja: "離すと新しいウィンドウで開きます", pt: "Solte para abrir em uma nova janela", zh: "松开以在新窗口中打开", es: "Suelta para abrir en una ventana nueva", de: "Loslassen, um in einem neuen Fenster zu öffnen", fr: "Relâchez pour ouvrir dans une nouvelle fenêtre", tr: "Bırakınca yeni bir pencerede açılır", tw: "放開即可在新視窗中開啟", ko: "놓으면 새 창에서 열립니다", uk: "Відпустіть, щоб відкрити в новому вікні");
+                            show_drag_hint(h, x, y, hint);
+                        } else {
+                            hide_tip(h);
+                        }
+                    } else {
+                        hide_tip(h);
+                    }
+                    InvalidateRect(h, ptr::null(), 0);
+                    return 0;
+                }
+            }
             let l = layout_now();
             let k = match hit(&l, x, y) { NONE => crumb_at(x, y).map_or(NONE, |i| CRUMB + i as i32), k => k };
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
@@ -2213,12 +2435,63 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             PRESS.set((k, now()));
             InvalidateRect(h, ptr::null(), 0);
+            // a tab pressed can be dragged along the bar, pulled out into a window of its own, or dropped on another explorer
+            if m == WM_LBUTTONDOWN && (TAB..CLOSE).contains(&k) {
+                let from = (k - TAB) as usize;
+                TABDRAG.set(Some(TabDrag { from, x0: x, y0: y, x, moved: false, slot: from, outside: false, target: ptr::null_mut() }));
+                SetCapture(h);
+            }
             let (act, idx) = match k {
                 k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), NEW => (24, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0), SCOPE => (25, 0), SIDE => (26, 0), PLUS => (3, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),
                 k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize), // middle click on a tab closes it
             };
             PostMessageW(GetParent(h), WM_UI, act, idx);
+        }
+        WM_LBUTTONUP => {
+            if let Some(d) = TABDRAG.take() {
+                if GetCapture() == h { ReleaseCapture(); }
+                HOT.set(NONE);
+                hide_tip(h);
+                InvalidateRect(h, ptr::null(), 0);
+                if !d.moved { return 0; }
+                if !d.target.is_null() {
+                    // dropped on another explorer window: hand the folder over, then drop the tab here (the last tab closes this window)
+                    let mut sp = POINT { x, y };
+                    ClientToScreen(h, &mut sp);
+                    let slot = send_tab_hover(d.target, sp);
+                    let dir = ST.with_borrow(|st| st.tabs.get(d.from).map(|t| t.dir.clone()));
+                    if let (Some(slot), Some(dir)) = (slot, dir) {
+                        if send_tab_move(d.target, slot, &dir) {
+                            PostMessageW(GetParent(h), WM_UI, 29, d.from as isize);
+                            return 0;
+                        }
+                    }
+                    send_tab_leave(d.target);
+                    return 0;
+                }
+                let l = layout_now();
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(h, &mut cr);
+                let outside = x < 0 || x >= cr.right || y < 0 || y >= sc(40);
+                if outside {
+                    // pulled out of the tab bar: the tab opens in a new explorer window
+                    if l.tabs.len() > 1 { PostMessageW(GetParent(h), WM_UI, 28, d.from as isize); }
+                } else {
+                    let to = crate::navigate::tab_drop_index(d.from, tab_gap(&l.tabs, x));
+                    if to != d.from && to < l.tabs.len() { PostMessageW(GetParent(h), WM_UI, 27, (d.from | (to << 16)) as isize); }
+                }
+            }
+            return 0;
+        }
+        // the capture went elsewhere (Alt+Tab, a popup): the drag is called off
+        WM_CAPTURECHANGED => {
+            if let Some(d) = TABDRAG.take() {
+                send_tab_leave(d.target);
+                hide_tip(h);
+                InvalidateRect(h, ptr::null(), 0);
+            }
+            return 0;
         }
         WM_RBUTTONDOWN => return 0, // handled on the release; the painted chrome has no default menu
         WM_RBUTTONUP => {
@@ -2327,7 +2600,11 @@ unsafe fn nav_on_grip(h: HWND, x: i32) -> bool {
     cr.right > 0 && x >= cr.right - sc(NAV_GRIP)
 }
 
-const FIRST_PIN: usize = 2; // after the Quick access heading and Home
+/// The Home row: its menu offers "Show OneDrive in Quick access" while that row is hidden.
+pub const HOME_ROW: usize = 1;
+const FIRST_PIN: usize = HOME_ROW + 1; // after the Quick access heading and Home
+/// The fixed OneDrive row's glyph; pinned rows never use it, so it tells that row apart from a pin of the same folder.
+const ONEDRIVE_GLYPH: &str = "\u{E753}";
 
 fn is_pin(i: usize) -> bool {
     (FIRST_PIN..FIRST_PIN + PIN_COUNT.get()).contains(&i)
@@ -2392,9 +2669,35 @@ pub fn save_pin_place(path: &Path, to: usize) -> std::io::Result<()> {
     KNOWN_FOLDERS.with(|cell| pins::move_to(path, to, cell.get_or_init(pins::known_folders)))
 }
 
+/// The OneDrive folder, when OneDrive is set up for this user.
+pub fn onedrive() -> Option<PathBuf> { env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) }
+
+/// "Hide from Quick access" on the OneDrive row is a marker file, shared by every window and kept across restarts.
+fn onedrive_marker() -> PathBuf {
+    PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"WinRust\quick-access-onedrive-hidden.txt")
+}
+pub fn onedrive_hidden() -> bool { onedrive_marker().exists() }
+
+/// Hides or shows the OneDrive row in this window. The caller broadcasts pins::changed_msg so that other windows follow
+/// (they also check when activated).
+pub fn set_onedrive_hidden(hide: bool) -> std::io::Result<()> {
+    let m = onedrive_marker();
+    if hide {
+        if let Some(d) = m.parent() { std::fs::create_dir_all(d)?; }
+        std::fs::write(&m, "hidden\r\n")?;
+    } else if m.exists() {
+        std::fs::remove_file(&m)?;
+    }
+    nav_refresh();
+    Ok(())
+}
+
 /// Update pins without rescanning the drives and portable devices.
 pub fn nav_refresh_pins() {
     if NAVWND.get() == 0 { return; }
+    // another window hid or showed the OneDrive row: rebuild the pane (only the fixed row counts, not a pin of that folder)
+    let shown = NAV.with_borrow(|nav| nav.iter().any(|x| x.glyph == ONEDRIVE_GLYPH));
+    if shown != (onedrive().is_some() && !onedrive_hidden()) { nav_refresh(); return; }
     let rows = pin_rows();
     let changed = NAV.with_borrow_mut(|nav| {
         let range = FIRST_PIN..FIRST_PIN + PIN_COUNT.get();
@@ -2469,11 +2772,11 @@ fn drive_inventory() -> Vec<Drive> {
             let root = format!("{letter}:\\");
             let path = w(&root);
             let (kind, icon) = match GetDriveTypeW(path.as_ptr()) {
-                2 => (t!("Съёмный диск", "Removable drive", ja: "リムーバブル ドライブ", pt: "Unidade removível", zh: "可移动驱动器"), SIID_DRIVEREMOVE),
-                3 => (t!("Локальный диск", "Local disk", ja: "ローカル ディスク", pt: "Disco local", zh: "本地磁盘", es: "Disco local", de: "Lokaler Datenträger", fr: "Disque local", tr: "Yerel disk", tw: "本機磁碟"), SIID_DRIVEFIXED),
-                4 => (t!("Сетевой диск", "Network drive", ja: "ネットワーク ドライブ", pt: "Unidade de rede", zh: "网络驱动器"), SIID_DRIVENET),
-                5 => (t!("Оптический диск", "Optical drive", ja: "光学ドライブ", pt: "Unidade ótica", zh: "光驱"), SIID_DRIVECD),
-                6 => (t!("RAM-диск", "RAM disk", ja: "RAM ディスク", pt: "Disco RAM", zh: "内存盘"), SIID_DRIVEFIXED),
+                2 => (t!("Съёмный диск", "Removable drive", ja: "リムーバブル ドライブ", pt: "Unidade removível", zh: "可移动驱动器", tw: "卸除式磁碟機", uk: "Знімний диск"), SIID_DRIVEREMOVE),
+                3 => (t!("Локальный диск", "Local disk", ja: "ローカル ディスク", pt: "Disco local", zh: "本地磁盘", es: "Disco local", de: "Lokaler Datenträger", fr: "Disque local", tr: "Yerel disk", tw: "本機磁碟", uk: "Локальний диск"), SIID_DRIVEFIXED),
+                4 => (t!("Сетевой диск", "Network drive", ja: "ネットワーク ドライブ", pt: "Unidade de rede", zh: "网络驱动器", tw: "網路磁碟機", uk: "Мережевий диск"), SIID_DRIVENET),
+                5 => (t!("Оптический диск", "Optical drive", ja: "光学ドライブ", pt: "Unidade ótica", zh: "光驱", tw: "光碟機", uk: "Оптичний дисковод"), SIID_DRIVECD),
+                6 => (t!("RAM-диск", "RAM disk", ja: "RAM ディスク", pt: "Disco RAM", zh: "内存盘", tw: "RAM 磁碟", uk: "RAM-диск"), SIID_DRIVEFIXED),
                 _ => continue,
             };
             // Do not query a network share's metadata: an unavailable share can stall the UI.
@@ -2487,7 +2790,15 @@ fn drive_inventory() -> Vec<Drive> {
                     cap = Some((free, total));
                 }
             }
-            let label = wstr(label.as_ptr());
+            let mut label = wstr(label.as_ptr());
+            if icon == SIID_DRIVENET {
+                // the local redirector's table, not the server: a dead share answers at once (#1109)
+                let (local, mut remote) = (w(&format!("{letter}:")), [0u16; 300]);
+                let mut len = remote.len() as u32;
+                if windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW(local.as_ptr(), remote.as_mut_ptr(), &mut len) == 0 {
+                    label = share_title(&wstr(remote.as_ptr())).unwrap_or_default();
+                }
+            }
             let name = if label.is_empty() { kind } else { &label };
             // The drive's own icon, as Explorer shows it (Windows logo on the system drive, Google Drive, a stick's autorun icon).
             // A network drive keeps the stock icon: asking the shell about a dead share can stall the UI.
@@ -2497,6 +2808,21 @@ fn drive_inventory() -> Vec<Drive> {
         }
     }
     drives
+}
+
+/// `\\server\share` as Explorer names a mapped drive: `share (\\server)`.
+fn share_title(remote: &str) -> Option<String> {
+    let (server, share) = remote.strip_prefix(r"\\")?.trim_end_matches('\\').split_once('\\')?;
+    (!server.is_empty() && !share.is_empty()).then(|| format!(r"{share} (\\{server})"))
+}
+
+#[cfg(test)]
+mod share_title_tests {
+    #[test]
+    fn a_mapped_drive_is_named_like_in_explorer() {
+        assert_eq!(super::share_title(r"\\nas\leo").as_deref(), Some(r"leo (\\nas)"));
+        assert_eq!(super::share_title(r"\\nas"), None);
+    }
 }
 
 /// System image-list index of a drive root's own icon (`root` is a NUL-terminated wide string); -1 = the shell has none.
@@ -2516,7 +2842,7 @@ pub(super) fn stock_icon(id: SHSTOCKICONID) -> i32 {
 fn drive_icon(d: &Drive) -> i32 { d.sys }
 
 /// The system image list's small icons (the same list the file list draws from).
-fn small_icons() -> isize {
+pub(crate) fn small_icons() -> isize {
     thread_local! { static IL: Cell<isize> = const { Cell::new(0) }; }
     if IL.get() == 0 {
         let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
@@ -2550,21 +2876,21 @@ pub fn nav_init(h: HWND) {
     NAVPINHOT.set(false);
     let home = PathBuf::from(env::var_os("USERPROFILE").unwrap_or_default());
     let head = |lbl: &str| NavItem { title: lbl.into(), path: PathBuf::new(), glyph: "", cap: None };
-    let mut v = vec![head(t!("Быстрый доступ", "Quick access", ja: "クイック アクセス", pt: "Acesso rápido", zh: "快速访问", es: "Acceso rápido", de: "Schnellzugriff", fr: "Accès rapide", tr: "Hızlı erişim", tw: "快速存取", ko: "빠른 액세스")), NavItem { title: t!("Главная", "Home", ja: "ホーム", pt: "Início", zh: "主页", es: "Inicio", de: "Start", fr: "Accueil", tr: "Ana sayfa", tw: "首頁", ko: "홈").into(), path: home.clone(), glyph: "\u{E80F}", cap: None }];
+    let mut v = vec![head(t!("Быстрый доступ", "Quick access", ja: "クイック アクセス", pt: "Acesso rápido", zh: "快速访问", es: "Acceso rápido", de: "Schnellzugriff", fr: "Accès rapide", tr: "Hızlı erişim", tw: "快速存取", ko: "빠른 액세스", uk: "Швидкий доступ")), NavItem { title: t!("Главная", "Home", ja: "ホーム", pt: "Início", zh: "主页", es: "Inicio", de: "Start", fr: "Accueil", tr: "Ana sayfa", tw: "首頁", ko: "홈", uk: "Головна").into(), path: home.clone(), glyph: "\u{E80F}", cap: None }];
     let rows = pin_rows();
     let pin_count = rows.len();
     v.extend(rows);
-    if let Some(p) = env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) {
-        v.push(NavItem { title: "OneDrive".into(), path: p, glyph: "\u{E753}", cap: None });
+    if let Some(p) = onedrive().filter(|_| !onedrive_hidden()) {
+        v.push(NavItem { title: "OneDrive".into(), path: p, glyph: ONEDRIVE_GLYPH, cap: None });
     }
-    v.push(NavItem { title: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None });
+    v.push(NavItem { title: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통", uk: "Кошик").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None });
     v.push(NavItem { title: pc_label().into(), path: THIS_PC.into(), glyph: "\u{E7F4}", cap: None });
     let drives = drive_inventory();
     v.extend(drives.iter().map(|d| NavItem {
         title: d.title.clone(), path: PathBuf::from(&d.root), glyph: if d.icon == SIID_DRIVENET { "\u{E8CE}" } else { "\u{EDA2}" }, cap: d.cap,
     }));
     DRIVES.set(drives);
-    v.push(NavItem { title: t!("Подключить сетевой диск…", "Map network drive…", ja: "ネットワーク ドライブの割り当て…", pt: "Mapear unidade de rede…", zh: "映射网络驱动器…", es: "Conectar a unidad de red…", fr: "Connecter un lecteur réseau…", ko: "네트워크 드라이브 연결…").into(), path: PathBuf::from(MAPDRIVE), glyph: "\u{E710}", cap: None });
+    v.push(NavItem { title: t!("Подключить сетевой диск…", "Map network drive…", ja: "ネットワーク ドライブの割り当て…", pt: "Mapear unidade de rede…", zh: "映射网络驱动器…", es: "Conectar a unidad de red…", fr: "Connecter un lecteur réseau…", ko: "네트워크 드라이브 연결…", tw: "連線網路磁碟機…", uk: "Підключити мережевий диск…").into(), path: PathBuf::from(MAPDRIVE), glyph: "\u{E710}", cap: None });
     for d in wsl_distros() {
         v.push(NavItem { path: PathBuf::from(format!(r"\\wsl.localhost\{d}\")), title: d, glyph: "\u{E756}", cap: None });
     }
@@ -2766,7 +3092,7 @@ unsafe fn paint_nav(hwnd: HWND) {
                 fill(dc, rc(bar.left, bar.top, bar.left + fw.max(sc(4)), bar.bottom), if used > 0.9 { winrust_common::style::BAD } else { pal().accent }, sc(4));
                 SelectObject(dc, f_small);
                 let gb = |b: u64| b as f64 / 1_073_741_824.0;
-                text(dc, &tf!("Свободно {} ГБ из {} ГБ", "{} GB free of {} GB", ja: "空き {} GB / {} GB", pt: "{} GB livres de {} GB", zh: "可用 {} GB，共 {} GB", es: "{} GB libres de {} GB", de: "{} GB frei von {} GB", fr: "{} Go libres sur {} Go", tr: "{} GB boş / {} GB", tw: "可用 {} GB，共 {} GB", format!("{:.0}", gb(free)), format!("{:.0}", gb(total))), rc(bar.left, bar.bottom + sc(1), r.right - sc(8), y + hgt - sc(2)), pal().dim, DT_LEFT);
+                text(dc, &tf!("Свободно {} ГБ из {} ГБ", "{} GB free of {} GB", ja: "空き {} GB / {} GB", pt: "{} GB livres de {} GB", zh: "可用 {} GB，共 {} GB", es: "{} GB libres de {} GB", de: "{} GB frei von {} GB", fr: "{} Go libres sur {} Go", tr: "{} GB boş / {} GB", tw: "可用 {} GB，共 {} GB", uk: "Вільно {} ГБ із {} ГБ", format!("{:.0}", gb(free)), format!("{:.0}", gb(total))), rc(bar.left, bar.bottom + sc(1), r.right - sc(8), y + hgt - sc(2)), pal().dim, DT_LEFT);
             }
             if is_pin(i) && gap == Some(i - FIRST_PIN) { gap_line(dc, y); }
             if is_pin(i) && gap == Some(i + 1 - FIRST_PIN) && !is_pin(i + 1) { gap_line(dc, y + hgt); } // below the last pin
@@ -2880,12 +3206,23 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 InvalidateRect(h, ptr::null(), 0);
             }
         }
+        winrust_common::touch::WM_GESTURENOTIFY => {
+            winrust_common::touch::allow_vertical_pan(h);
+            return DefWindowProcW(h, m, wp, lp);
+        }
+        winrust_common::touch::WM_GESTURE => {
+            if let Some(dy) = winrust_common::touch::vertical_pan(h, lp) {
+                if dy != 0 { nav_scroll(h, dy); }
+                return 0;
+            }
+            return DefWindowProcW(h, m, wp, lp);
+        }
         WM_RBUTTONUP => {
             if NAV_DRAG.get().is_none() && !nav_on_grip(h, x) {
                 if let Some((i, path)) = nav_at(y).filter(|(_, p)| p.as_os_str() != MAPDRIVE) {
                     let mut at = POINT { x, y };
                     ClientToScreen(h, &mut at);
-                    crate::nav_menu(GetParent(h), path, (FIRST_PIN..FIRST_PIN + PIN_COUNT.get()).contains(&i), at);
+                    crate::nav_menu(GetParent(h), path, (FIRST_PIN..FIRST_PIN + PIN_COUNT.get()).contains(&i), i, at);
                 }
             }
         }
@@ -3225,7 +3562,7 @@ mod tip_tests {
         assert_eq!(tip_text(RELOAD), "Обновить");
         assert_eq!(tip_text(NEW), "Создать");
         assert_eq!(tip_text(SEARCH), "Поиск");
-        assert_eq!(tip_text(VIEW), "Крупные значки");
+        assert_eq!(tip_text(VIEW), "Просмотр");
         assert_eq!(tip_text(SIDE), "Панель сведений");
         assert_eq!(tip_text(MORE), "Меню папки");
         assert_eq!(tip_text(PLUS), "Новая вкладка");

@@ -57,17 +57,21 @@ fn run_address_cmd(h: HWND, raw: &str, dir: &Path) -> bool {
 /// can wait), virtual/portable/archive folders load directly, bare commands like `cmd` or `code .` run in the current
 /// folder, and everything else loads right away.
 pub(super) fn open_path(h: HWND, p: PathBuf) {
-    if let Some(server) = unc_server(&p) {
+    let request = wm::NETWORK_NAV.bump();
+    let (server, share) = (unc_server(&p), unc_share(&p));
+    if server.is_some() || share.is_some() {
         let hw = h as usize; // HWND is not Send
         std::thread::spawn(move || {
-            let ok = net_list_shares(hw as HWND, &server).is_some();
-            unsafe { PostMessageW(hw as HWND, WM_NET, Box::into_raw(Box::new((p, ok))) as usize, 0) };
-        });
-    } else if unc_share(&p).is_some() && !p.is_dir() {
-        let hw = h as usize; // HWND is not Send
-        std::thread::spawn(move || {
-            let ok = net_connect(hw as HWND, &p);
-            unsafe { PostMessageW(hw as HWND, WM_NET, Box::into_raw(Box::new((p, ok))) as usize, 0) };
+            if !wm::NETWORK_NAV.is_live(request) { return; }
+            let result = match (server, share) {
+                (Some(server), _) => net_list_shares(hw as HWND, &server),
+                (_, Some(share)) if !p.is_dir() => {
+                    if !wm::NETWORK_NAV.is_live(request) { return; } // the share probe may have waited
+                    net_connect(hw as HWND, &p, &share)
+                }
+                _ => Ok(()), // already accessible; no login needed
+            };
+            let _ = wm::NET.post(hw as isize, (request, p, result));
         });
     } else if this_pc(&p) || is_bin(&p) || sh::is_portable(&p) || zipx::split_zip(&p).is_some() || p.is_dir() || !run_address_cmd(h, &p.to_string_lossy(), &cur_dir()) {
         load(h, p);
@@ -84,7 +88,19 @@ pub(super) fn wstr(p: *const u16) -> String {
 
 pub fn cur_dir() -> PathBuf { ST.with_borrow(|st| st.dir.clone()) }
 
+/// Files of these types carry their own icon.
+pub(super) fn own_icon_type(ext: &str) -> bool { matches!(ext, "exe" | "lnk" | "ico" | "url" | "scr") }
+
+/// The icon of a type of file, or of a plain folder: only the name is looked at.
+pub(super) fn general_icon(name: &str, dir: bool) -> i32 {
+    let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    let attr = if dir { 0x10 } else { 0x80 }; // DIRECTORY / NORMAL
+    unsafe { SHGetFileInfoW(w(name).as_ptr(), attr, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES) };
+    fi.iIcon
+}
+
 /// System image-list index. Extension-based (no disk access) except for files that carry their own icon.
+/// Can take long on a slow disk: the file list asks through rowicons.rs.
 pub(super) fn icon_of(p: &PathBuf, dir: bool) -> i32 {
     if is_bin(p) {
         use windows_sys::Win32::UI::Shell::{SHGSI_SYSICONINDEX, SHSTOCKICONINFO, SIID_RECYCLER, SIID_RECYCLERFULL, SHGetStockIconInfo};
@@ -101,12 +117,13 @@ pub(super) fn icon_of(p: &PathBuf, dir: bool) -> i32 {
         let a = unsafe { windows_sys::Win32::Storage::FileSystem::GetFileAttributesW(w(&p.to_string_lossy()).as_ptr()) };
         a != u32::MAX && a & 0x5 != 0 // READONLY | SYSTEM
     };
-    let own = custom || (!dir && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "scr"));
-    let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
-    let attr = if dir { 0x10 } else { 0x80 }; // DIRECTORY / NORMAL
-    let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | if own { 0 } else { SHGFI_USEFILEATTRIBUTES };
-    unsafe { SHGetFileInfoW(w(&p.to_string_lossy()).as_ptr(), attr, &mut fi, size_of::<SHFILEINFOW>() as u32, flags) };
-    fi.iIcon
+    let path = p.to_string_lossy();
+    if custom || (!dir && own_icon_type(&ext)) {
+        let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
+        // it fails for what is not on the disk as a file (an entry of a ZIP): the general icon then
+        if unsafe { SHGetFileInfoW(w(&path).as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON) } != 0 { return fi.iIcon; }
+    }
+    general_icon(&path, dir)
 }
 
 fn apply_row_icon(st: &mut State, dir: &std::path::Path, i: usize, name: &str, is_dir: bool, icon: i32) {
@@ -162,10 +179,19 @@ fn strip_link_ext(name: &str) -> &str {
 /// Display text of a row: shortcuts always hide their `.lnk` / `.url` / `.pif` extension (matching Explorer),
 /// and desktop rows also reduce public-desktop paths to the file name and localize the Recycle Bin.
 pub(super) fn shown_name(name: &str, desktop: bool) -> String {
-    if !desktop { return strip_link_ext(name).to_string(); }
-    if name == BIN { return t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통").to_string(); }
-    let file = std::path::Path::new(name).file_name().map_or_else(|| name.to_string(), |n| n.to_string_lossy().into_owned());
-    strip_link_ext(&file).to_string()
+    display_label(name, desktop, ui::searching())
+}
+
+/// The text of a row: the file name alone on the desktop and for search results (their rows carry whole paths), the
+/// row's own name otherwise.
+fn display_label(name: &str, desktop: bool, search: bool) -> String {
+    if desktop && name == BIN { return t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站", es: "Papelera de reciclaje", de: "Papierkorb", fr: "Corbeille", tr: "Geri Dönüşüm Kutusu", tw: "資源回收筒", ko: "휴지통", uk: "Кошик").to_string(); }
+    let shown = if desktop || search {
+        std::path::Path::new(name).file_name().map_or_else(|| name.to_string(), |n| n.to_string_lossy().into_owned())
+    } else {
+        name.to_string()
+    };
+    strip_link_ext(&shown).to_string()
 }
 
 /// Type-ahead of the virtual list (LVN_ODFINDITEM): the first row at or after `start` whose name begins with `typed`, wrapping
@@ -179,7 +205,7 @@ pub(super) fn find_row(len: usize, start: usize, typed: &str, name_at: impl Fn(u
 
 pub(super) fn this_pc(path: &Path) -> bool { path.as_os_str() == THIS_PC }
 
-pub(super) fn pc_label() -> &'static str { t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑", es: "Este equipo", de: "Dieser PC", fr: "Ce PC", tr: "Bu Bilgisayar", tw: "本機", ko: "내 PC") }
+pub(super) fn pc_label() -> &'static str { t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑", es: "Este equipo", de: "Dieser PC", fr: "Ce PC", tr: "Bu Bilgisayar", tw: "本機", ko: "내 PC", uk: "Цей ПК") }
 
 pub(super) fn address_text(path: &Path) -> String {
     if this_pc(path) { pc_label().into() } else { path.to_string_lossy().into_owned() }
@@ -269,6 +295,7 @@ fn restore_tab_scroll(list: HWND, scroll: TabScroll) {
 }
 
 fn load_tab(h: HWND, i: usize) -> bool {
+    wm::NETWORK_NAV.bump();
     let (dir, scroll) = ST.with_borrow(|st| (st.tabs[i].dir.clone(), st.tabs[i].scroll));
     load(h, dir.clone());
     if cur_dir() != dir { return false; }
@@ -280,6 +307,7 @@ fn load_tab(h: HWND, i: usize) -> bool {
 
 /// Opens a new tab on the current folder.
 pub(super) fn tab_new() {
+    wm::NETWORK_NAV.bump();
     let scroll = tab_scroll();
     let tab = ST.with_borrow_mut(|st| {
         save_tab_scroll(st, scroll);
@@ -294,6 +322,109 @@ pub(super) fn tab_new() {
 pub(super) fn tab_open(dir: PathBuf) {
     let tab = ST.with_borrow_mut(|st| { st.tabs.push(Tab::new(dir)); st.tab });
     tab_text(tab, 0, "", true); // insert: the bar repaints with the new tab, the listing stays
+}
+
+/// Where a dragged tab lands: `slot` is the gap (0..=len) between the tabs before the move.
+pub(super) fn tab_drop_index(from: usize, slot: usize) -> usize {
+    if slot > from { slot - 1 } else { slot }
+}
+
+/// The active tab's index after tab `from` moves to index `to`.
+pub(super) fn moved_active(active: usize, from: usize, to: usize) -> usize {
+    if active == from { to }
+    else if from < active && active <= to { active - 1 }
+    else if to <= active && active < from { active + 1 }
+    else { active }
+}
+
+/// Moves tab `from` to index `to` (a drag on the tab bar): the active tab stays active, the listing is unchanged.
+pub(super) fn tab_move(from: usize, to: usize) {
+    let tab = ST.with_borrow_mut(|st| {
+        if from >= st.tabs.len() || to >= st.tabs.len() || from == to { return None; }
+        let moved = st.tabs.remove(from);
+        st.tabs.insert(to, moved);
+        st.active = moved_active(st.active, from, to);
+        Some(st.tab)
+    });
+    if let Some(tab) = tab { tab_text(tab, 0, "", false); }
+}
+
+/// The payload of a tab moved to another explorer window: `slot\0folder`.
+pub(super) fn parse_tab_move(s: &str) -> Option<(usize, PathBuf)> {
+    let (slot, dir) = s.split_once('\0')?;
+    if dir.is_empty() { return None; }
+    Some((slot.parse().ok()?, PathBuf::from(dir)))
+}
+
+/// Inserts `dir` as a tab at `at` and, when `activate` is set, opens it in that tab.
+pub(super) fn tab_insert(h: HWND, at: usize, dir: PathBuf, activate: bool) {
+    let scroll = tab_scroll();
+    let (tab, at) = ST.with_borrow_mut(|st| {
+        let at = at.min(st.tabs.len());
+        let before = st.active;
+        if activate { save_tab_scroll(st, scroll); }
+        st.tabs.insert(at, Tab::new(dir));
+        st.active = if activate { at } else if at <= before { before + 1 } else { before };
+        (st.tab, at)
+    });
+    if activate {
+        load_tab(h, at);
+    } else {
+        tab_text(tab, 0, "", true);
+    }
+}
+
+/// Removes tab `i` after it was dropped on another explorer window: the listing shows the next tab, or the window
+/// closes when it was the last one.
+pub(super) fn tab_give(h: HWND, i: usize) {
+    let (count, active) = ST.with_borrow(|st| (st.tabs.len(), st.active));
+    if i >= count { return; }
+    if count == 1 {
+        unsafe { SendMessageW(h, WM_CLOSE, 0, 0) };
+        return;
+    }
+    let (tab, was_active) = ST.with_borrow_mut(|st| {
+        st.tabs.remove(i);
+        st.active = if i < active { active - 1 } else { active.min(st.tabs.len() - 1) };
+        (st.tab, i == active)
+    });
+    if was_active {
+        let a = ST.with_borrow(|st| st.active);
+        load_tab(h, a);
+    } else {
+        tab_text(tab, 0, "", false);
+    }
+}
+
+/// Opens `dir` in a window of its own, the way the explorer was started.
+fn new_window(dir: &Path) -> std::io::Result<()> {
+    let exe = env::current_exe()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--new-window");
+    if !dir.as_os_str().is_empty() { cmd.arg(dir); }
+    cmd.spawn().map(|_| ())
+}
+
+/// Takes tab `i` out of the tab bar into a new explorer window (a drag below or outside the tab bar).
+pub(super) fn tab_detach(h: HWND, i: usize) {
+    let dir = ST.with_borrow(|st| (st.tabs.len() > 1).then(|| st.tabs.get(i).map(|t| t.dir.clone())).flatten());
+    let Some(dir) = dir else { return };
+    if let Err(e) = new_window(&dir) {
+        warn(h, &tf!("Не удалось открыть новое окно: {}", "Couldn't open a new window: {}", ja: "新しいウィンドウを開けませんでした: {}", pt: "Não foi possível abrir uma nova janela: {}", zh: "无法打开新窗口：{}", es: "No se pudo abrir una ventana nueva: {}", de: "Neues Fenster konnte nicht geöffnet werden: {}", fr: "Impossible d’ouvrir une nouvelle fenêtre : {}", tr: "Yeni pencere açılamadı: {}", tw: "無法開啟新視窗：{}", ko: "새 창을 열 수 없습니다: {}", uk: "Не вдалося відкрити нове вікно: {}", e));
+        return;
+    }
+    let (tab, was_active) = ST.with_borrow_mut(|st| {
+        st.tabs.remove(i);
+        let before = st.active;
+        st.active = if i < before { before - 1 } else { before.min(st.tabs.len() - 1) };
+        (st.tab, i == before)
+    });
+    if was_active {
+        let a = ST.with_borrow(|st| st.active);
+        load_tab(h, a);
+    } else {
+        tab_text(tab, 0, "", false);
+    }
 }
 
 pub(super) fn tab_select(h: HWND, i: usize) {
@@ -331,6 +462,41 @@ pub(super) fn tab_close_at(h: HWND, i: usize) {
         Some(true) => { let a = ST.with_borrow(|st| st.active); load_tab(h, a); }
         Some(false) => tab_text(tab, 0, "", false),
         None => {}
+    }
+}
+
+#[cfg(test)]
+mod tab_drag_tests {
+    use super::{moved_active, parse_tab_move, tab_drop_index};
+
+    #[test]
+    fn dropped_tab_lands_in_the_gap_it_was_released_on() {
+        assert_eq!(tab_drop_index(0, 0), 0);
+        assert_eq!(tab_drop_index(0, 1), 0); // just after itself: no move
+        assert_eq!(tab_drop_index(0, 2), 1);
+        assert_eq!(tab_drop_index(2, 0), 0);
+        assert_eq!(tab_drop_index(2, 2), 2);
+        assert_eq!(tab_drop_index(2, 3), 2); // just after itself: no move
+        assert_eq!(tab_drop_index(2, 4), 3);
+    }
+
+    #[test]
+    fn active_tab_stays_active_when_tabs_are_reordered() {
+        assert_eq!(moved_active(0, 1, 3), 0);
+        assert_eq!(moved_active(2, 0, 3), 1);
+        assert_eq!(moved_active(0, 0, 3), 3);
+        assert_eq!(moved_active(3, 1, 0), 3);
+        assert_eq!(moved_active(1, 1, 2), 2);
+        assert_eq!(moved_active(1, 2, 0), 2);
+    }
+
+    #[test]
+    fn moved_tab_payload_carries_the_slot_and_the_folder() {
+        assert_eq!(parse_tab_move("2\0C:\\Users"), Some((2, "C:\\Users".into())));
+        assert_eq!(parse_tab_move("0\0shell:MyComputerFolder"), Some((0, "shell:MyComputerFolder".into())));
+        assert_eq!(parse_tab_move("x\0C:\\Users"), None);
+        assert_eq!(parse_tab_move("1\0"), None);
+        assert_eq!(parse_tab_move("C:\\Users"), None);
     }
 }
 
@@ -404,6 +570,7 @@ pub(super) fn toggle_view(h: HWND) {
     } else {
         let _ = fs::remove_file(&f);
     }
+    if on { cancel_dir_sizes(); }
     reload(h); // picks the view's list (details, plain icons or the date-grouped icon list) and lays it out
 }
 
@@ -443,6 +610,7 @@ pub(super) fn set_thumb_size(h: HWND, size: i32) {
             let new_ghiml = if ghiml != 0 { replace_normal_imagelist(glist, ghiml, px, px + ui::sc(GROUP_HEAD_PAD)) } else { 0 };
             ST.with_borrow_mut(|st| { st.himl = new_himl; st.ghiml = new_ghiml; });
         }
+        viewmode::size_set(size);
         THUMB_ICONS.with_borrow_mut(|m| m.clear()); // the waiting icons went with the pictures, and were the old size
         if on { reload(h); } // the pictures again, at the new size, spaced anew
     }
@@ -457,7 +625,7 @@ pub(super) fn wheel_steps(rest: i32, delta: i32) -> (i32, i32) {
 }
 
 /// Ctrl+wheel over the icons, as in Explorer: away from you is bigger. The desktop steps through its sizes; a folder goes
-/// from details to the smallest thumbnails and then through their sizes, and back.
+/// from details to the small icons and then through the picture sizes, and back.
 pub(super) fn zoom(h: HWND, delta: i32) {
     static REST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
     let (steps, rest) = wheel_steps(REST.load(Relaxed), delta);
@@ -476,6 +644,16 @@ pub(super) fn zoom(h: HWND, delta: i32) {
     }
     let size = (0..steps.unsigned_abs()).fold(desktop_scale(), |s, _| desktop_size_step(s, steps > 0));
     if size != desktop_scale() { set_desktop_scale(size); reload(h); }
+}
+
+#[cfg(test)]
+pub(super) fn sample_state(dir: &str, names: &[&str]) -> RefCell<State> {
+    RefCell::new(State {
+        list: ptr::null_mut(), main_list: ptr::null_mut(), glist: ptr::null_mut(), grouped_icons: false, collapsed: 0, hidden: Default::default(), ghiml: 0, tab: ptr::null_mut(), edit: ptr::null_mut(),
+        dir: PathBuf::from(dir), labels: vec![],
+        rows: names.iter().map(|&n| Row { name: n.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false, grp: -1 }).collect(),
+        thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist::default(),
+    })
 }
 
 #[cfg(test)]
@@ -499,15 +677,6 @@ mod address_cmd_tests {
 #[cfg(test)]
 mod icon_reentrancy_tests {
     use super::*;
-
-    fn sample_state(dir: &str, names: &[&str]) -> RefCell<State> {
-        RefCell::new(State {
-            list: ptr::null_mut(), main_list: ptr::null_mut(), glist: ptr::null_mut(), grouped_icons: false, collapsed: 0, hidden: Default::default(), ghiml: 0, tab: ptr::null_mut(), edit: ptr::null_mut(),
-            dir: PathBuf::from(dir), labels: vec![],
-            rows: names.iter().map(|&n| Row { name: n.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false, grp: -1 }).collect(),
-            thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist::default(),
-        })
-    }
 
     #[test]
     fn row_icon_drops_borrow_before_resolving() {
@@ -566,5 +735,21 @@ mod imagelist_resize_tests {
             DestroyWindow(lv);
             ImageList_Destroy(new as _);
         }
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::display_label;
+
+    #[test]
+    fn search_results_show_the_file_name_not_the_whole_path() {
+        // search rows carry absolute paths (finding.rs): the column shows the last part
+        assert_eq!(display_label(r"C:\Users\me\Documents\report.txt", false, true), "report.txt");
+        assert_eq!(display_label(r"C:\Users\me\Downloads\tool.lnk", false, true), "tool");
+        // a folder listing keeps its own row names
+        assert_eq!(display_label("report.txt", false, false), "report.txt");
+        // the desktop shortens too
+        assert_eq!(display_label("report.txt", true, false), "report.txt");
     }
 }

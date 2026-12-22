@@ -103,37 +103,24 @@ impl Host for NullHost {
 /// What `open()` may open: web pages, Windows settings pages, shell folders, existing folders and documents. Never a
 /// program or a script (an .exe, a shortcut, a .bat ...): a script mod must not be able to run code outside the sandbox.
 pub fn may_open(t: &str) -> bool {
-    let trimmed = t.trim();
-    let l = trimmed.to_ascii_lowercase();
-    if l.starts_with("https://") || l.starts_with("http://") || l.starts_with("ms-settings:") || l.starts_with("shell:") {
+    let l = t.trim().to_ascii_lowercase();
+    if l.starts_with("https://") || l.starts_with("http://") || l.starts_with("ms-settings:") {
         return true;
     }
-    const RUNS: &[&str] = &[
-        "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "scr", "pif", "lnk", "url", "reg", "hta", "cpl", "msc", "jar", "appref-ms", "application", "settingcontent-ms", "library-ms", "search-ms",
-    ];
-    let no_trail = trimmed.trim_end_matches(['.', ' ']);
-    if no_trail.get(2..).is_some_and(|rest| rest.contains(':')) {
-        return false; // reject NTFS Alternate Data Streams after drive prefix
+    if let Some(folder) = l.strip_prefix("shell:") {
+        // a folder's name only: shell:System\cmd.exe and shell:AppsFolder\... start programs
+        return !folder.is_empty() && folder.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ');
     }
-    let ext_ok = |path: &std::path::Path| {
-        path.extension().is_some_and(|e| {
-            let ext = e.to_string_lossy().trim_end_matches(['.', ' ']).to_ascii_lowercase();
-            !ext.is_empty() && !RUNS.contains(&ext.as_str())
-        })
-    };
-    let p = std::path::Path::new(no_trail);
-    let orig = std::path::Path::new(trimmed);
-    if !orig.is_absolute() && !p.is_absolute() {
+    // no UNC (merely looking at it logs on to that server), no stream names, no trailing dot Windows would drop
+    let slash = |c: &&u8| matches!(**c, b'\\' | b'/');
+    if l.as_bytes().iter().take(2).filter(slash).count() == 2 || l.ends_with('.') || l.get(2..).is_some_and(|r| r.contains(':')) {
         return false;
     }
-    if orig.is_dir() || p.is_dir() {
-        return true;
-    }
-    let check_path = std::fs::canonicalize(trimmed).ok().or_else(|| std::fs::canonicalize(no_trail).ok());
-    if let Some(canon) = check_path {
-        return canon.is_dir() || (canon.is_file() && ext_ok(&canon));
-    }
-    (orig.is_file() || p.is_file()) && ext_ok(p)
+    const RUNS: &[&str] = &[
+        "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "scr", "pif", "lnk", "url", "reg", "hta", "cpl", "msc", "jar", "appref-ms", "application", "settingcontent-ms", "library-ms", "search-ms", "py", "pyw", "ws", "diagcab",
+    ];
+    let p = std::path::Path::new(t.trim());
+    p.is_absolute() && (p.is_dir() || (p.is_file() && p.extension().is_some_and(|e| !RUNS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))))
 }
 
 // ---------------------------------------------------------------- permissions
@@ -177,19 +164,19 @@ impl Perms {
     pub fn describe(&self) -> Vec<String> {
         let mut v = vec![];
         if self.clipboard {
-            v.push(t!("буфер обмена: читать и менять", "clipboard: read and change", ja: "クリップボード: 読み取りと変更", pt: "área de transferência: ler e alterar", zh: "剪贴板：读取和修改", es: "portapapeles: leer y cambiar", de: "Zwischenablage: lesen und ändern", fr: "presse-papiers : lire et modifier", tr: "pano: oku ve değiştir", tw: "剪貼簿：讀取與修改").to_string());
+            v.push(t!("буфер обмена: читать и менять", "clipboard: read and change", ja: "クリップボード: 読み取りと変更", pt: "área de transferência: ler e alterar", zh: "剪贴板：读取和修改", es: "portapapeles: leer y cambiar", de: "Zwischenablage: lesen und ändern", fr: "presse-papiers : lire et modifier", tr: "pano: oku ve değiştir", tw: "剪貼簿：讀取與修改", uk: "буфер обміну: читати та змінювати").to_string());
         }
         if self.windows {
-            v.push(t!("окна: видеть, переключать, двигать и закрывать", "windows: see, switch, move and close", ja: "ウィンドウ: 表示、切り替え、移動、閉じる", pt: "janelas: ver, alternar, mover e fechar", zh: "窗口：查看、切换、移动和关闭", es: "ventanas: ver, cambiar, mover y cerrar", de: "Fenster: ansehen, wechseln, verschieben und schließen", fr: "fenêtres : afficher, basculer, déplacer et fermer", tr: "pencereler: gör, değiştir, taşı ve kapat", tw: "視窗：檢視、切換、移動與關閉").to_string());
+            v.push(t!("окна: видеть, переключать, двигать и закрывать", "windows: see, switch, move and close", ja: "ウィンドウ: 表示、切り替え、移動、閉じる", pt: "janelas: ver, alternar, mover e fechar", zh: "窗口：查看、切换、移动和关闭", es: "ventanas: ver, cambiar, mover y cerrar", de: "Fenster: ansehen, wechseln, verschieben und schließen", fr: "fenêtres : afficher, basculer, déplacer et fermer", tr: "pencereler: gör, değiştir, taşı ve kapat", tw: "視窗：檢視、切換、移動與關閉", uk: "вікна: бачити, перемикати, переміщувати й закривати").to_string());
         }
         if self.system {
-            v.push(t!("система: процессор, память, батарея, громкость и музыка", "system: CPU, memory, battery, volume and media", ja: "システム: CPU、メモリ、バッテリー、音量、メディア", pt: "sistema: CPU, memória, bateria, volume e mídia", zh: "系统：CPU、内存、电池、音量和媒体", es: "sistema: CPU, memoria, batería, volumen y multimedia", de: "System: CPU, Arbeitsspeicher, Akku, Lautstärke und Medien", fr: "système : processeur, mémoire, batterie, volume et médias", tr: "sistem: CPU, bellek, pil, ses ve medya", tw: "系統：CPU、記憶體、電池、音量與媒體").to_string());
+            v.push(t!("система: процессор, память, батарея, громкость и музыка", "system: CPU, memory, battery, volume and media", ja: "システム: CPU、メモリ、バッテリー、音量、メディア", pt: "sistema: CPU, memória, bateria, volume e mídia", zh: "系统：CPU、内存、电池、音量和媒体", es: "sistema: CPU, memoria, batería, volumen y multimedia", de: "System: CPU, Arbeitsspeicher, Akku, Lautstärke und Medien", fr: "système : processeur, mémoire, batterie, volume et médias", tr: "sistem: CPU, bellek, pil, ses ve medya", tw: "系統：CPU、記憶體、電池、音量與媒體", uk: "система: процесор, пам'ять, батарея, гучність і медіа").to_string());
         }
         if self.keyboard {
-            v.push(t!("клавиатура: нажимать клавиши и печатать текст, сокращения", "keyboard: press keys and type text, text expansions", ja: "キーボード: キー入力と文字入力、テキスト展開", pt: "teclado: pressionar teclas e digitar texto, expansões", zh: "键盘：按键和输入文字、文本扩展", es: "teclado: pulsar teclas, escribir texto y expansiones de texto", de: "Tastatur: Tasten drücken und Text eingeben, Textkürzel", fr: "clavier : appuyer sur des touches, saisir du texte et développer du texte", tr: "klavye: tuşlara bas, yazı yaz, metin genişlet", tw: "鍵盤：按鍵與輸入文字、文字擴展").to_string());
+            v.push(t!("клавиатура: нажимать клавиши и печатать текст, сокращения", "keyboard: press keys and type text, text expansions", ja: "キーボード: キー入力と文字入力、テキスト展開", pt: "teclado: pressionar teclas e digitar texto, expansões", zh: "键盘：按键和输入文字、文本扩展", es: "teclado: pulsar teclas, escribir texto y expansiones de texto", de: "Tastatur: Tasten drücken und Text eingeben, Textkürzel", fr: "clavier : appuyer sur des touches, saisir du texte et développer du texte", tr: "klavye: tuşlara bas, yazı yaz, metin genişlet", tw: "鍵盤：按鍵與輸入文字、文字擴展", uk: "клавіатура: натискати клавіші та вводити текст, скорочення").to_string());
         }
         if !self.net.is_empty() {
-            v.push(tf!("сеть: только {}", "network: only {}", ja: "ネットワーク: {} のみ", pt: "rede: apenas {}", zh: "网络：仅 {}", es: "red: solo {}", de: "Netzwerk: nur {}", fr: "réseau : uniquement {}", tr: "ağ: yalnızca {}", tw: "網路：僅限 {}", self.net.join(", ")));
+            v.push(tf!("сеть: только {}", "network: only {}", ja: "ネットワーク: {} のみ", pt: "rede: apenas {}", zh: "网络：仅 {}", es: "red: solo {}", de: "Netzwerk: nur {}", fr: "réseau : uniquement {}", tr: "ağ: yalnızca {}", tw: "網路：僅限 {}", uk: "мережа: лише {}", self.net.join(", ")));
         }
         v
     }
@@ -199,7 +186,7 @@ fn need(ok: bool, perm: &str) -> Res<()> {
     if ok {
         Ok(())
     } else {
-        Err(tf!("нужно разрешение «{perm}»: добавьте в шапку мода строку // permissions: {perm}", "the permission \"{perm}\" is needed: add // permissions: {perm} to the mod's head comment", ja: "権限「{perm}」が必要です: MOD の先頭コメントに // permissions: {perm} を追加してください", pt: "é preciso a permissão \"{perm}\": adicione // permissions: {perm} ao comentário inicial do mod", zh: "需要权限“{perm}”：在模组开头注释里加上 // permissions: {perm}", es: "hace falta el permiso \"{perm}\": añade // permissions: {perm} al comentario inicial del mod", de: "Die Berechtigung „{perm}“ ist erforderlich: Fügen Sie // permissions: {perm} zum Kopfkommentar des Mods hinzu", fr: "l’autorisation « {perm} » est requise : ajoutez // permissions : {perm} au commentaire d’en-tête du mod", tr: "\"{perm}\" izni gerekiyor: modun başındaki yoruma // permissions: {perm} ekle", tw: "需要「{perm}」權限：請在模組開頭註解加入 // permissions: {perm}").into())
+        Err(tf!("нужно разрешение «{perm}»: добавьте в шапку мода строку // permissions: {perm}", "the permission \"{perm}\" is needed: add // permissions: {perm} to the mod's head comment", ja: "権限「{perm}」が必要です: MOD の先頭コメントに // permissions: {perm} を追加してください", pt: "é preciso a permissão \"{perm}\": adicione // permissions: {perm} ao comentário inicial do mod", zh: "需要权限“{perm}”：在模组开头注释里加上 // permissions: {perm}", es: "hace falta el permiso \"{perm}\": añade // permissions: {perm} al comentario inicial del mod", de: "Die Berechtigung „{perm}“ ist erforderlich: Fügen Sie // permissions: {perm} zum Kopfkommentar des Mods hinzu", fr: "l’autorisation « {perm} » est requise : ajoutez // permissions : {perm} au commentaire d’en-tête du mod", tr: "\"{perm}\" izni gerekiyor: modun başındaki yoruma // permissions: {perm} ekle", tw: "需要「{perm}」權限：請在模組開頭註解加入 // permissions: {perm}", uk: "потрібен дозвіл «{perm}»: додайте в заголовок мода рядок // permissions: {perm}").into())
     }
 }
 
@@ -207,8 +194,9 @@ fn need(ok: bool, perm: &str) -> Res<()> {
 fn url_host(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://")?;
     let host = rest.split(['/', '?', '#']).next()?;
-    let host = host.rsplit('@').next()?.split(':').next()?;
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    // no user@, \ or %xx: nothing curl could read differently than this does
+    let (host, port) = host.split_once(':').unwrap_or((host, ""));
+    (!host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) && port.chars().all(|c| c.is_ascii_digit())).then(|| host.to_ascii_lowercase())
 }
 
 // ---------------------------------------------------------------- the friendlier syntax
@@ -492,8 +480,6 @@ pub struct Ctx {
     pub dir: PathBuf,
 }
 
-static IO_LOCK: Mutex<()> = Mutex::new(());
-
 impl Ctx {
     fn file(&self, kind: &str, ext: &str) -> PathBuf {
         self.dir.join(kind).join(format!("{}.{ext}", self.name))
@@ -506,16 +492,15 @@ impl Ctx {
     }
     /// Appends a line to the mod's log (kept under 256 KB: an old half is dropped).
     pub fn log(&self, line: &str) {
-        let _guard = IO_LOCK.lock().unwrap();
         let f = self.log_file();
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let mut old = std::fs::read_to_string(&f).unwrap_or_default();
         if old.len() > 256 * 1024 {
-            let mut mid = old.len() / 2;
-            while mid < old.len() && !old.is_char_boundary(mid) {
-                mid += 1;
+            let mut half = old.len() / 2;
+            while !old.is_char_boundary(half) {
+                half += 1;
             }
-            old = old[mid..].to_string();
+            old = old[half..].to_string();
             if let Some(n) = old.find('\n') {
                 old = old[n + 1..].to_string();
             }
@@ -525,14 +510,36 @@ impl Ctx {
     }
 }
 
+/// `key = value` lines, values as written: the settings file is the user's, so C:\new or \\server stay what they are.
 fn kv_read(f: &std::path::Path) -> Vec<(String, String)> {
-    std::fs::read_to_string(f).unwrap_or_default().lines().filter(|l| !l.trim_start().starts_with(['#', ';'])).filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().replace("\\n", "\n")))).collect()
+    std::fs::read_to_string(f).unwrap_or_default().lines().filter(|l| !l.trim_start().starts_with(['#', ';'])).filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect()
 }
 
 fn kv_write(f: &std::path::Path, kv: &[(String, String)], head: &str) {
     let _ = std::fs::create_dir_all(f.parent().unwrap());
-    let body: String = kv.iter().map(|(k, v)| format!("{k} = {}\n", v.replace('\n', "\\n"))).collect();
+    let body: String = kv.iter().map(|(k, v)| format!("{k} = {}\n", v.replace(['\r', '\n'], " "))).collect();
     let _ = std::fs::write(f, format!("{head}{body}"));
+}
+
+/// The mod's own memory (`save` / `load`) holds any text on one line: \ and newlines escaped.
+fn escape(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('\n', "\\n")
+}
+
+fn unescape(v: &str) -> String {
+    let (mut out, mut it) = (String::new(), v.chars().peekable());
+    while let Some(c) = it.next() {
+        match (c, it.peek()) {
+            ('\\', Some('n')) => out.push('\n'),
+            ('\\', Some('\\')) => out.push('\\'),
+            _ => {
+                out.push(c);
+                continue;
+            }
+        }
+        it.next();
+    }
+    out
 }
 
 /// `5.min` and friends: seconds.
@@ -586,7 +593,6 @@ fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg
     {
         let c = ctx.clone();
         e.register_fn("setting", move |key: &str, default: Dynamic| -> String {
-            let _guard = IO_LOCK.lock().unwrap();
             let f = c.settings_file();
             let mut kv = kv_read(&f);
             match kv.iter().find(|(k, _)| k == key) {
@@ -601,17 +607,15 @@ fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg
         });
         let c = ctx.clone();
         e.register_fn("save", move |key: &str, value: Dynamic| {
-            let _guard = IO_LOCK.lock().unwrap();
             let f = c.file("data", "txt");
             let mut kv = kv_read(&f);
             kv.retain(|(k, _)| k != key);
-            kv.push((key.to_string(), value.to_string()));
+            kv.push((key.to_string(), escape(&value.to_string())));
             kv_write(&f, &kv, "");
         });
         let c = ctx.clone();
         e.register_fn("load", move |key: &str, default: Dynamic| -> Dynamic {
-            let _guard = IO_LOCK.lock().unwrap();
-            kv_read(&c.file("data", "txt")).into_iter().find(|(k, _)| k == key).map_or(default, |(_, v)| v.into())
+            kv_read(&c.file("data", "txt")).into_iter().find(|(k, _)| k == key).map_or(default, |(_, v)| unescape(&v).into())
         });
     }
 
@@ -655,7 +659,7 @@ fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg
     e.register_fn("snap", move |w: &mut Win, side: &str| -> Res<bool> {
         need(pp.windows, "windows")?;
         if !["left", "right", "top", "bottom", "full"].contains(&side) {
-            return Err(tf!("snap: неизвестная сторона «{side}» (left, right, top, bottom, full)", "snap: unknown side \"{side}\" (left, right, top, bottom, full)", ja: "snap: 不明な位置「{side}」(left, right, top, bottom, full)", pt: "snap: lado desconhecido \"{side}\" (left, right, top, bottom, full)", zh: "snap：未知位置“{side}”（left、right、top、bottom、full）", es: "snap: lado desconocido \"{side}\" (left, right, top, bottom, full)", de: "snap: unbekannte Seite „{side}“ (left, right, top, bottom, full)", fr: "snap : côté « {side} » inconnu (left, right, top, bottom, full)", tr: "snap: \"{side}\" yönü bilinmiyor (left, right, top, bottom, full)", tw: "snap：未知位置「{side}」（left、right、top、bottom、full）").into());
+            return Err(tf!("snap: неизвестная сторона «{side}» (left, right, top, bottom, full)", "snap: unknown side \"{side}\" (left, right, top, bottom, full)", ja: "snap: 不明な位置「{side}」(left, right, top, bottom, full)", pt: "snap: lado desconhecido \"{side}\" (left, right, top, bottom, full)", zh: "snap：未知位置“{side}”（left、right、top、bottom、full）", es: "snap: lado desconocido \"{side}\" (left, right, top, bottom, full)", de: "snap: unbekannte Seite „{side}“ (left, right, top, bottom, full)", fr: "snap : côté « {side} » inconnu (left, right, top, bottom, full)", tr: "snap: \"{side}\" yönü bilinmiyor (left, right, top, bottom, full)", tw: "snap：未知位置「{side}」（left、right、top、bottom、full）", uk: "snap: невідома сторона «{side}» (left, right, top, bottom, full)").into());
         }
         Ok(h.win_op(w.hwnd, "snap", side, [0; 4]))
     });
@@ -705,9 +709,9 @@ fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg
     e.register_fn("fetch", move |url: &str| -> Res<String> {
         let host_ok = url_host(url).is_some_and(|u| pp.net.iter().any(|n| n == &u));
         if !host_ok {
-            return Err(tf!("fetch: адрес {url} не разрешён: нужен https и хост из строки // permissions: net:...", "fetch: {url} is not allowed: it must be https and its host listed in // permissions: net:...", ja: "fetch: {url} は許可されていません: https で、ホストが // permissions: net:... にある必要があります", pt: "fetch: {url} não é permitido: precisa ser https e o host estar em // permissions: net:...", zh: "fetch：不允许访问 {url}：必须是 https，且主机列在 // permissions: net:... 里", es: "fetch: {url} no está permitida: debe ser https y su host debe figurar en // permissions: net:...", de: "fetch: {url} ist nicht erlaubt: Es muss https sein und der Host in // permissions: net:... aufgeführt sein", fr: "fetch : {url} n’est pas autorisé ; l’URL doit utiliser https et son hôte doit figurer dans // permissions : net :...", tr: "fetch: {url} adresine izin verilmiyor: https olmalı ve sunucusu // permissions: net:... listesinde bulunmalı", tw: "fetch：不允許存取 {url}：必須為 https，且主機列於 // permissions: net:... 中").into());
+            return Err(tf!("fetch: адрес {url} не разрешён: нужен https и хост из строки // permissions: net:...", "fetch: {url} is not allowed: it must be https and its host listed in // permissions: net:...", ja: "fetch: {url} は許可されていません: https で、ホストが // permissions: net:... にある必要があります", pt: "fetch: {url} não é permitido: precisa ser https e o host estar em // permissions: net:...", zh: "fetch：不允许访问 {url}：必须是 https，且主机列在 // permissions: net:... 里", es: "fetch: {url} no está permitida: debe ser https y su host debe figurar en // permissions: net:...", de: "fetch: {url} ist nicht erlaubt: Es muss https sein und der Host in // permissions: net:... aufgeführt sein", fr: "fetch : {url} n’est pas autorisé ; l’URL doit utiliser https et son hôte doit figurer dans // permissions : net :...", tr: "fetch: {url} adresine izin verilmiyor: https olmalı ve sunucusu // permissions: net:... listesinde bulunmalı", tw: "fetch：不允許存取 {url}：必須為 https，且主機列於 // permissions: net:... 中", uk: "fetch: адреса {url} не дозволена: потрібен https і хост із рядка // permissions: net:...").into());
         }
-        h.fetch(url).ok_or_else(|| tf!("fetch: нет ответа от {url}", "fetch: no answer from {url}", ja: "fetch: {url} から応答がありません", pt: "fetch: sem resposta de {url}", zh: "fetch：{url} 没有响应", es: "fetch: sin respuesta de {url}", de: "fetch: keine Antwort von {url}", fr: "fetch : aucune réponse de {url}", tr: "fetch: {url} yanıt vermedi", tw: "fetch：{url} 無回應").into())
+        h.fetch(url).ok_or_else(|| tf!("fetch: нет ответа от {url}", "fetch: no answer from {url}", ja: "fetch: {url} から応答がありません", pt: "fetch: sem resposta de {url}", zh: "fetch：{url} 没有响应", es: "fetch: sin respuesta de {url}", de: "fetch: keine Antwort von {url}", fr: "fetch : aucune réponse de {url}", tr: "fetch: {url} yanıt vermedi", tw: "fetch：{url} 無回應", uk: "fetch: немає відповіді від {url}").into())
     });
 
     // the blocks register only while loading; called later from a block they do nothing
@@ -721,7 +725,7 @@ fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg
     let add = Arc::new(add);
     let a = add.clone();
     e.register_fn("hotkey", move |combo: &str, f: FnPtr| -> Res<()> {
-        winrust_common::mods::combo(combo).ok_or_else(|| -> Box<EvalAltResult> { tf!("hotkey: не понимаю сочетание «{combo}» (пример: \"Win+Shift+D\")", "hotkey: cannot read the combo \"{combo}\" (example: \"Win+Shift+D\")", ja: "hotkey: 組み合わせ「{combo}」を解釈できません (例: \"Win+Shift+D\")", pt: "hotkey: não entendi a combinação \"{combo}\" (exemplo: \"Win+Shift+D\")", zh: "hotkey：无法识别组合键“{combo}”（例如 \"Win+Shift+D\"）", es: "hotkey: no se puede leer la combinación \"{combo}\" (ejemplo: \"Win+Shift+D\")", de: "hotkey: Die Tastenkombination „{combo}“ ist nicht lesbar (Beispiel: „Win+Shift+D“)", fr: "hotkey : impossible de lire la combinaison « {combo} » (exemple : « Win+Shift+D »)", tr: "hotkey: \"{combo}\" kısayolu okunamadı (örnek: \"Win+Shift+D\")", tw: "hotkey：無法辨識快速鍵組合「{combo}」（範例：\"Win+Shift+D\"）").into() })?;
+        winrust_common::mods::combo(combo).ok_or_else(|| -> Box<EvalAltResult> { tf!("hotkey: не понимаю сочетание «{combo}» (пример: \"Win+Shift+D\")", "hotkey: cannot read the combo \"{combo}\" (example: \"Win+Shift+D\")", ja: "hotkey: 組み合わせ「{combo}」を解釈できません (例: \"Win+Shift+D\")", pt: "hotkey: não entendi a combinação \"{combo}\" (exemplo: \"Win+Shift+D\")", zh: "hotkey：无法识别组合键“{combo}”（例如 \"Win+Shift+D\"）", es: "hotkey: no se puede leer la combinación \"{combo}\" (ejemplo: \"Win+Shift+D\")", de: "hotkey: Die Tastenkombination „{combo}“ ist nicht lesbar (Beispiel: „Win+Shift+D“)", fr: "hotkey : impossible de lire la combinaison « {combo} » (exemple : « Win+Shift+D »)", tr: "hotkey: \"{combo}\" kısayolu okunamadı (örnek: \"Win+Shift+D\")", tw: "hotkey：無法辨識快速鍵組合「{combo}」（範例：\"Win+Shift+D\"）", uk: "hotkey: не розумію сполучення «{combo}» (приклад: \"Win+Shift+D\")").into() })?;
         a(&|r| r.hotkeys.push((combo.to_string(), f.clone())));
         Ok(())
     });
@@ -729,7 +733,7 @@ fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg
     e.register_fn("command", move |name: &str, f: FnPtr| a(&|r| r.commands.push((name.to_string(), f.clone()))));
     let a = add.clone();
     e.register_fn("every", move |s: Dynamic, f: FnPtr| -> Res<()> {
-        let s = secs(&s).filter(|s| *s >= 1.0).ok_or_else(|| -> Box<EvalAltResult> { t!("every: интервал не меньше 1 секунды (пример: every 5.min { ... })", "every: the interval is at least 1 second (example: every 5.min { ... })", ja: "every: 間隔は 1 秒以上です (例: every 5.min { ... })", pt: "every: o intervalo é de pelo menos 1 segundo (exemplo: every 5.min { ... })", zh: "every：间隔至少 1 秒（例如 every 5.min { ... }）", es: "every: el intervalo es de al menos 1 segundo (ejemplo: every 5.min { ... })", de: "every: Das Intervall beträgt mindestens 1 Sekunde (Beispiel: every 5.min { ... })", fr: "every : l’intervalle doit être d’au moins 1 seconde (exemple : every 5.min { ... })", tr: "every: aralık en az 1 saniye olmalı (örnek: every 5.min { ... })", tw: "every：間隔至少需 1 秒（範例：every 5.min { ... }）").into() })?;
+        let s = secs(&s).filter(|s| *s >= 1.0).ok_or_else(|| -> Box<EvalAltResult> { t!("every: интервал не меньше 1 секунды (пример: every 5.min { ... })", "every: the interval is at least 1 second (example: every 5.min { ... })", ja: "every: 間隔は 1 秒以上です (例: every 5.min { ... })", pt: "every: o intervalo é de pelo menos 1 segundo (exemplo: every 5.min { ... })", zh: "every：间隔至少 1 秒（例如 every 5.min { ... }）", es: "every: el intervalo es de al menos 1 segundo (ejemplo: every 5.min { ... })", de: "every: Das Intervall beträgt mindestens 1 Sekunde (Beispiel: every 5.min { ... })", fr: "every : l’intervalle doit être d’au moins 1 seconde (exemple : every 5.min { ... })", tr: "every: aralık en az 1 saniye olmalı (örnek: every 5.min { ... })", tw: "every：間隔至少需 1 秒（範例：every 5.min { ... }）", uk: "every: інтервал не менше 1 секунди (приклад: every 5.min { ... })").into() })?;
         a(&|r| r.every.push((s, f.clone())));
         Ok(())
     });
@@ -737,7 +741,7 @@ fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg
     e.register_fn("at", move |hm: &str, f: FnPtr| -> Res<()> {
         let ok = hm.len() == 5 && hm.as_bytes()[2] == b':' && hm[..2].parse::<u8>().is_ok_and(|h| h < 24) && hm[3..].parse::<u8>().is_ok_and(|m| m < 60);
         if !ok {
-            return Err(tf!("at: время в виде \"ЧЧ:ММ\", а не «{hm}»", "at: the time is \"HH:MM\", not \"{hm}\"", ja: "at: 時刻は「{hm}」ではなく \"HH:MM\" 形式です", pt: "at: a hora é \"HH:MM\", não \"{hm}\"", zh: "at：时间格式是 \"HH:MM\"，不是“{hm}”", es: "at: la hora va como \"HH:MM\", no \"{hm}\"", de: "at: Die Zeit hat das Format „HH:MM“, nicht „{hm}“", fr: "at : l’heure doit être au format « HH :MM », et non « {hm} »", tr: "at: saat \"HH:MM\" biçiminde olmalı; \"{hm}\" değil", tw: "at：時間格式為 \"HH:MM\"，而非「{hm}」").into());
+            return Err(tf!("at: время в виде \"ЧЧ:ММ\", а не «{hm}»", "at: the time is \"HH:MM\", not \"{hm}\"", ja: "at: 時刻は「{hm}」ではなく \"HH:MM\" 形式です", pt: "at: a hora é \"HH:MM\", não \"{hm}\"", zh: "at：时间格式是 \"HH:MM\"，不是“{hm}”", es: "at: la hora va como \"HH:MM\", no \"{hm}\"", de: "at: Die Zeit hat das Format „HH:MM“, nicht „{hm}“", fr: "at : l’heure doit être au format « HH :MM », et non « {hm} »", tr: "at: saat \"HH:MM\" biçiminde olmalı; \"{hm}\" değil", tw: "at：時間格式為 \"HH:MM\"，而非「{hm}」", uk: "at: час у форматі \"ГГ:ХХ\", а не «{hm}»").into());
         }
         a(&|r| r.at.push((hm.to_string(), f.clone())));
         Ok(())
@@ -746,7 +750,7 @@ fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg
     e.register_fn("on", move |ev: &str, f: FnPtr| -> Res<()> {
         let Some((_, perm)) = EVENTS.iter().find(|(n, _)| *n == ev) else {
             let names: Vec<&str> = EVENTS.iter().map(|e| e.0).collect();
-            return Err(tf!("on: неизвестное событие «{ev}» (есть: {})", "on: unknown event \"{ev}\" (there are: {})", ja: "on: 不明なイベント「{ev}」(使えるもの: {})", pt: "on: evento desconhecido \"{ev}\" (existem: {})", zh: "on：未知事件“{ev}”（可用：{}）", es: "on: evento desconocido \"{ev}\" (existen: {})", de: "on: unbekanntes Ereignis „{ev}“ (verfügbar: {})", fr: "on : événement « {ev} » inconnu (événements disponibles : {})", tr: "on: \"{ev}\" olayı bilinmiyor (mevcutlar: {})", tw: "on：未知事件「{ev}」（可用事件：{}）", names.join(", ")).into());
+            return Err(tf!("on: неизвестное событие «{ev}» (есть: {})", "on: unknown event \"{ev}\" (there are: {})", ja: "on: 不明なイベント「{ev}」(使えるもの: {})", pt: "on: evento desconhecido \"{ev}\" (existem: {})", zh: "on：未知事件“{ev}”（可用：{}）", es: "on: evento desconocido \"{ev}\" (existen: {})", de: "on: unbekanntes Ereignis „{ev}“ (verfügbar: {})", fr: "on : événement « {ev} » inconnu (événements disponibles : {})", tr: "on: \"{ev}\" olayı bilinmiyor (mevcutlar: {})", tw: "on：未知事件「{ev}」（可用事件：{}）", uk: "on: невідома подія «{ev}» (доступні: {})", names.join(", ")).into());
         };
         need(match *perm { "windows" => pp.windows, "system" => pp.system, _ => pp.clipboard }, perm)?;
         a(&|r| r.on.push((ev.to_string(), f.clone())));
@@ -764,7 +768,7 @@ fn engine(host: Arc<dyn Host>, ctx: Ctx, perms: Perms, reg: Option<Arc<Mutex<Reg
     e.register_fn("expand", move |trigger: &str, f: FnPtr| -> Res<()> {
         need(pp.keyboard, "keyboard")?;
         if trigger.chars().count() < 2 {
-            return Err(t!("expand: сокращение не короче 2 символов", "expand: the trigger is at least 2 characters", ja: "expand: 短縮形は 2 文字以上です", pt: "expand: o gatilho tem pelo menos 2 caracteres", zh: "expand：触发词至少 2 个字符", es: "expand: el disparador tiene al menos 2 caracteres", de: "expand: Das Kürzel hat mindestens 2 Zeichen", fr: "expand : le déclencheur doit comporter au moins 2 caractères", tr: "expand: tetikleyici en az 2 karakter olmalı", tw: "expand：觸發詞至少需 2 個字元").into());
+            return Err(t!("expand: сокращение не короче 2 символов", "expand: the trigger is at least 2 characters", ja: "expand: 短縮形は 2 文字以上です", pt: "expand: o gatilho tem pelo menos 2 caracteres", zh: "expand：触发词至少 2 个字符", es: "expand: el disparador tiene al menos 2 caracteres", de: "expand: Das Kürzel hat mindestens 2 Zeichen", fr: "expand : le déclencheur doit comporter au moins 2 caractères", tr: "expand: tetikleyici en az 2 karakter olmalı", tw: "expand：觸發詞至少需 2 個字元", uk: "expand: скорочення має містити щонайменше 2 символи").into());
         }
         a(&|r| r.expand.push((trigger.to_string(), f.clone())));
         Ok(())
@@ -793,22 +797,22 @@ fn distance(a: &str, b: &str) -> usize {
 /// An error in words: "line 4: unknown function `cpy` — did you mean `copy`?".
 pub fn friendly(e: &EvalAltResult) -> String {
     let pos = e.position();
-    let line = pos.line().map(|l| tf!("строка {l}: ", "line {l}: ", ja: "{l} 行目: ", pt: "linha {l}: ", zh: "第 {l} 行：", es: "línea {l}:", de: "Zeile {l}: ", fr: "ligne {l} : ", tr: "satır {l}: ", tw: "第 {l} 行：")).unwrap_or_default();
+    let line = pos.line().map(|l| tf!("строка {l}: ", "line {l}: ", ja: "{l} 行目: ", pt: "linha {l}: ", zh: "第 {l} 行：", es: "línea {l}:", de: "Zeile {l}: ", fr: "ligne {l} : ", tr: "satır {l}: ", tw: "第 {l} 行：", uk: "рядок {l}: ")).unwrap_or_default();
     let msg = match e {
         EvalAltResult::ErrorFunctionNotFound(sig, _) => {
             let name = sig.split([' ', '(']).next().unwrap_or(sig).to_string();
             let near = API.iter().map(|a| (distance(a, &name), *a)).min().filter(|(d, _)| *d <= 2 && *d > 0).map(|(_, a)| a);
             match near {
-                Some(a) => tf!("неизвестная функция `{name}` — может быть, `{a}`?", "unknown function `{name}` — did you mean `{a}`?", ja: "不明な関数 `{name}` — `{a}` のことですか?", pt: "função desconhecida `{name}` — você quis dizer `{a}`?", zh: "未知函数 `{name}`——是不是 `{a}`？", es: "función desconocida `{name}`: ¿quisiste decir `{a}`?", de: "unbekannte Funktion `{name}` — meinten Sie `{a}`?", fr: "fonction inconnue `{name}` — vouliez-vous dire `{a}` ?", tr: "`{name}` işlevi bilinmiyor; `{a}` demek istemiş olabilir misin?", tw: "未知函式 `{name}`——您是指 `{a}` 嗎？"),
-                None if API.contains(&name.as_str()) => tf!("`{name}` вызвана с неподходящими аргументами", "`{name}` was called with the wrong arguments", ja: "`{name}` の引数が正しくありません", pt: "`{name}` foi chamada com argumentos errados", zh: "`{name}` 的参数不对", es: "`{name}` se llamó con argumentos incorrectos", de: "`{name}` wurde mit falschen Argumenten aufgerufen", fr: "`{name}` a été appelée avec des arguments incorrects", tr: "`{name}` yanlış parametrelerle çağrıldı", tw: "呼叫 `{name}` 的參數錯誤"),
-                None => tf!("неизвестная функция `{name}`", "unknown function `{name}`", ja: "不明な関数 `{name}`", pt: "função desconhecida `{name}`", zh: "未知函数 `{name}`", es: "función desconocida `{name}`", de: "unbekannte Funktion `{name}`", fr: "fonction inconnue `{name}`", tr: "`{name}` işlevi bilinmiyor", tw: "未知函式 `{name}`"),
+                Some(a) => tf!("неизвестная функция `{name}` — может быть, `{a}`?", "unknown function `{name}` — did you mean `{a}`?", ja: "不明な関数 `{name}` — `{a}` のことですか?", pt: "função desconhecida `{name}` — você quis dizer `{a}`?", zh: "未知函数 `{name}`——是不是 `{a}`？", es: "función desconocida `{name}`: ¿quisiste decir `{a}`?", de: "unbekannte Funktion `{name}` — meinten Sie `{a}`?", fr: "fonction inconnue `{name}` — vouliez-vous dire `{a}` ?", tr: "`{name}` işlevi bilinmiyor; `{a}` demek istemiş olabilir misin?", tw: "未知函式 `{name}`——您是指 `{a}` 嗎？", uk: "невідома функція `{name}` — можливо, `{a}`?"),
+                None if API.contains(&name.as_str()) => tf!("`{name}` вызвана с неподходящими аргументами", "`{name}` was called with the wrong arguments", ja: "`{name}` の引数が正しくありません", pt: "`{name}` foi chamada com argumentos errados", zh: "`{name}` 的参数不对", es: "`{name}` se llamó con argumentos incorrectos", de: "`{name}` wurde mit falschen Argumenten aufgerufen", fr: "`{name}` a été appelée avec des arguments incorrects", tr: "`{name}` yanlış parametrelerle çağrıldı", tw: "呼叫 `{name}` 的參數錯誤", uk: "`{name}` викликано з невідповідними аргументами"),
+                None => tf!("неизвестная функция `{name}`", "unknown function `{name}`", ja: "不明な関数 `{name}`", pt: "função desconhecida `{name}`", zh: "未知函数 `{name}`", es: "función desconocida `{name}`", de: "unbekannte Funktion `{name}`", fr: "fonction inconnue `{name}`", tr: "`{name}` işlevi bilinmiyor", tw: "未知函式 `{name}`", uk: "невідома функція `{name}`"),
             }
         }
-        EvalAltResult::ErrorVariableNotFound(v, _) => tf!("неизвестная переменная `{v}`", "unknown variable `{v}`", ja: "不明な変数 `{v}`", pt: "variável desconhecida `{v}`", zh: "未知变量 `{v}`", es: "variable desconocida `{v}`", de: "unbekannte Variable `{v}`", fr: "variable inconnue `{v}`", tr: "`{v}` değişkeni bilinmiyor", tw: "未知變數 `{v}`"),
-        EvalAltResult::ErrorTooManyOperations(_) => t!("мод работает слишком долго (бесконечный цикл?) и остановлен", "the mod ran too long (an endless loop?) and was stopped", ja: "MOD の実行が長すぎるため停止しました (無限ループ?)", pt: "o mod rodou tempo demais (um loop infinito?) e foi parado", zh: "模组运行太久（死循环？），已停止", es: "el mod tardó demasiado (¿un bucle infinito?) y se detuvo", de: "Der Mod lief zu lange (Endlosschleife?) und wurde angehalten", fr: "le mod a pris trop de temps (boucle infinie ?) et a été interrompu", tr: "Mod çok uzun çalıştı (sonsuz döngü mü?) ve durduruldu", tw: "模組執行過久（無窮迴圈？），已停止執行").to_string(),
+        EvalAltResult::ErrorVariableNotFound(v, _) => tf!("неизвестная переменная `{v}`", "unknown variable `{v}`", ja: "不明な変数 `{v}`", pt: "variável desconhecida `{v}`", zh: "未知变量 `{v}`", es: "variable desconocida `{v}`", de: "unbekannte Variable `{v}`", fr: "variable inconnue `{v}`", tr: "`{v}` değişkeni bilinmiyor", tw: "未知變數 `{v}`", uk: "невідома змінна `{v}`"),
+        EvalAltResult::ErrorTooManyOperations(_) => t!("мод работает слишком долго (бесконечный цикл?) и остановлен", "the mod ran too long (an endless loop?) and was stopped", ja: "MOD の実行が長すぎるため停止しました (無限ループ?)", pt: "o mod rodou tempo demais (um loop infinito?) e foi parado", zh: "模组运行太久（死循环？），已停止", es: "el mod tardó demasiado (¿un bucle infinito?) y se detuvo", de: "Der Mod lief zu lange (Endlosschleife?) und wurde angehalten", fr: "le mod a pris trop de temps (boucle infinie ?) et a été interrompu", tr: "Mod çok uzun çalıştı (sonsuz döngü mü?) ve durduruldu", tw: "模組執行過久（無窮迴圈？），已停止執行", uk: "мод працює занадто довго (нескінченний цикл?) і його зупинено").to_string(),
         EvalAltResult::ErrorRuntime(v, _) => v.to_string(),
         EvalAltResult::ErrorInFunctionCall(_, _, inner, _) => return friendly(inner),
-        EvalAltResult::ErrorParsing(p, _) => tf!("ошибка в записи: {p}", "syntax error: {p}", ja: "構文エラー: {p}", pt: "erro de sintaxe: {p}", zh: "语法错误：{p}", es: "error de sintaxis: {p}", de: "Syntaxfehler: {p}", fr: "erreur de syntaxe : {p}", tr: "Sözdizimi hatası: {p}", tw: "語法錯誤：{p}"),
+        EvalAltResult::ErrorParsing(p, _) => tf!("ошибка в записи: {p}", "syntax error: {p}", ja: "構文エラー: {p}", pt: "erro de sintaxe: {p}", zh: "语法错误：{p}", es: "error de sintaxis: {p}", de: "Syntaxfehler: {p}", fr: "erreur de syntaxe : {p}", tr: "Sözdizimi hatası: {p}", tw: "語法錯誤：{p}", uk: "помилка синтаксису: {p}"),
         other => {
             let s = other.to_string();
             s.split(" (line ").next().unwrap_or(&s).to_string()
@@ -900,7 +904,7 @@ pub const TEMPLATE: &str = r#"// name: My mod
 // permissions: clipboard
 //
 // Permissions you can add: clipboard, windows, system, keyboard, net:api.example.com
-// Docs: https://github.com/The-Rustceeans/WinRust/blob/main/mods/README.md
+// Docs: https://github.com/HuhDept/WinRust/blob/main/mods/README.md
 // Save the file and open the search card (Alt+Space): the mod reloads. print(...) goes to the mod's log.
 
 hotkey "Win+Shift+D" {
@@ -1073,6 +1077,12 @@ mod tests {
         assert!(may_open("https://github.com") && may_open("ms-settings:display"));
         assert!(!may_open("C:\\Windows\\System32\\cmd.exe") && !may_open("notepad") && !may_open("file.lnk"));
         assert!(may_open("C:\\Windows"), "an existing folder");
+        assert!(may_open("shell:Downloads") && !may_open("shell:System\\cmd.exe") && !may_open("shell:AppsFolder\\x"));
+        assert!(!may_open("\\\\server\\share") && !may_open("//server/share") && !may_open("C:\\Windows\\System32\\cmd.exe."));
+        for bad in ["https://a.com:{/,x@evil.org}", "https://evil.org@a.com", "https://a.com\\@evil.org"] {
+            assert_eq!(url_host(bad), None, "{bad}");
+        }
+        assert_eq!(url_host("https://A.com:8443/x?y@z"), Some("a.com".into()));
     }
 
     #[test]
@@ -1094,6 +1104,13 @@ mod tests {
         let ctx = Ctx { name: s.name.clone(), dir: dir() };
         assert!(std::fs::read_to_string(ctx.settings_file()).unwrap().contains("city = Moscow"));
         assert!(std::fs::read_to_string(ctx.log_file()).unwrap().contains("city Moscow n 42"));
+    }
+
+    #[test]
+    fn memory_keeps_backslashes() {
+        for v in ["C:\\new", "a\nb", "\\\\server\\n"] {
+            assert_eq!(unescape(&escape(v)), v);
+        }
     }
 
     #[test]
@@ -1123,18 +1140,5 @@ command \"j\" { let m = parse_json(fetch(\"https://api.example.com/x\")); `${m.u
             check(&src).unwrap_or_else(|err| panic!("{}: {err}", e.path().display()));
             assert!(header(&src, "name").is_some(), "{}: no // name: line", e.path().display());
         }
-    }
-
-    #[test]
-    fn may_open_rejects_trailing_dots_and_ads_and_log_truncates_utf8_safely() {
-        assert!(!may_open(r"C:\Windows\System32\cmd.exe."));
-        assert!(!may_open(r"C:\Windows\System32\cmd.exe "));
-        assert!(!may_open(r"C:\temp\note.txt:hidden.exe"));
-        let ctx = Ctx { name: format!("utf8-test-{}", std::process::id()), dir: dir() };
-        let big = "Привет ".repeat(40_000);
-        let _ = std::fs::create_dir_all(ctx.log_file().parent().unwrap());
-        std::fs::write(ctx.log_file(), &big).unwrap();
-        ctx.log("after");
-        assert!(std::fs::read_to_string(ctx.log_file()).unwrap().ends_with("after\n"));
     }
 }

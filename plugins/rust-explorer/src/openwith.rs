@@ -48,10 +48,20 @@ pub(super) fn fix_alpha(px: &mut [u32]) {
 
 /// The icon at `loc` (path and index) as a small 32-bit bitmap for a menu item; null when there is none. The caller deletes it.
 pub(super) unsafe fn icon_bitmap(file: &str, index: i32) -> HBITMAP {
-    use windows_sys::Win32::{Graphics::Gdi::GetDC, UI::{Shell::ExtractIconExW, WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, GetSystemMetrics, SM_CXSMICON}}};
+    use windows_sys::Win32::UI::{Shell::ExtractIconExW, WindowsAndMessaging::DestroyIcon};
     let (mut large, mut small) = (ptr::null_mut(), ptr::null_mut());
     if ExtractIconExW(w(file).as_ptr(), index, &mut large, &mut small, 1) == 0 { return ptr::null_mut(); }
     let icon = if small.is_null() { large } else { small };
+    let bitmap = hicon_bitmap(icon);
+    if !large.is_null() { DestroyIcon(large); }
+    if !small.is_null() && small != large { DestroyIcon(small); }
+    bitmap
+}
+
+/// An HICON drawn onto an empty 32-bit bitmap for a menu item; null when it cannot be created. The caller deletes it.
+pub(super) unsafe fn hicon_bitmap(icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON) -> HBITMAP {
+    use windows_sys::Win32::{Graphics::Gdi::GetDC, UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetSystemMetrics, SM_CXSMICON}};
+    if icon.is_null() { return ptr::null_mut(); }
     let size = GetSystemMetrics(SM_CXSMICON).max(16);
     let mut bi: BITMAPINFO = std::mem::zeroed();
     bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
@@ -66,8 +76,6 @@ pub(super) unsafe fn icon_bitmap(file: &str, index: i32) -> HBITMAP {
         fix_alpha(std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize));
     }
     DeleteDC(dc);
-    if !large.is_null() { DestroyIcon(large); }
-    if !small.is_null() { DestroyIcon(small); }
     bitmap
 }
 
@@ -128,7 +136,7 @@ pub(super) unsafe fn run_handler(handler: &IAssocHandler, file: &Path) -> window
 /// "Choose another app on this PC…": a program picked in a file dialog gets the file as its argument. A program that asks for more
 /// rights shows the usual UAC prompt (ShellExecute), nothing here elevates by itself.
 pub(super) unsafe fn run_other(h: HWND, file: &Path) {
-    let label = t!("Программы (*.exe)", "Programs (*.exe)", ja: "プログラム (*.exe)", pt: "Programas (*.exe)", zh: "程序 (*.exe)", es: "Programas (*.exe)", de: "Programme (*.exe)", fr: "Programmes (*.exe)", tr: "Programlar (*.exe)", tw: "程式 (*.exe)");
+    let label = t!("Программы (*.exe)", "Programs (*.exe)", ja: "プログラム (*.exe)", pt: "Programas (*.exe)", zh: "程序 (*.exe)", es: "Programas (*.exe)", de: "Programme (*.exe)", fr: "Programmes (*.exe)", tr: "Programlar (*.exe)", tw: "程式 (*.exe)", uk: "Програми (*.exe)");
     let Some(path) = winrust_picker::choose(h, &format!("{label}|*.exe|"), || native_program(h, label)) else { return };
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
         run_exe(h, &path.to_string_lossy(), file);
@@ -141,7 +149,7 @@ unsafe fn native_program(h: HWND, label: &str) -> Option<std::path::PathBuf> {
     let dialog = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
     let (name, spec) = (HSTRING::from(label), HSTRING::from("*.exe"));
     let _ = dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }]);
-    let _ = dialog.SetTitle(&HSTRING::from(t!("Выберите приложение", "Choose an app", ja: "アプリを選択", pt: "Escolha um aplicativo", zh: "选择应用", es: "Elige una aplicación", de: "App auswählen", fr: "Choisir une application", tr: "Bir uygulama seçin", tw: "選擇應用程式")));
+    let _ = dialog.SetTitle(&HSTRING::from(t!("Выберите приложение", "Choose an app", ja: "アプリを選択", pt: "Escolha um aplicativo", zh: "选择应用", es: "Elige una aplicación", de: "App auswählen", fr: "Choisir une application", tr: "Bir uygulama seçin", tw: "選擇應用程式", uk: "Оберіть програму")));
     dialog.Show(Some(WHWND(h))).ok()?;
     let exe = dialog.GetResult().and_then(|r| r.GetDisplayName(SIGDN_FILESYSPATH)).ok()?;
     Some(take(exe).into())
@@ -155,7 +163,7 @@ pub(super) unsafe fn run_exe(h: HWND, exe: &str, file: &Path) {
 }
 
 pub(super) fn cant_start(h: HWND, what: &str) {
-    warn(h, &tf!("Не удалось запустить {}", "Couldn't start {}", ja: "{} を起動できませんでした", pt: "Não foi possível iniciar {}", zh: "无法启动 {}", what));
+    warn(h, &tf!("Не удалось запустить {}", "Couldn't start {}", ja: "{} を起動できませんでした", pt: "Não foi possível iniciar {}", zh: "无法启动 {}", tw: "無法啟動 {}", uk: "Не вдалося запустити {}", what));
 }
 
 /// "Open with…" for one file. Windows' picker first (it works when Explorer is the shell); without Explorer our own list at the pointer.
@@ -175,7 +183,7 @@ pub(super) fn open_with(h: HWND, file: &Path) {
             if bitmap.is_null() { menu::item(m, i + 1, "\u{E7AC}", name, false); } else { menu::item_icon(m, i + 1, name, bitmap); bitmaps.push(bitmap); }
         }
         if !found.is_empty() { menu::sep(m); }
-        menu::item(m, MENU_OTHER as usize, "\u{E712}", t!("Выбрать другое приложение на этом компьютере…", "Choose another app on this PC…", ja: "この PC で別のアプリを選択…", pt: "Escolher outro aplicativo neste PC…", zh: "在这台电脑上选择其他应用…", es: "Elegir otra aplicación en este equipo…", de: "Andere App auf diesem PC auswählen …", fr: "Choisir une autre application sur ce PC…", tr: "Bu bilgisayarda başka bir uygulama seç…", tw: "在此電腦上選擇其他應用程式…"), false);
+        menu::item(m, MENU_OTHER as usize, "\u{E712}", t!("Выбрать другое приложение на этом компьютере…", "Choose another app on this PC…", ja: "この PC で別のアプリを選択…", pt: "Escolher outro aplicativo neste PC…", zh: "在这台电脑上选择其他应用…", es: "Elegir otra aplicación en este equipo…", de: "Andere App auf diesem PC auswählen …", fr: "Choisir une autre application sur ce PC…", tr: "Bu bilgisayarda başka bir uygulama seç…", tw: "在此電腦上選擇其他應用程式…", uk: "Обрати іншу програму на цьому комп'ютері…"), false);
         let id = menu::track_at(h, m, None);
         for b in bitmaps { DeleteObject(b as _); }
         match id {

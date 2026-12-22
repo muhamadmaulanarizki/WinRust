@@ -60,6 +60,7 @@ pub(crate) fn owned(no_snip: bool, external_capture: bool, explorer_up: bool, al
         return None;
     }
     let prtsc = shot == Action::BarScreenshot.default();
+    // Screen, not Region: main.rs picks the region overlay when Opt::PrtScRegion is on (#1442).
     let window = |alt: bool| if alt { Snip::Window } else { Snip::Screen };
     if prtsc && vk == VK_SNAPSHOT && !explorer_up {
         return Some(window(mods & MOD_ALT != 0)); // nobody else takes PrtSc here, whatever is held with it
@@ -79,12 +80,30 @@ pub(crate) fn owned(no_snip: bool, external_capture: bool, explorer_up: bool, al
     }
 }
 
+/// Win+Shift+R (`Action::BarRecord`): opens the clipper to record, or ends the recording. The same switch as for the
+/// capture keys above gives it back to Windows.
+pub(crate) fn records(no_snip: bool, rec: Shortcut, mods: u32, vk: u32) -> bool {
+    !no_snip && rec.matches(mods, vk)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::i18n::shortcuts::{MOD_CONTROL, MOD_SHIFT, MOD_WIN, NONE};
 
     const S: u32 = b'S' as u32;
+
+    #[test]
+    fn recording_follows_its_shortcut_and_the_switch() {
+        let rec = Action::BarRecord.default();
+        assert!(records(false, rec, MOD_WIN | MOD_SHIFT, b'R' as u32));
+        assert!(!records(false, rec, MOD_WIN, b'R' as u32)); // Run
+        assert!(!records(true, rec, MOD_WIN | MOD_SHIFT, b'R' as u32));
+        assert!(!records(false, NONE, MOD_WIN | MOD_SHIFT, b'R' as u32));
+        let own = Shortcut::new(MOD_CONTROL | MOD_ALT, b'V' as u32);
+        assert!(records(false, own, MOD_CONTROL | MOD_ALT, b'V' as u32));
+        assert!(!records(false, own, MOD_WIN | MOD_SHIFT, b'R' as u32));
+    }
 
     #[test]
     fn prtsc_is_ours_only_without_explorer_unless_asked() {

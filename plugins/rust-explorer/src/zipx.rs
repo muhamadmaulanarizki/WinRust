@@ -661,6 +661,9 @@ pub fn inflate<R: Read, W: Write>(r: R, w: &mut W, progress: &mut dyn FnMut(u64)
                     return Err(bad("stored block length"));
                 }
                 b.bytes(len, &mut out)?;
+                if out.len() >= FLUSH_AT {
+                    flush(&mut out, w, false)?;
+                }
             }
             t @ (1 | 2) => {
                 let dynamic;
@@ -1242,16 +1245,16 @@ pub fn extract_some(archive: &Path, names: &[String], out: &Path) -> Result<(), 
     extract_some_with(archive, names, out, |_| {}, |_| true)
 }
 
-/// Like `extract_some`, reporting picked unpacked byte totals and streaming progress (`step` returning false cancels).
+/// `extract_some` with progress: `total` gets the unpacked size once, `step` every chunk (false cancels).
 pub fn extract_some_with(archive: &Path, names: &[String], out: &Path, total: impl FnOnce(u64), step: impl FnMut(u64) -> bool) -> Result<(), String> {
-    let pick = |n: &str| {
+    let chosen: std::collections::HashSet<&str> = names.iter().map(|s| s.trim_matches('/')).collect();
+    let pick = |n: &str| -> Option<String> {
         let n = n.replace('\\', "/");
         let n = n.trim_start_matches('/');
-        names.iter().find_map(|sel| {
-            let sel = sel.trim_matches('/');
-            let cut = sel.rfind('/').map_or(0, |i| i + 1);
-            (n.trim_end_matches('/') == sel || n.starts_with(&format!("{sel}/"))).then(|| n[cut..].to_string())
-        })
+        let entry = n.trim_end_matches('/');
+        // the entry itself or a folder above it was chosen: look up each of its prefixes
+        let end = entry.match_indices('/').map(|(i, _)| i).chain([entry.len()]).find(|&end| chosen.contains(&entry[..end]))?;
+        Some(n[entry[..end].rfind('/').map_or(0, |i| i + 1)..].to_string())
     };
     extract_where(archive, out, pick, total, step)
 }
@@ -1259,11 +1262,11 @@ pub fn extract_some_with(archive: &Path, names: &[String], out: &Path, total: im
 fn extract_where(archive: &Path, out: &Path, pick: impl Fn(&str) -> Option<String>, total: impl FnOnce(u64), mut step: impl FnMut(u64) -> bool) -> Result<(), String> {
     let mut f = fs::File::open(archive).map_err(|e| e.to_string())?;
     let entries = central_directory(&mut f).map_err(|e| e.to_string())?;
-    let picked: Vec<_> = entries.into_iter().filter_map(|e| pick(&e.name).map(|rel| (e, rel))).collect();
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
-    total(picked.iter().map(|(e, _)| e.usize).sum());
+    total(entries.iter().filter(|e| pick(&e.name).is_some()).map(|e| e.usize).sum());
     let mut dirs = vec![];
-    for (e, rel) in picked {
+    for e in entries {
+        let Some(rel) = pick(&e.name) else { continue };
         let Some(path) = safe_path(out, &rel)? else { continue };
         if e.name.ends_with('/') || e.name.ends_with('\\') {
             fs::create_dir_all(&path).map_err(|x| format!("{}: {x}", e.name))?;
@@ -1283,6 +1286,11 @@ fn extract_where(archive: &Path, out: &Path, pick: impl Fn(&str) -> Option<Strin
         if let Some(d) = path.parent() {
             fs::create_dir_all(d).map_err(ctx)?;
         }
+        // entries that differ only in case (or repeat) must not overwrite each other
+        let path = match (path.parent(), path.file_name()) {
+            (Some(d), Some(n)) if path.is_file() => crate::jobs::free_name(d, &n.to_string_lossy(), false),
+            _ => path,
+        };
         let mut w = BufWriter::with_capacity(1 << 20, fs::File::create(&path).map_err(ctx)?);
         let src = io::BufReader::with_capacity(1 << 16, (&mut f).take(e.csize));
         let (crc, size) = match e.method {
@@ -1457,6 +1465,29 @@ mod tests {
         assert!(z.len() < n.len() + 400, "stored blocks add only headers");
         assert!(t.elapsed() < std::time::Duration::from_millis(500));
         round(&n);
+    }
+
+    #[test]
+    fn stored_blocks_flush_and_cancel_mid_stream() {
+        let n = noise(2_000_000);
+        let z = deflate(&n);
+        let (mut back, mut calls) = (Vec::new(), 0usize);
+        let (crc, total) = inflate(&z[..], &mut back, &mut |_| {
+            calls += 1;
+            true
+        }).unwrap();
+        assert_eq!(back, n);
+        assert_eq!(total, n.len() as u64);
+        assert_eq!(crc, crc32(0, &n));
+        assert!(calls >= 2, "expected mid-stream flushes for stored blocks, got {calls}");
+
+        let mut seen = 0u64;
+        let err = inflate(&z[..], &mut io::sink(), &mut |chunk| {
+            seen += chunk;
+            false
+        }).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(seen > 0 && seen < n.len() as u64, "expected early cancel, saw {seen} bytes");
     }
 
     #[test]

@@ -249,7 +249,10 @@ unsafe extern "system" fn fade_step(hwnd: HWND, _msg: u32, id: usize, _time: u32
     let step = CACHE.with_borrow_mut(|c| {
         let e = c.get_mut(&(hwnd as isize))?;
         let f = e.fade.as_ref()?;
-        let k = f.k();
+        // Animation effects turned off mid-fade: jump to the final frame instead of
+        // freezing on the half-blended one. `mix(.., 256)` writes exactly `e.last`,
+        // which the tail below presents once before ending the way.
+        let k = if winrust_common::motion::enabled() { f.k() } else { 256 };
         // lying down, or of another size by now (its next paint shows it as it is): the way ends here
         if leans || (f.w, f.h) != (wr.right - wr.left, wr.bottom - wr.top) || e.last.len() != f.from.len() {
             e.fade = None;
@@ -279,10 +282,23 @@ unsafe extern "system" fn fade_step(hwnd: HWND, _msg: u32, id: usize, _time: u32
 /// frame on screen is put into `frame`, to be shown once more); painted again on the way, it is shown as far as the
 /// way is. Returns whether a way is under way.
 unsafe fn fade_frame(hwnd: HWND, frame: &mut [u32], w: i32, h: i32, lean: bool) -> bool {
+    fade_frame_with(hwnd, frame, w, h, lean, winrust_common::motion::enabled())
+}
+
+unsafe fn fade_frame_with(hwnd: HWND, frame: &mut [u32], w: i32, h: i32, lean: bool, animate: bool) -> bool {
     let look = winrust_common::style::glass_cfg().look;
     CACHE.with_borrow_mut(|c| {
         let Some(e) = c.get_mut(&(hwnd as isize)) else { return false };
         if !e.live {
+            return false;
+        }
+        if !animate {
+            e.was.clear();
+            if e.fade.take().is_some() {
+                KillTimer(hwnd, FADE_TIMER);
+            }
+            e.last.clear();
+            e.last.extend_from_slice(frame);
             return false;
         }
         let was = std::mem::take(&mut e.was);
@@ -776,9 +792,10 @@ thread_local! {
 /// The dock lies down (`k` towards 1) or stands up (towards 0), turning on its lower edge. The frame on screen is
 /// shown again leaning that far, without a paint; frames painted meanwhile lean as well. One window at a time.
 pub(crate) unsafe fn tilt(hwnd: HWND, k: f32) {
+    let on = winrust_common::motion::enabled();
     let again = TILT.with_borrow_mut(|t| {
         let k = k.clamp(0.0, 1.0);
-        let changed = t.hwnd == hwnd as isize && (t.k - k).abs() > 0.0005;
+        let changed = if on { t.hwnd == hwnd as isize && (t.k - k).abs() > 0.0005 } else { t.hwnd == hwnd as isize && t.k != k };
         if t.hwnd != hwnd as isize {
             t.frame.clear();
         }
@@ -992,7 +1009,7 @@ mod tests {
         });
         let mut frame = new.clone();
         unsafe {
-            assert!(fade_frame(hwnd, &mut frame, w, h, false));
+            assert!(fade_frame_with(hwnd, &mut frame, w, h, false, true));
             assert_eq!(frame, old, "no jump: the way starts at what is on screen");
             // half a second later the dock is painted again (the same picture)
             let back = |ms| CACHE.with_borrow_mut(|c| {
@@ -1001,23 +1018,32 @@ mod tests {
             });
             back(500);
             frame.copy_from_slice(&new);
-            assert!(fade_frame(hwnd, &mut frame, w, h, false));
+            assert!(fade_frame_with(hwnd, &mut frame, w, h, false, true));
             let grey = frame[0] & 255;
             assert!((0x38..=0x48).contains(&grey), "half way after half the time: {grey:#x}");
             back(600);
             frame.copy_from_slice(&new);
-            fade_frame(hwnd, &mut frame, w, h, false);
+            fade_frame_with(hwnd, &mut frame, w, h, false, true);
             assert_eq!(frame, new, "there after a second");
             // the same glass again: nothing to go over to
             CACHE.with_borrow_mut(|c| {
                 let e = c.get_mut(&(hwnd as isize)).unwrap();
                 (e.fade, e.was) = (None, new.clone());
             });
-            assert!(!fade_frame(hwnd, &mut frame, w, h, false));
+            assert!(!fade_frame_with(hwnd, &mut frame, w, h, false, true));
             // a dock that lies down is shown as it is
             CACHE.with_borrow_mut(|c| c.get_mut(&(hwnd as isize)).unwrap().was = old.clone());
-            assert!(!fade_frame(hwnd, &mut frame, w, h, true));
+            assert!(!fade_frame_with(hwnd, &mut frame, w, h, true, true));
             assert_eq!(frame, new);
+            // with Windows' animation effects off the new glass is there at once, nothing kept for a way
+            CACHE.with_borrow_mut(|c| {
+                let e = c.get_mut(&(hwnd as isize)).unwrap();
+                (e.fade, e.was) = (None, old.clone());
+            });
+            frame.copy_from_slice(&new);
+            assert!(!fade_frame_with(hwnd, &mut frame, w, h, false, false));
+            assert_eq!(frame, new);
+            assert!(CACHE.with_borrow(|c| c.get(&(hwnd as isize)).is_some_and(|e| e.fade.is_none() && e.was.is_empty())));
         }
         forget(hwnd);
     }
