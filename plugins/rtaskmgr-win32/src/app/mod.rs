@@ -179,6 +179,8 @@ pub enum Act {
     StartDisable,
     BoostOn,
     BoostOff,
+    BoostExport,
+    BoostImport,
     Export,
     SetTheme(u8),
     ToggleTray,

@@ -50,7 +50,13 @@ impl App {
             return;
         }
         g.fill(lay.band, th.bg);
-        g.text(lay.title, page_title(ui.page), Font::Title, th.text);
+        let title_str = if ui.page == Page::Boost {
+            let sc = crate::boost::current_score(d.is_admin);
+            format!("{} · {sc}/100", page_title(ui.page))
+        } else {
+            page_title(ui.page).to_string()
+        };
+        g.text(lay.title, &title_str, Font::Title, th.text);
         if ui.page_has_search() {
             g.round(lay.search, g.px(5.0), Some(th.panel), Some(th.border));
             g.hline(lay.search.l + g.px(5.0), lay.search.r - g.px(5.0), lay.search.b - 1, th.accent.lerp(th.panel, 0.4));

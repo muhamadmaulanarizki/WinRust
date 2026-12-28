@@ -9,9 +9,11 @@ use std::{
     sync::Mutex,
 };
 
+mod profile_io;
 mod profiles;
 mod shell;
 
+pub use profile_io::{current_score, export_profile, import_profile, risk};
 #[cfg(test)]
 pub use profiles::parse_profile;
 use profiles::{active_profile, donor_pids, profile_off, profile_on};

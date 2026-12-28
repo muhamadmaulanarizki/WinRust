@@ -69,7 +69,13 @@ impl App {
                 }
                 items
             }
-            Page::Boost => vec![MI::Item(t!("Включить", "Enable", ar: "تمكين", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用", uk: "Увімкнути", pl: "Włącz"), Act::BoostOn), MI::Item(t!("Выключить", "Disable", ar: "تعطيل", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用", uk: "Вимкнути", pl: "Wyłącz"), Act::BoostOff)],
+            Page::Boost => vec![
+                MI::Item(t!("Включить", "Enable", ar: "تمكين", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用", uk: "Увімкнути", pl: "Włącz"), Act::BoostOn),
+                MI::Item(t!("Выключить", "Disable", ar: "تعطيل", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用", uk: "Вимкнути", pl: "Wyłącz"), Act::BoostOff),
+                MI::Sep,
+                MI::Item(t!("Экспорт профиля (JSON)", "Export profile (JSON)", id: "Ekspor profil (JSON)"), Act::BoostExport),
+                MI::Item(t!("Импорт профиля (JSON)", "Import profile (JSON)", id: "Impor profil (JSON)"), Act::BoostImport),
+            ],
             _ => vec![],
         }
     }

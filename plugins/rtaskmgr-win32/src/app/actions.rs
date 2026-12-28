@@ -21,6 +21,27 @@ impl App {
                 self.open_run_dialog();
                 return;
             }
+            Act::BoostExport => {
+                let is_admin = self.data.borrow().is_admin;
+                match crate::boost::export_profile(is_admin) {
+                    Ok(p) => self.toast(&tf!("Профиль сохранён: {}", "Profile exported: {}", id: "Profil disimpan: {}", p.display())),
+                    Err(e) => self.toast(&tf!("Ошибка экспорта: {e}", "Export failed: {e}", id: "Gagal ekspor: {e}")),
+                }
+                return;
+            }
+            Act::BoostImport => {
+                let (is_admin, donors) = {
+                    let d = self.data.borrow();
+                    (d.is_admin, d.procs.iter().map(|p| p.pid).collect::<Vec<_>>())
+                };
+                match crate::boost::import_profile(is_admin, donors) {
+                    Ok((_, n)) => self.toast(&tf!("Запущено оптимизаций: {n}", "Started {n} optimization(s)", id: "Memulai {n} optimasi")),
+                    Err(e) => self.toast(&tf!("Ошибка импорта: {e}", "Import failed: {e}", id: "Gagal impor: {e}")),
+                }
+                self.rebuild();
+                self.invalidate();
+                return;
+            }
             Act::SetTheme(t) => {
                 self.data.borrow_mut().cfg.theme = t;
                 self.apply_theme();

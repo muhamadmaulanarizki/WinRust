@@ -153,11 +153,12 @@ pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
                     State::Info(s) => s.clone(),
                     State::Unavailable(s) => tf!("Недоступно: {s}", "Unavailable: {s}", ar: "غير متوفر: {s}", ja: "利用できません: {s}", pt: "Indisponível: {s}", zh: "不可用：{s}", es: "No disponible: {s}", de: "Nicht verfügbar: {s}", fr: "Indisponible : {s}", tr: "Kullanılamıyor: {s}", tw: "無法使用：{s}", uk: "Недоступно: {s}", pl: "Niedostępne: {s}"),
                 };
+                let rsk = crate::boost::risk(id);
                 Row {
                     key: id.key().into(),
-                    cells: vec![id.title().into(), text, id.desc().into()],
-                    sortv: vec![f64::NAN; 3],
-                    heat: vec![None; 3],
+                    cells: vec![id.title().into(), rsk.label().into(), text, id.desc().into()],
+                    sortv: vec![f64::NAN; 4],
+                    heat: vec![None, rsk.heat(), None, None],
                     tip: id.desc().into(),
                     ..Default::default()
                 }
