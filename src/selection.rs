@@ -42,21 +42,34 @@ pub(crate) fn linked(name: &str, on: bool) -> Option<(&'static str, bool)> {
     }
 }
 
-/// Which installed plugins `update all` refreshes: bulk components only, never extras (debloat/purge would re-apply).
+/// What the last linked click changed besides itself: (clicked, dragged along, its switch before).
+pub(crate) type Dragged = Option<(usize, usize, bool)>;
+
+/// The other switch to set after `i` was clicked, and what to remember. A second click on `i` puts back what the first
+/// one dragged along: without it, topbar off and on again left the Explorer replacement marked for removal.
+pub(crate) fn drag(memory: Dragged, i: usize, link: Option<(usize, bool)>, ticked: impl Fn(usize) -> bool) -> (Option<(usize, bool)>, Dragged) {
+    match (memory, link) {
+        (Some((by, other, was)), _) if by == i => (Some((other, was)), None),
+        (_, Some((o, v))) if ticked(o) != v => (Some((o, v)), Some((i, o, ticked(o)))),
+        (m, _) => (None, m.filter(|&(_, other, _)| other != i)), // the user decided about the dragged one
+    }
+}
+
+/// Which installed plugins `update all` refreshes: non-cleanup components only (debloat/purge would re-apply).
 pub(crate) fn updatable_all(plugins: impl IntoIterator<Item = (usize, bool, bool, bool)>) -> Vec<usize> {
-    plugins.into_iter().filter(|&(_, has_actions, bulk, installed)| has_actions && bulk && installed).map(|(i, ..)| i).collect()
+    plugins.into_iter().filter(|&(_, has_actions, updatable, installed)| has_actions && updatable && installed).map(|(i, ..)| i).collect()
 }
 
 /// Whether `update <plugin>` must require `--yes` and print the plugin's warning first.
-pub(crate) fn update_needs_yes(bulk: bool) -> bool {
-    !bulk
+pub(crate) fn update_needs_yes(updatable: bool) -> bool {
+    !updatable
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum UpdateAction { Confirm, RefreshPurge, RefreshDebloat, Install }
 
-pub(crate) fn update_action(name: &str, bulk: bool, yes: bool) -> UpdateAction {
-    if update_needs_yes(bulk) && !yes { return UpdateAction::Confirm; }
+pub(crate) fn update_action(name: &str, updatable: bool, yes: bool) -> UpdateAction {
+    if update_needs_yes(updatable) && !yes { return UpdateAction::Confirm; }
     // These installers invoke --apply. An update may replace the tool but must not run it.
     match name {
         "purge" => UpdateAction::RefreshPurge,
@@ -65,21 +78,14 @@ pub(crate) fn update_action(name: &str, bulk: bool, yes: bool) -> UpdateAction {
     }
 }
 
-/// The window's "Recommended" choice: the tools that replace nothing. (the ones to add, true when all of them are
-/// already there and the list is the installed ones instead).
-pub(crate) fn safe_plan<'a>(components: impl IntoIterator<Item = (usize, &'a str, bool)>) -> (Vec<usize>, bool) {
-    let mut add = Vec::new();
-    let mut installed = Vec::new();
-    for (index, name, is_installed) in components {
-        if matches!(name, "wiztree" | "photoview" | "rust-settings") {
-            if is_installed {
-                installed.push(index);
-            } else {
-                add.push(index);
-            }
-        }
-    }
-    if add.is_empty() { (installed, true) } else { (add, false) }
+/// The tools that replace nothing in Windows: the window installs them without questions.
+pub(crate) fn replaces_nothing(name: &str) -> bool {
+    matches!(name, "wiztree" | "photoview" | "rust-settings")
+}
+
+/// What the window has picked when it opens: what is installed, and on a system without WinRust the tools that replace nothing.
+pub(crate) fn preselected(name: &str, installed: bool, fresh: bool) -> bool {
+    installed || (fresh && replaces_nothing(name))
 }
 
 #[cfg(test)]
@@ -113,6 +119,19 @@ mod tests {
     }
 
     #[test]
+    fn a_second_click_puts_the_dragged_switch_back() {
+        // 0 = topbar, 1 = explorer, both on: topbar off drags explorer off, topbar on brings it back
+        let (set, memory) = drag(None, 0, Some((1, false)), |_| true);
+        assert_eq!((set, memory), (Some((1, false)), Some((0, 1, true))));
+        assert_eq!(drag(memory, 0, None, |_| false), (Some((1, true)), None));
+        // an unrelated click keeps the memory, a click on the dragged one drops it
+        assert_eq!(drag(memory, 5, None, |_| false), (None, memory));
+        assert_eq!(drag(memory, 1, Some((0, true)), |_| false), (Some((0, true)), Some((1, 0, false))));
+        // nothing was dragged: nothing to put back
+        assert_eq!(drag(None, 0, Some((1, false)), |_| false), (None, None));
+    }
+
+    #[test]
     fn fresh_install_does_not_replace_explorer_by_default() {
         assert!(!selected_by_default(RUST_EXPLORER, false));
         assert!(selected_by_default("topbar", false));
@@ -125,17 +144,15 @@ mod tests {
     }
 
     #[test]
-    fn recommended_only_adds_the_tools_that_replace_nothing() {
-        let names = [
-            "rust-search", "rtaskmgr-win32", "topbar", RUST_EXPLORER, "wiztree", "photoview",
-            "rust-settings", "debloat", "purge", "future-plugin",
-        ];
-        let plan = |installed: &[usize]| safe_plan(
-            names.into_iter().enumerate().map(|(i, name)| (i, name, installed.contains(&i)))
-        );
-        assert_eq!(plan(&[]), (vec![4, 5, 6], false));
-        assert_eq!(plan(&[0, 1, 2, 3, 4, 7, 8]), (vec![5, 6], false));
-        assert_eq!(plan(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), (vec![4, 5, 6], true));
+    fn window_starts_as_the_system_is_and_a_fresh_one_with_harmless_tools() {
+        for name in ["rust-search", "rtaskmgr-win32", "topbar", RUST_EXPLORER, "debloat", "purge", "future-plugin"] {
+            assert!(!preselected(name, false, true), "{name}");
+            assert!(preselected(name, true, false), "{name}");
+        }
+        for name in ["wiztree", "photoview", "rust-settings"] {
+            assert!(preselected(name, false, true), "{name}");
+            assert!(!preselected(name, false, false), "{name}"); // removed on purpose earlier: not picked again
+        }
     }
 
     #[test]
@@ -151,13 +168,13 @@ mod tests {
     }
 
     #[test]
-    fn update_all_skips_non_bulk_extras_and_single_extra_needs_yes() {
-        // (index, has_actions, bulk, installed)
+    fn update_all_skips_cleanup_extras_and_single_extra_needs_yes() {
+        // (index, has_actions, updatable, installed)
         let plugins = [
-            (0, true, true, true),    // bulk installed -> updated
-            (1, true, true, false),   // bulk not installed -> skipped
+            (0, true, true, true),    // installed non-cleanup plugin (including wintools / rust-explorer-app) -> updated
+            (1, true, true, false),   // not installed -> skipped
             (2, false, true, true),   // stub -> skipped
-            (3, true, false, true),   // debloat / purge installed -> skipped by `update all`
+            (3, true, false, true),   // cleanup (debloat / purge) installed -> skipped by `update all`
         ];
         assert_eq!(updatable_all(plugins), vec![0]);
         assert!(!update_needs_yes(true));

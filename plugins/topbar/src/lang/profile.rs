@@ -1,6 +1,9 @@
 //! Several Chinese text services can share a single HKL. Keep the TSF identity
 //! separate from both the layout and the IME's native/alphanumeric mode.
 use super::*;
+use super::layouts::lang_short_of;
+use super::worker::LANG_LABEL;
+use windows_sys::Win32::System::SystemServices::LANG_CHINESE;
 use windows::Win32::UI::TextServices::*;
 use windows_core::GUID;
 
@@ -41,14 +44,23 @@ impl Profile {
         }).filter(|s| !s.is_empty()).unwrap_or_else(|| lang_short_of(self.lang.into()))
     }
 
-    unsafe fn icon(self) -> HICON {
+    /// The icon for the picker, which draws it larger than the bar. Kept for the next time the picker opens.
+    pub(super) unsafe fn shared_icon(self) -> HICON {
+        thread_local!(static ICONS: RefCell<Vec<(Profile, HICON)>> = const { RefCell::new(Vec::new()) });
+        if let Some(icon) = ICONS.with_borrow(|all| all.iter().find(|i| i.0 == self).map(|i| i.1)) { return icon }
+        let icon = self.icon(sc(20));
+        ICONS.with_borrow_mut(|all| all.push((self, icon)));
+        icon
+    }
+
+    unsafe fn icon(self, px: i32) -> HICON {
         use winrust_common::reg::{get_dword, get_text};
         let key = format!(r"HKLM\SOFTWARE\Microsoft\CTF\TIP\{{{:?}}}\LanguageProfile\0x{:08x}\{{{:?}}}", self.class, self.lang, self.id);
         let Some(path) = get_text(&key, "IconFile") else { return null_mut() };
         // Negative indices denote resource IDs.
         let index = get_dword(&key, "IconIndex").unwrap_or(0) as i32;
         let mut icon = null_mut();
-        ExtractIconExW(wide(&path).as_ptr(), index, null_mut(), &mut icon, 1);
+        PrivateExtractIconsW(wide(&path).as_ptr(), index, px, px, &mut icon, null_mut(), 1, 0);
         icon
     }
 }
@@ -80,19 +92,12 @@ pub(super) unsafe fn enabled(lang: u16) -> Vec<Profile> {
 struct Indicator {
     tip: Profile,
     name: String,
-    icon: HICON,
-}
-
-impl Drop for Indicator {
-    fn drop(&mut self) {
-        if !self.icon.is_null() { unsafe { DestroyIcon(self.icon); } }
-    }
 }
 
 pub(super) unsafe fn update(layout: HKL) -> bool {
     let tip = active(layout);
     if CURRENT.with_borrow(|old| old.as_ref().map(|i| i.tip)) == tip { return false }
-    CURRENT.set(tip.map(|tip| Indicator { tip, name: tip.name(), icon: tip.icon() }));
+    CURRENT.set(tip.map(|tip| Indicator { tip, name: tip.name() }));
     true
 }
 
@@ -100,23 +105,12 @@ pub(crate) fn current_name() -> String {
     CURRENT.with_borrow(|i| i.as_ref().map(|i| i.name.clone())).unwrap_or_else(|| unsafe { layout_names(layouts().1).0 })
 }
 
-pub(crate) fn has_icon() -> bool {
-    CURRENT.with_borrow(|i| i.as_ref().is_some_and(|i| !i.icon.is_null()))
-}
-
-pub(crate) unsafe fn paint_language(dc: HDC, mut rc: RECT, color: u32) {
-    let icon = CURRENT.with_borrow(|i| i.as_ref().map_or(null_mut(), |i| i.icon));
+/// Draws the input language label as plain ink-centered text (never Windows' full-bleed square IME HICON,
+/// which clashes with line-art status glyphs).
+pub(crate) unsafe fn paint_language(dc: HDC, rc: RECT, color: u32) {
     LANG_LABEL.with_borrow(|label| {
         let label = if mac() { shelf::short_lang(label) } else { label.clone() };
-        if !icon.is_null() {
-            let mode = matches!(label.as_str(), "中" | "英");
-            let size = sc(16).min(rc.bottom - rc.top).min(rc.right - rc.left);
-            let x = rc.left + (rc.right - rc.left - size - if mode { sc(16) } else { 0 }).max(0) / 2;
-            DrawIconEx(dc, x, (rc.top + rc.bottom - size) / 2, icon, size, size, 0, null_mut(), DI_NORMAL);
-            if !mode { return }
-            rc.left = x + size;
-        }
-        text(dc, &label, rc, color, DT_CENTER);
+        crate::tray_grid::ink_text(dc, &label, rc, color, DT_CENTER);
     });
 }
 

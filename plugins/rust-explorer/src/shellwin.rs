@@ -5,16 +5,8 @@
 //! Only a window that already exists when the app calls is found: when there is none, Windows starts the folder's handler and
 //! waits 20 s for a window of its own that never comes. So the always-running desktop process also registers stand-ins for
 //! the common folders (Downloads...); their `SelectItem` opens a real window on the file.
-use std::{cell::RefCell, ffi::c_void, os::windows::{ffi::OsStrExt, process::CommandExt}, path::{Path, PathBuf}, sync::Mutex};
-use windows::{
-    core::*,
-    Win32::{
-        Foundation::*,
-        System::{Com::*, Ole::*, Variant::*},
-        UI::{Controls::*, Shell::Common::ITEMIDLIST, Shell::*, WindowsAndMessaging::*},
-    },
-};
-
+use std::{cell::RefCell, ffi::c_void, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, sync::Mutex};
+use windows::{core::*, Win32::{Foundation::*, System::{Com::*, Ole::*, Variant::*}, UI::{Controls::*, Shell::{Common::ITEMIDLIST, *}, WindowsAndMessaging::*}}};
 
 struct Reg { sw: IShellWindows, cookie: i32, live: bool, desktop_pidl: bool } // live: the window whose folder changes (not a stand-in)
 thread_local! { static REG: RefCell<Vec<Reg>> = const { RefCell::new(Vec::new()) }; }
@@ -29,13 +21,9 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> { s.encode_wide().chain([0]).collect() 
 pub(crate) fn norm_dir_key(s: &str) -> String {
     let low = s.replace('/', "\\").to_ascii_lowercase();
     let trimmed = low.trim_end_matches('\\');
-    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
-        format!("{trimmed}\\")
-    } else if trimmed.is_empty() && !low.is_empty() {
-        "\\".into()
-    } else {
-        trimmed.to_string()
-    }
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' { format!("{trimmed}\\") }
+    else if trimmed.is_empty() && !low.is_empty() { "\\".into() }
+    else { trimmed.to_string() }
 }
 
 fn pidl_variant(dir: &Path, desktop_pidl: bool) -> Option<VARIANT> {
@@ -60,7 +48,7 @@ fn pidl_variant(dir: &Path, desktop_pidl: bool) -> Option<VARIANT> {
     }
 }
 
-fn add(hwnd: isize, dir: &Path, resident: bool, desktop_pidl: bool) -> Result<()> {
+pub(super) fn add(hwnd: isize, dir: &Path, resident: bool, desktop_pidl: bool) -> Result<()> {
     unsafe {
         let location = pidl_variant(dir, desktop_pidl).ok_or(E_INVALIDARG)?;
         let sw: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
@@ -73,15 +61,6 @@ fn add(hwnd: isize, dir: &Path, resident: bool, desktop_pidl: bool) -> Result<()
         REG.with_borrow_mut(|r| r.push(Reg { sw, cookie, live: !resident, desktop_pidl }));
     }
     Ok(())
-}
-
-/// Registers the window (call once, after the folder is shown, on the UI thread).
-pub fn register(hwnd: isize) {
-    let dir = DIR.lock().unwrap().clone();
-    // Keep the canonical ID for other shell callers, and the desktop-parsed ID for Chromium.
-    for desktop_pidl in [false, true] {
-        let _ = add(hwnd, Path::new(&dir), false, desktop_pidl);
-    }
 }
 
 /// The always-running desktop process: stand-ins for `dirs`, so "Show in folder" there opens a window on the file.
@@ -97,19 +76,31 @@ pub fn register_resident(dirs: &[PathBuf]) {
     }
 }
 
-/// The window now shows `dir`: the shell matches later requests against it.
-pub fn navigated(dir: &Path) {
-    *DIR.lock().unwrap() = dir.to_string_lossy().into_owned();
-    REG.with_borrow(|rs| {
-        for r in rs.iter().filter(|r| r.live) {
-            if let Some(location) = pidl_variant(dir, r.desktop_pidl) {
-                unsafe { let _ = r.sw.OnNavigate(r.cookie, &location); }
-            }
-        }
-    });
+/// Keep the live browser's path current even on partial success, but memoize only a complete pair.
+fn publish_both(dir: &Path, publish: impl FnMut(bool) -> bool) -> bool {
+    let prev = std::mem::replace(&mut *DIR.lock().unwrap(), dir.to_string_lossy().into_owned());
+    let published = [false, true].map(publish); // canonical PIDL and Chromium's desktop-parsed PIDL
+    if published == [false, false] { *DIR.lock().unwrap() = prev; }
+    published == [true, true]
 }
 
-pub fn revoke() {
+pub fn navigated(hwnd: isize, dir: &Path) -> bool {
+    if crate::desk() || hwnd == 0 { return false; }
+    publish_both(dir, |desktop_pidl| {
+        // Take just this live registration out while calling COM. Leave resident stand-ins alone.
+        let live = REG.with_borrow_mut(|rs| rs.iter().position(|r| r.live && r.desktop_pidl == desktop_pidl).map(|i| rs.swap_remove(i)));
+        let Some(r) = live else { return add(hwnd, dir, false, desktop_pidl).is_ok() };
+        if let Some(loc) = pidl_variant(dir, desktop_pidl) && unsafe { r.sw.OnNavigate(r.cookie, &loc) }.is_ok() {
+            REG.with_borrow_mut(|rs| rs.push(r));
+            true
+        } else {
+            unsafe { let _ = r.sw.Revoke(r.cookie); } // a retry will register this variant afresh
+            false
+        }
+    })
+}
+
+pub(super) fn revoke() {
     for r in REG.take() { unsafe { let _ = r.sw.Revoke(r.cookie); } }
 }
 
@@ -191,12 +182,8 @@ impl IShellView_Impl for View_Impl {
     fn SaveViewState(&self) -> Result<()> { Ok(()) }
     fn SelectItem(&self, pidl: *const ITEMIDLIST, _flags: u32) -> Result<()> {
         let path = item_path(pidl, &cur(&self.dir)).ok_or(E_FAIL)?;
-        if self.resident {
-            let exe = std::env::current_exe().map_err(|_| E_FAIL)?;
-            std::process::Command::new(exe).raw_arg(format!("/select,\"{}\"", path.display())).spawn().map_err(|_| E_FAIL)?;
-        } else {
-            crate::wm::SHELL_SELECT.post(self.hwnd, path).map_err(|_| E_FAIL)?;
-        }
+        if self.resident { crate::startup::on_resident_select(&path, &cur(&self.dir))?; }
+        else { crate::wm::SHELL_SELECT.post(self.hwnd, path).map_err(|_| E_FAIL)?; }
         Ok(())
     }
     fn GetItemObject(&self, _: &_SVGIO, _: *const GUID, _: *mut *mut c_void) -> Result<()> { nope() }
@@ -314,5 +301,33 @@ mod tests {
         assert_eq!(norm_dir_key(r"c:/"), r"c:\");
         assert_eq!(norm_dir_key(r"D:\Games\"), r"d:\games");
         assert_eq!(norm_dir_key(r"d:/games"), r"d:\games");
+    }
+
+    #[test]
+    fn partial_navigation_keeps_the_live_path_but_requires_both_pidls_for_success() {
+        let _lock = crate::wm::LISTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = super::DIR.lock().unwrap().clone();
+        let dir = std::path::Path::new(r"C:\Current");
+        for missing in [false, true] {
+            *super::DIR.lock().unwrap() = r"C:\Old".into();
+            let mut attempted = Vec::new();
+            assert!(!super::publish_both(dir, |desktop| { attempted.push(desktop); desktop != missing }));
+            assert_eq!(attempted, [false, true]);
+            assert_eq!(super::cur(""), r"C:\Current");
+            assert!(super::publish_both(dir, |_| true), "both variants are ready on retry");
+        }
+        *super::DIR.lock().unwrap() = prev;
+    }
+
+    #[test]
+    fn failed_navigation_restores_previous_registered_dir() {
+        let _lock = crate::wm::LISTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = super::DIR.lock().unwrap().clone();
+        *super::DIR.lock().unwrap() = r"C:\Registered".into();
+        let target = std::path::Path::new(r"C:\FailedTarget");
+        assert!(!super::navigated(0, target));
+        assert!(!super::publish_both(target, |_| false));
+        assert_eq!(super::DIR.lock().unwrap().as_str(), r"C:\Registered");
+        *super::DIR.lock().unwrap() = prev;
     }
 }

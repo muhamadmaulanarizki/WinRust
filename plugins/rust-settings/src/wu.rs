@@ -2,7 +2,8 @@
 //! Searching and installing take minutes, so they run in a thread; the window shows `state()`. Installing needs administrator
 //! rights (Windows says "access denied" otherwise, which is reported as such).
 //! Like the Settings app, the updates Windows installs by itself ("Available updates") are kept apart from the optional
-//! ones ("Optional updates": drivers, previews and the like), which are installed only when picked one by one (#335).
+//! ones ("Optional updates": drivers, previews and the like), which are installed only when picked, one by one or all at
+//! once, or with "Install all now" (#335).
 use std::sync::Mutex;
 use windows::{
     Win32::System::{
@@ -29,6 +30,14 @@ pub struct State {
     pub note: String,              // the result of the last action
 }
 
+/// What `install` installs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Which {
+    Available, // what Windows would install by itself
+    Picked,    // the optional ones picked
+    All,       // both, whatever is picked
+}
+
 static STATE: Mutex<State> = Mutex::new(State { busy: None, found: None, picked: Vec::new(), note: String::new() });
 
 pub fn state() -> State {
@@ -49,6 +58,37 @@ pub fn pick(id: &str) {
     });
 }
 
+/// Picks every optional update, or unpicks them when all are picked.
+pub fn pick_all() {
+    with(|s| s.picked = if s.all_picked() { Vec::new() } else { s.optional_ids() });
+}
+
+impl State {
+    fn optional_ids(&self) -> Vec<String> {
+        self.found.iter().flatten().filter(|f| f.optional).map(|f| f.id.clone()).collect()
+    }
+
+    /// Every optional update is picked (false when there is none).
+    pub fn all_picked(&self) -> bool {
+        let ids = self.optional_ids();
+        !ids.is_empty() && ids.iter().all(|id| self.picked.contains(id))
+    }
+
+    /// The optional updates that `which` installs, by id. `All` means the ones on the list at the click: `install` searches
+    /// again, and a driver that turns up only then was never shown to the user.
+    fn optional_for(&self, which: Which) -> Vec<String> {
+        match which {
+            Which::Available => Vec::new(),
+            Which::Picked => self.picked.clone(),
+            Which::All => self.optional_ids(),
+        }
+    }
+}
+
+fn wanted(f: &Found, which: Which, optional: &[String]) -> bool {
+    if f.optional { optional.contains(&f.id) } else { which != Which::Picked }
+}
+
 fn session() -> windows::core::Result<IUpdateSession> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -59,6 +99,23 @@ fn session() -> windows::core::Result<IUpdateSession> {
 fn search(s: &IUpdateSession) -> windows::core::Result<IUpdateCollection> {
     // no Type filter: drivers and firmware too, as Windows Update itself offers them (#100); they land among the optional ones
     unsafe { s.CreateUpdateSearcher()?.Search(&BSTR::from("IsInstalled=0 and IsHidden=0"))?.Updates() }
+}
+
+/// The day (local time) Windows last looked for updates by itself or on request, "2026-12-22".
+pub fn last_check() -> Option<String> {
+    use windows::Win32::System::Variant::{VT_DATE, VariantTimeToSystemTime};
+    unsafe {
+        let au: IAutomaticUpdates2 = CoCreateInstance(&AutomaticUpdates, None, CLSCTX_INPROC_SERVER).ok()?;
+        let v = au.Results().ok()?.LastSearchSuccessDate().ok()?;
+        let v = &v.Anonymous.Anonymous;
+        let mut utc = std::mem::zeroed();
+        if v.vt != VT_DATE || VariantTimeToSystemTime(v.Anonymous.date, &mut utc) == 0 {
+            return None;
+        }
+        let mut t = std::mem::zeroed();
+        windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime(None, &utc, &mut t).ok()?;
+        Some(format!("{}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay))
+    }
 }
 
 /// Optional: Windows would not install it by itself. It is not selected automatically (`AutoSelectOnWebSites`: driver
@@ -92,7 +149,7 @@ pub fn available(found: &[Found]) -> usize {
 
 fn err_text(e: &windows::core::Error) -> String {
     if e.code().0 as u32 == 0x8007_0005 {
-        t!("Нужны права администратора", "Administrator rights are needed", ja: "管理者権限が必要です", pt: "São necessários direitos de administrador", zh: "需要管理员权限", es: "Se necesitan permisos de administrador", de: "Administratorrechte sind erforderlich", fr: "Droits d’administrateur requis", tr: "Yönetici izni gerekiyor", tw: "需要系統管理員權限", uk: "Потрібні права адміністратора").into()
+        t!("Нужны права администратора", "Administrator rights are needed", ar: "يلزم توفر حقوق المسؤول", ja: "管理者権限が必要です", pt: "São necessários direitos de administrador", zh: "需要管理员权限", es: "Se necesitan permisos de administrador", de: "Administratorrechte sind erforderlich", fr: "Droits d’administrateur requis", tr: "Yönetici izni gerekiyor", tw: "需要系統管理員權限", uk: "Потрібні права адміністратора", pl: "Wymagane są uprawnienia administratora").into()
     } else {
         e.message()
     }
@@ -118,14 +175,14 @@ fn start(what: &str, done: impl FnOnce() + Send + 'static, job: impl FnOnce() ->
 
 /// Looks for updates.
 pub fn check(done: impl FnOnce() + Send + 'static) {
-    start(t!("Поиск обновлений…", "Checking for updates…", ja: "更新プログラムを確認しています…", pt: "Verificando atualizações…", zh: "正在检查更新…", es: "Buscando actualizaciones…", de: "Suche nach Updates …", fr: "Recherche de mises à jour…", tr: "Güncellemeler denetleniyor…", tw: "正在檢查更新…", uk: "Пошук оновлень…"), done, || match session().and_then(|s| search(&s)) {
+    start(t!("Поиск обновлений…", "Checking for updates…", ar: "جارٍ التحقق من وجود تحديثات…", ja: "更新プログラムを確認しています…", pt: "Verificando atualizações…", zh: "正在检查更新…", es: "Buscando actualizaciones…", de: "Suche nach Updates …", fr: "Recherche de mises à jour…", tr: "Güncellemeler denetleniyor…", tw: "正在檢查更新…", uk: "Пошук оновлень…", pl: "Sprawdzanie aktualizacji…"), done, || match session().and_then(|s| search(&s)) {
         Ok(c) => {
             let t = list(&c);
             let n = available(&t);
             let note = if t.is_empty() {
-                t!("Обновлений нет: установлены все", "You're up to date", ja: "最新の状態です", pt: "Você está atualizado", zh: "已安装所有更新", es: "Estás al día", de: "Sie sind auf dem neuesten Stand", fr: "Votre système est à jour", tr: "Her şey güncel", tw: "您的裝置已是最新狀態", uk: "Оновлень немає: усе встановлено").into()
+                t!("Обновлений нет: установлены все", "You're up to date", ar: "جهازك محدّث", ja: "最新の状態です", pt: "Você está atualizado", zh: "已安装所有更新", es: "Estás al día", de: "Sie sind auf dem neuesten Stand", fr: "Votre système est à jour", tr: "Her şey güncel", tw: "您的裝置已是最新狀態", uk: "Оновлень немає: усе встановлено", pl: "Wszystko jest aktualne").into()
             } else {
-                tf!("Найдено обновлений: {}", "Updates found: {}", ja: "見つかった更新プログラム: {}", pt: "Atualizações encontradas: {}", zh: "找到更新：{}", es: "Actualizaciones encontradas: {}", de: "Gefundene Updates: {}", fr: "Mises à jour trouvées : {}", tr: "Bulunan güncellemeler: {}", tw: "找到更新：{}", uk: "Знайдено оновлень: {}", n) + &if n < t.len() { tf!(", необязательных: {}", ", optional: {}", ja: "、オプション: {}", pt: ", opcionais: {}", zh: "，可选：{}", tw: "，選用：{}", uk: ", необов'язкових: {}", t.len() - n) } else { String::new() }
+                tf!("Найдено обновлений: {}", "Updates found: {}", ar: "التحديثات الموجودة: {}", ja: "見つかった更新プログラム: {}", pt: "Atualizações encontradas: {}", zh: "找到更新：{}", es: "Actualizaciones encontradas: {}", de: "Gefundene Updates: {}", fr: "Mises à jour trouvées : {}", tr: "Bulunan güncellemeler: {}", tw: "找到更新：{}", uk: "Знайдено оновлень: {}", pl: "Znalezione aktualizacje: {}", n) + &if n < t.len() { tf!(", необязательных: {}", ", optional: {}", ar: "، اختياري: {}", ja: "、オプション: {}", pt: ", opcionais: {}", zh: "，可选：{}", es: ", opcionales: {}", tw: "，選用：{}", uk: ", необов'язкових: {}", fr: ", facultatives : {}", de: ", optional: {}", tr: ", isteğe bağlı: {}", pl: ", opcjonalne: {}", t.len() - n) } else { String::new() }
             };
             with(|s| {
                 s.picked.retain(|p| t.iter().any(|f| f.optional && &f.id == p)); // a pick survives a new search
@@ -133,7 +190,7 @@ pub fn check(done: impl FnOnce() + Send + 'static) {
             });
             note
         }
-        Err(e) => tf!("Не удалось проверить: {}", "Could not check: {}", ja: "確認できませんでした: {}", pt: "Não foi possível verificar: {}", zh: "无法检查：{}", es: "No se pudo comprobar: {}", de: "Prüfung nicht möglich: {}", fr: "Impossible de rechercher les mises à jour : {}", tr: "Denetlenemedi: {}", tw: "無法檢查：{}", uk: "Не вдалося перевірити: {}", err_text(&e)),
+        Err(e) => tf!("Не удалось проверить: {}", "Could not check: {}", ar: "تعذّر التحقق: {}", ja: "確認できませんでした: {}", pt: "Não foi possível verificar: {}", zh: "无法检查：{}", es: "No se pudo comprobar: {}", de: "Prüfung nicht möglich: {}", fr: "Impossible de rechercher les mises à jour : {}", tr: "Denetlenemedi: {}", tw: "無法檢查：{}", uk: "Не вдалося перевірити: {}", pl: "Nie udało się sprawdzić: {}", err_text(&e)),
     });
 }
 
@@ -142,17 +199,16 @@ fn agrees(title: &str, terms: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
     // shortcut: a message box cannot scroll, long terms are cut; a scrolling dialog if real updates need it
     let cut: String = terms.chars().take(2000).collect();
-    let text = tf!("{cut}\n\nПринять условия лицензии и установить?", "{cut}\n\nAccept the licence terms and install?", ja: "{cut}\n\nライセンス条項に同意してインストールしますか?", pt: "{cut}\n\nAceitar os termos de licença e instalar?", zh: "{cut}\n\n接受许可条款并安装吗？", es: "{cut}\n\n¿Aceptar los términos de licencia e instalar?", de: "{cut}\n\nLizenzbedingungen akzeptieren und installieren?", fr: "{cut}\n\nAccepter les termes de la licence et installer ?", tr: "{cut}\n\nLisans koşulları kabul edilip yüklensin mi?", tw: "{cut}\n\n接受授權條款並安裝嗎？", uk: "{cut}\n\nПрийняти умови ліцензії та встановити?");
+    let text = tf!("{cut}\n\nПринять условия лицензии и установить?", "{cut}\n\nAccept the licence terms and install?", ar: "{cut}\n\nهل تقبل شروط الترخيص وتثبّت؟", ja: "{cut}\n\nライセンス条項に同意してインストールしますか?", pt: "{cut}\n\nAceitar os termos de licença e instalar?", zh: "{cut}\n\n接受许可条款并安装吗？", es: "{cut}\n\n¿Aceptar los términos de licencia e instalar?", de: "{cut}\n\nLizenzbedingungen akzeptieren und installieren?", fr: "{cut}\n\nAccepter les termes de la licence et installer ?", tr: "{cut}\n\nLisans koşulları kabul edilip yüklensin mi?", tw: "{cut}\n\n接受授權條款並安裝嗎？", uk: "{cut}\n\nПрийняти умови ліцензії та встановити?", pl: "{cut}\n\nZaakceptować postanowienia licencyjne i zainstalować?");
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let flags = MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
     unsafe { MessageBoxW(std::ptr::null_mut(), wide(&text).as_ptr(), wide(title).as_ptr(), flags) == IDYES }
 }
 
-/// Downloads and installs the updates Windows would install by itself (`picked` false), or the optional ones picked.
-pub fn install(picked: bool, done: impl FnOnce() + Send + 'static) {
-    let ids = state().picked;
-    start(t!("Загрузка и установка обновлений…", "Downloading and installing updates…", ja: "更新プログラムをダウンロードしてインストールしています…", pt: "Baixando e instalando atualizações…", zh: "正在下载并安装更新…", es: "Descargando e instalando actualizaciones…", de: "Updates werden heruntergeladen und installiert …", fr: "Téléchargement et installation des mises à jour…", tr: "Güncellemeler indiriliyor ve yükleniyor…", tw: "正在下載並安裝更新…", uk: "Завантаження та встановлення оновлень…"), done, move || {
-        let wanted = |f: &Found| if picked { f.optional && ids.contains(&f.id) } else { !f.optional };
+/// Downloads and installs the updates of `which`.
+pub fn install(which: Which, done: impl FnOnce() + Send + 'static) {
+    let optional = state().optional_for(which);
+    start(t!("Загрузка и установка обновлений…", "Downloading and installing updates…", ar: "جارٍ تنزيل التحديثات وتثبيتها…", ja: "更新プログラムをダウンロードしてインストールしています…", pt: "Baixando e instalando atualizações…", zh: "正在下载并安装更新…", es: "Descargando e instalando actualizaciones…", de: "Updates werden heruntergeladen und installiert …", fr: "Téléchargement et installation des mises à jour…", tr: "Güncellemeler indiriliyor ve yükleniyor…", tw: "正在下載並安裝更新…", uk: "Завантаження та встановлення оновлень…", pl: "Pobieranie i instalowanie aktualizacji…"), done, move || {
         let mut done_ids = Vec::new();
         let mut run = || -> windows::core::Result<String> {
             unsafe {
@@ -161,7 +217,7 @@ pub fn install(picked: bool, done: impl FnOnce() + Send + 'static) {
                 let found: IUpdateCollection = CoCreateInstance(&UpdateCollection, None, CLSCTX_INPROC_SERVER)?;
                 for i in 0..all.Count()? {
                     let u = all.get_Item(i)?;
-                    if let Some(f) = describe(&u).filter(|f| wanted(f)) {
+                    if let Some(f) = describe(&u).filter(|f| wanted(f, which, &optional)) {
                         if !u.EulaAccepted()?.as_bool() {
                             if !agrees(&f.title, &u.EulaText()?.to_string()) {
                                 continue;
@@ -173,7 +229,7 @@ pub fn install(picked: bool, done: impl FnOnce() + Send + 'static) {
                     }
                 }
                 if found.Count()? == 0 {
-                    return Ok(t!("Нечего устанавливать", "Nothing to install", ja: "インストールするものはありません", pt: "Nada para instalar", zh: "没有要安装的内容", tw: "沒有可安裝的項目", uk: "Немає чого встановлювати").into());
+                    return Ok(t!("Нечего устанавливать", "Nothing to install", ar: "لا شيء لتثبيته", ja: "インストールするものはありません", pt: "Nada para instalar", zh: "没有要安装的内容", es: "Nada que instalar", tw: "沒有可安裝的項目", uk: "Немає чого встановлювати", fr: "Rien à installer", de: "Nichts zu installieren", tr: "Yüklenecek bir şey yok", pl: "Nie ma nic do zainstalowania").into());
                 }
                 let d = s.CreateUpdateDownloader()?;
                 d.SetUpdates(&found)?;
@@ -190,9 +246,9 @@ pub fn install(picked: bool, done: impl FnOnce() + Send + 'static) {
                     ok
                 });
                 if done_ids.len() < asked {
-                    return Ok(tf!("Не установлено обновлений: {} из {}", "{} of {} updates were not installed", ja: "{} / {} 件の更新プログラムをインストールできませんでした", pt: "{} de {} atualizações não foram instaladas", zh: "有 {} 个更新未安装（共 {} 个）", es: "No se instalaron {} de {} actualizaciones", de: "{} von {} Updates wurden nicht installiert", fr: "{} mises à jour sur {} n’ont pas été installées", tr: "{}/{} güncelleme yüklenemedi", tw: "有 {} 個更新未安裝（共 {} 個）", uk: "Не встановлено оновлень: {} із {}", asked - done_ids.len(), asked));
+                    return Ok(tf!("Не установлено обновлений: {} из {}", "{} of {} updates were not installed", ar: "لم يُثبّت {} من {} تحديثات", ja: "{} / {} 件の更新プログラムをインストールできませんでした", pt: "{} de {} atualizações não foram instaladas", zh: "有 {} 个更新未安装（共 {} 个）", es: "No se instalaron {} de {} actualizaciones", de: "{} von {} Updates wurden nicht installiert", fr: "{} mises à jour sur {} n’ont pas été installées", tr: "{}/{} güncelleme yüklenemedi", tw: "有 {} 個更新未安裝（共 {} 個）", uk: "Не встановлено оновлень: {} із {}", pl: "Niezainstalowane aktualizacje: {} z {}", asked - done_ids.len(), asked));
                 }
-                Ok(if r.RebootRequired()?.as_bool() { t!("Установлено. Нужна перезагрузка", "Installed. Restart to finish", ja: "インストールしました。完了するには再起動してください", pt: "Instalado. Reinicie para concluir", zh: "安装完成，需要重启", es: "Instaladas. Reinicia para terminar", de: "Installiert. Neustart zum Abschließen", fr: "Installation terminée. Redémarrez pour terminer", tr: "Yüklendi. Tamamlamak için yeniden başlat", tw: "已安裝。請重新啟動以完成更新", uk: "Установлено. Потрібне перезавантаження").into() } else { t!("Обновления установлены", "Updates installed", ja: "更新プログラムをインストールしました", pt: "Atualizações instaladas", zh: "更新已安装", es: "Actualizaciones instaladas", de: "Updates installiert", fr: "Mises à jour installées", tr: "Güncellemeler yüklendi", tw: "更新已安裝", uk: "Оновлення встановлено").into() })
+                Ok(if r.RebootRequired()?.as_bool() { t!("Установлено. Нужна перезагрузка", "Installed. Restart to finish", ar: "تم التثبيت. أعد التشغيل للإنهاء", ja: "インストールしました。完了するには再起動してください", pt: "Instalado. Reinicie para concluir", zh: "安装完成，需要重启", es: "Instaladas. Reinicia para terminar", de: "Installiert. Neustart zum Abschließen", fr: "Installation terminée. Redémarrez pour terminer", tr: "Yüklendi. Tamamlamak için yeniden başlat", tw: "已安裝。請重新啟動以完成更新", uk: "Установлено. Потрібне перезавантаження", pl: "Zainstalowano. Uruchom ponownie, aby zakończyć").into() } else { t!("Обновления установлены", "Updates installed", ar: "تم تثبيت التحديثات", ja: "更新プログラムをインストールしました", pt: "Atualizações instaladas", zh: "更新已安装", es: "Actualizaciones instaladas", de: "Updates installiert", fr: "Mises à jour installées", tr: "Güncellemeler yüklendi", tw: "更新已安裝", uk: "Оновлення встановлено", pl: "Zainstalowano aktualizacje").into() })
             }
         };
         let r = run();
@@ -206,7 +262,59 @@ pub fn install(picked: bool, done: impl FnOnce() + Send + 'static) {
                 });
                 m
             }
-            Err(e) => tf!("Не удалось установить: {}", "Could not install: {}", ja: "インストールできませんでした: {}", pt: "Não foi possível instalar: {}", zh: "无法安装：{}", es: "No se pudo instalar: {}", de: "Installation nicht möglich: {}", fr: "Impossible d’installer les mises à jour : {}", tr: "Yüklenemedi: {}", tw: "無法安裝：{}", uk: "Не вдалося встановити: {}", err_text(&e)),
+            Err(e) => tf!("Не удалось установить: {}", "Could not install: {}", ar: "تعذّر التثبيت: {}", ja: "インストールできませんでした: {}", pt: "Não foi possível instalar: {}", zh: "无法安装：{}", es: "No se pudo instalar: {}", de: "Installation nicht möglich: {}", fr: "Impossible d’installer les mises à jour : {}", tr: "Yüklenemedi: {}", tw: "無法安裝：{}", uk: "Не вдалося встановити: {}", pl: "Nie udało się zainstalować: {}", err_text(&e)),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(id: &str, optional: bool) -> Found {
+        Found { id: id.into(), title: id.into(), optional, driver: optional }
+    }
+
+    fn found() -> State {
+        State { found: Some(vec![update("security", false), update("driver", true), update("preview", true)]), ..Default::default() }
+    }
+
+    /// The updates of a later search that `which`, clicked in `s`, installs.
+    fn installs(s: &State, which: Which, later: &[Found]) -> Vec<String> {
+        let optional = s.optional_for(which);
+        later.iter().filter(|f| wanted(f, which, &optional)).map(|f| f.id.clone()).collect()
+    }
+
+    #[test]
+    fn each_button_installs_its_own_updates() {
+        let mut s = found();
+        let list = s.found.clone().unwrap();
+        s.picked = vec!["preview".into()];
+        assert_eq!(installs(&s, Which::Available, &list), ["security"]);
+        assert_eq!(installs(&s, Which::Picked, &list), ["preview"]);
+        assert_eq!(installs(&s, Which::All, &list), ["security", "driver", "preview"]);
+        s.picked.clear();
+        assert_eq!(installs(&s, Which::All, &list), ["security", "driver", "preview"], "nothing has to be picked");
+    }
+
+    #[test]
+    fn an_optional_update_the_list_did_not_show_is_not_installed() {
+        let s = found();
+        let mut later = s.found.clone().unwrap();
+        later.extend([update("firmware", true), update("defender", false)]);
+        assert_eq!(installs(&s, Which::All, &later), ["security", "driver", "preview", "defender"]);
+    }
+
+    #[test]
+    fn all_picked_needs_every_optional_update() {
+        let mut s = found();
+        assert!(!s.all_picked());
+        s.picked = vec!["driver".into()];
+        assert!(!s.all_picked());
+        s.picked = s.optional_ids();
+        assert_eq!(s.picked, ["driver", "preview"], "never one that Windows installs by itself");
+        assert!(s.all_picked());
+        assert!(!State::default().all_picked(), "not looked yet");
+        assert!(!State { found: Some(vec![update("security", false)]), ..Default::default() }.all_picked(), "none is optional");
+    }
 }

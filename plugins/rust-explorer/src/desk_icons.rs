@@ -9,14 +9,16 @@ use crate::w;
 pub(crate) const PX_ARGB: i32 = 0x0026_200A;
 pub(crate) const PX_PARGB: i32 = 0x000E_200B;
 
-struct CachedIcon { px: i32, gp: *mut GpBitmap, _buf: Box<[u32]> }
+struct CachedIcon { gp: *mut GpBitmap, _buf: Box<[u32]> }
 impl Drop for CachedIcon {
     fn drop(&mut self) { if !self.gp.is_null() { unsafe { GdipDisposeImage(self.gp as *mut GpImage); } } }
 }
 
 thread_local! {
-    static CACHE: RefCell<HashMap<i32, CachedIcon>> = RefCell::new(HashMap::new());
+    // by image index and size: the same icon can be on two monitors with different scales
+    static CACHE: RefCell<HashMap<(i32, i32), CachedIcon>> = RefCell::new(HashMap::new());
     static PX: Cell<i32> = const { Cell::new(32) };
+    static DRAWN: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) }; // the sizes keep_sizes was last told of
 }
 
 /// Smallest shell image list whose native size is >= `px`.
@@ -103,7 +105,16 @@ unsafe fn build_scaled(idx: i32, px: i32) -> Option<(Box<[u32]>, *mut GpBitmap)>
         let fb = shil_icon(SHIL_EXTRALARGE as i32, idx);
         if !fb.is_null() { if let Some(e2) = extract_hicon(fb) { ext = Some(e2); } DestroyIcon(fb); }
     }
-    let (sw, sh, mut src_px) = ext?;
+    let (sw, sh, src_px) = ext?;
+    scale_to_px(sw, sh, src_px, px)
+}
+
+/// Pixel buffer (0xAARRGGBB, top-down) of an icon handle.
+pub(crate) unsafe fn hicon_pixels(hicon: HICON) -> Option<(i32, i32, Vec<u32>)> { extract_hicon(hicon) }
+
+/// Resizes a 32-bit icon's pixels into a `px` x `px` premultiplied GDI+ bitmap (bicubic) and its backing buffer.
+pub(crate) unsafe fn scale_to_px(sw: i32, sh: i32, mut src_px: Vec<u32>, px: i32) -> Option<(Box<[u32]>, *mut GpBitmap)> {
+    let px = px.max(1);
     let (mut src, mut dst) = (ptr::null_mut(), ptr::null_mut());
     if GdipCreateBitmapFromScan0(sw, sh, sw * 4, PX_ARGB, src_px.as_mut_ptr() as *mut u8, &mut src) != 0 || src.is_null() { return None; }
     let mut out = vec![0u32; (px * px) as usize].into_boxed_slice();
@@ -123,11 +134,17 @@ unsafe fn build_scaled(idx: i32, px: i32) -> Option<(Box<[u32]>, *mut GpBitmap)>
     Some((out, dst))
 }
 
-/// The icon at `idx` of the system image list as a `px` x `px` 32-bit premultiplied DIB (high-DPI source, uncached);
-/// the caller deletes it. Null when GDI+ is not running or the icon cannot be read.
-pub unsafe fn icon_hbitmap(idx: i32, px: i32) -> HBITMAP {
-    let Some((buf, gp)) = build_scaled(idx, px) else { return ptr::null_mut() };
+/// Premultiplied `px` x `px` 32-bit ARGB pixels of system icon `idx` (high-DPI source, uncached).
+/// Safe to run on a COM-initialized background thread when GDI+ is active.
+pub(crate) unsafe fn icon_pixels(idx: i32, px: i32) -> Option<Box<[u32]>> {
+    let (buf, gp) = build_scaled(idx, px)?;
     GdipDisposeImage(gp as *mut GpImage);
+    Some(buf)
+}
+
+/// Copies a `px` x `px` 32-bit premultiplied ARGB buffer into a new top-down DIB section; the caller deletes it.
+pub(crate) unsafe fn pixels_to_hbitmap(buf: &[u32], px: i32) -> HBITMAP {
+    if px <= 0 || buf.len() < (px as usize).saturating_mul(px as usize) { return ptr::null_mut(); }
     let mut bi: BITMAPINFO = std::mem::zeroed();
     bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: px, biHeight: -px, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
     let mut bits: *mut core::ffi::c_void = ptr::null_mut();
@@ -137,22 +154,36 @@ pub unsafe fn icon_hbitmap(idx: i32, px: i32) -> HBITMAP {
     dib
 }
 
+/// The icon at `idx` of the system image list as a `px` x `px` 32-bit premultiplied DIB (high-DPI source, uncached);
+/// the caller deletes it. Null when GDI+ is not running or the icon cannot be read.
+pub unsafe fn icon_hbitmap(idx: i32, px: i32) -> HBITMAP {
+    let Some(buf) = icon_pixels(idx, px) else { return ptr::null_mut() };
+    pixels_to_hbitmap(&buf, px)
+}
+
 pub unsafe fn clear_cache(new_px: i32) {
     PX.set(new_px.max(1));
     CACHE.with_borrow_mut(|m| m.clear());
 }
 
+/// The sizes the desktop draws now: drops the icons in those it drew before and no longer does (a monitor's scale changed).
+/// Other sizes stay: the fences keep theirs here too.
+pub(crate) fn keep_sizes(used: &[i32]) {
+    let before = DRAWN.replace(used.to_vec());
+    CACHE.with_borrow_mut(|m| m.retain(|(_, px), _| used.contains(px) || !before.contains(px)));
+}
+
 /// Cache-only icon lookup (never invokes Shell COM); callers holding a `RefCell` across paint call `ensure_cached` first (#722).
 pub(crate) fn get_cached(idx: i32, px: i32) -> *mut GpBitmap {
     if idx < 0 { return ptr::null_mut(); }
-    CACHE.with_borrow(|m| m.get(&idx).filter(|c| c.px == px).map_or(ptr::null_mut(), |c| c.gp))
+    CACHE.with_borrow(|m| m.get(&(idx, px)).map_or(ptr::null_mut(), |c| c.gp))
 }
 
 pub(crate) unsafe fn ensure_cached(idx: i32, px: i32) -> *mut GpBitmap {
     let hit = get_cached(idx, px);
     if !hit.is_null() || idx < 0 { return hit; }
     let Some((_buf, gp)) = build_scaled(idx, px) else { return ptr::null_mut() };
-    CACHE.with_borrow_mut(|m| { m.insert(idx, CachedIcon { px, gp, _buf }); });
+    CACHE.with_borrow_mut(|m| { m.insert((idx, px), CachedIcon { gp, _buf }); });
     gp
 }
 
@@ -219,6 +250,18 @@ mod tests {
         assert!(!is_jumbo_corner_icon(256, 256, &buf, 48));
         buf[200 * 256 + 200] = 0xFF33_6699;
         assert!(!is_jumbo_corner_icon(256, 256, &buf, 72));
+    }
+
+    #[test]
+    fn one_icon_is_cached_per_size_and_old_sizes_go() {
+        let icon = || CachedIcon { gp: ptr::null_mut(), _buf: Box::new([]) };
+        CACHE.with_borrow_mut(|m| for px in [72, 48, 60, 32] { m.insert((3, px), icon()); });
+        keep_sizes(&[72, 48, 60]);
+        keep_sizes(&[72, 48]); // 32: a fence's
+        let mut left: Vec<_> = CACHE.with_borrow(|m| m.keys().copied().collect());
+        left.sort_unstable();
+        assert_eq!(left, [(3, 32), (3, 48), (3, 72)]);
+        CACHE.with_borrow_mut(|m| m.clear());
     }
 
     #[test]

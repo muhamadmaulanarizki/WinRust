@@ -9,7 +9,20 @@ mod swap;
 mod engine;
 
 use ed25519_dalek::{Signer, SigningKey};
-use engine::{ReleaseConfig, ReleaseTransport, check_release, combine_outcomes, available_version, needs_update};
+use engine::{ReleaseConfig, ReleaseTransport, combine_outcomes, needs_update, place_own};
+
+fn available_version(base: &str, work: &Path, key: &str, current_ver: &str, transport: &impl ReleaseTransport) -> Result<Option<String>, String> {
+    engine::available_version_for(base, work, key, current_ver, false, transport)
+}
+
+fn check_release(
+    cfg: &ReleaseConfig<'_>,
+    transport: &impl ReleaseTransport,
+    resolve_targets: &impl Fn(&str) -> Vec<PathBuf>,
+    place_missing: &impl Fn(&Path, &Path) -> Result<(), String>,
+) -> Result<String, String> {
+    engine::check_release_with_restore(cfg, false, transport, resolve_targets, place_missing)
+}
 use manifest::{hex, sha256_hex};
 use std::{
     collections::HashMap,
@@ -67,10 +80,11 @@ fn swaps_outdated_exe_installs_companion_and_records_version() {
     let (transport, pubkey) = build_release(base, "v0.8.7", &[
         ("topbar.exe", b"new-topbar"),
         ("oxid-settings.exe", b"new-oxid"),
+        ("rusty-lyrics.exe", b"new-lyrics"),
         ("purge.exe", b"not-installed"),
     ]);
     let resolve = |name: &str| match name {
-        "topbar.exe" | "oxid-settings.exe" => vec![bar.join(name)],
+        "topbar.exe" | "oxid-settings.exe" | "rusty-lyrics.exe" => vec![bar.join(name)],
         "purge.exe" => vec![root.join("purge").join(name)],
         _ => vec![],
     };
@@ -81,8 +95,44 @@ fn swaps_outdated_exe_installs_companion_and_records_version() {
     assert!(!msg.contains("purge.exe"));
     assert_eq!(fs::read(bar.join("topbar.exe")).unwrap(), b"new-topbar");
     assert_eq!(fs::read(bar.join("oxid-settings.exe")).unwrap(), b"new-oxid");
+    assert_eq!(fs::read(bar.join("rusty-lyrics.exe")).unwrap(), b"new-lyrics");
     assert!(!root.join("purge").join("purge.exe").exists());
     assert_eq!(fs::read_to_string(home.join("version.txt")).unwrap(), "v0.8.7");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_installed_copy_is_replaced_while_it_runs() {
+    let root = temp_root("running");
+    let (new, dst) = (root.join("new.exe"), root.join("WinRust.exe"));
+    let old_bytes = fs::read(r"C:\Windows\System32\ping.exe").unwrap();
+    let new_bytes = [&old_bytes[..], b"new"].concat();
+    fs::write(&dst, &old_bytes).unwrap();
+    fs::write(&new, &new_bytes).unwrap();
+    let null = std::process::Stdio::null;
+    let mut watcher = std::process::Command::new(&dst).args(["-n", "60", "127.0.0.1"]).stdin(null()).stdout(null()).stderr(null()).spawn().unwrap();
+    let copied = copy_place(&new, &dst);
+    let placed = place_own(&new, &dst, &copy_place);
+    let again = place_own(&new, &dst, &copy_place); // the next plugin of the same run
+    let runs = watcher.try_wait().unwrap().is_none();
+    watcher.kill().unwrap();
+    watcher.wait().unwrap();
+    assert!(runs, "the program still ran while its exe was replaced");
+    assert!(copied.is_err(), "Windows does not let a plain copy overwrite a running exe");
+    assert_eq!((placed, again), (Ok(()), Ok(())));
+    assert!(fs::read(&dst).unwrap() == new_bytes);
+    assert!(fs::read(root.join("WinRust.exe.old")).unwrap() == old_bytes);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 3, "the second call leaves no further copy behind");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_missing_installed_copy_is_put_in_place() {
+    let root = temp_root("first");
+    let (new, dst) = (root.join("new.exe"), root.join("WinRust.exe"));
+    fs::write(&new, b"new").unwrap();
+    place_own(&new, &dst, &copy_place).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), b"new");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -125,6 +175,57 @@ fn available_version_only_reports_strictly_newer_releases() {
 }
 
 #[test]
+fn stage_two_checks_the_restored_exe_even_without_a_sweep() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = temp_root("direct-recovery");
+    let target = root.join("rs-shell.exe");
+    let sha = sha256_hex(b"new");
+    assert!(!needs_update("rs-shell.exe", &target, &sha).unwrap());
+    let backup = root.join("rs-shell.exe.old");
+    fs::write(&backup, b"old").unwrap();
+    let busy = fs::OpenOptions::new().read(true).share_mode(1).open(&backup).unwrap();
+    assert!(needs_update("rs-shell.exe", &target, &sha).is_err());
+    drop(busy);
+    assert!(needs_update("rs-shell.exe", &target, &sha).unwrap());
+    assert_eq!(fs::read(&target).unwrap(), b"old");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn locked_swap_backup_keeps_release_pending_until_recovery() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = temp_root("pending-recovery");
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    let target = root.join("rs-shell.exe");
+    let backup = root.join("rs-shell.exe.old42");
+    let marker = root.join("version.txt");
+    fs::write(&marker, "v0.8.7").unwrap();
+    fs::write(&backup, b"old").unwrap();
+    fs::write(root.join("rs-shell.exe.new"), b"staged").unwrap();
+    let busy = fs::OpenOptions::new().read(true).share_mode(1).open(&backup).unwrap();
+    swap::sweep_target(&target, true);
+    assert!(!target.exists() && backup.exists());
+
+    let base = "https://example.test/releases";
+    let (transport, key) = build_release(base, "v0.8.8", &[("rs-shell.exe", b"new")]);
+    let cfg = ReleaseConfig { base, work: &work, home: &root, running_own: None, key: &key, approved: None };
+    let resolve = |name: &str| vec![root.join(name)];
+    let result = check_release(&cfg, &transport, &resolve, &copy_place);
+    let recorded = fs::read_to_string(&marker).unwrap();
+    drop(busy);
+    swap::sweep_target(&target, true);
+    check_release(&cfg, &transport, &resolve, &copy_place).unwrap();
+    let installed = fs::read(&target).unwrap();
+    let _ = fs::remove_dir_all(&root);
+    let err = result.unwrap_err();
+    assert!(err.contains("rs-shell.exe"));
+    assert!(!err.contains(&winrust_common::install::up_to_date("v0.8.8")));
+    assert_eq!(recorded, "v0.8.7");
+    assert_eq!(installed, b"new");
+}
+
+#[test]
 fn unreadable_target_returns_error_and_does_not_advance_version_marker() {
     let root = temp_root("readerr");
     let (work, home, bar) = (root.join("work"), root.join("home"), root.join("topbar"));
@@ -159,7 +260,7 @@ fn manual_check_requires_consent_and_pins_the_version() {
     let work = temp_root("manual");
     let base = "https://example.test/releases";
     let (transport, key) = build_release(base, "v0.8.8", &[]);
-    let check = |current| engine::available_version(base, &work, &key, current, &transport);
+    let check = |current| available_version(base, &work, &key, current, &transport);
     let never = |_: &str| -> Result<String, String> { panic!("unexpected installation") };
     assert!(engine::manual_update(check("v0.8.7"), |_| false, never).unwrap().is_none());
     assert!(engine::manual_update(check("v0.8.8"), |_| panic!(), never).unwrap().is_none());
@@ -200,5 +301,113 @@ fn plugin_staleness_compares_installed_files_with_the_installer_payload() {
     // an older installer must not offer its payload as an update (#836)
     assert!(manifest::marker_outdated("v0.8.8", "v0.8.9"));
     assert!(!manifest::marker_outdated("v0.8.9", "v0.8.9"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn first_upgrade_seeds_plugins_marker_before_advancing_version_txt() {
+    let root = temp_root("plugins-seed");
+    let (work, home, bar) = (root.join("work"), root.join("home"), root.join("topbar"));
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bar).unwrap();
+    fs::write(home.join("version.txt"), "v0.8.9\r\n").unwrap();
+    fs::write(bar.join("WinRust.exe"), b"old-self").unwrap();
+
+    let base = "https://example.test/releases";
+    let (transport, pubkey) = build_release(base, "v0.9.0", &[("WinRust.exe", b"new-self")]);
+    let resolve = |name: &str| if name == "WinRust.exe" { vec![bar.join(name)] } else { vec![] };
+    let cfg = ReleaseConfig { base, work: &work, home: &home, running_own: None, key: &pubkey, approved: None };
+    check_release(&cfg, &transport, &resolve, &copy_place).unwrap();
+    assert_eq!(fs::read_to_string(home.join("version.txt")).unwrap(), "v0.9.0");
+    assert_eq!(fs::read_to_string(home.join("plugins.txt")).unwrap(), "v0.8.9");
+    // Probe against the seeded plugin marker still offers v0.9.0 for retry.
+    assert_eq!(available_version(base, &work, &pubkey, &fs::read_to_string(home.join("plugins.txt")).unwrap(), &transport).unwrap().as_deref(), Some("v0.9.0"));
+
+    // Existing plugins.txt must never be overwritten.
+    fs::write(home.join("version.txt"), "v0.8.9").unwrap();
+    fs::write(home.join("plugins.txt"), "v0.8.8").unwrap();
+    check_release(&cfg, &transport, &resolve, &copy_place).unwrap();
+    assert_eq!(fs::read_to_string(home.join("plugins.txt")).unwrap(), "v0.8.8");
+
+    // Failed target copy must not seed plugins.txt when version.txt does not advance.
+    let (fail_transport, fail_key) = build_release(base, "v0.9.1", &[("WinRust.exe", b"expected")]);
+    let mut bad = FakeTransport { files: fail_transport.files };
+    bad.files.insert(format!("{base}/download/v0.9.1/WinRust.exe"), b"tampered".to_vec());
+    fs::write(home.join("version.txt"), "v0.9.0").unwrap();
+    let _ = fs::remove_file(home.join("plugins.txt"));
+    let cfg = ReleaseConfig { base, work: &work, home: &home, running_own: None, key: &fail_key, approved: None };
+    assert!(check_release(&cfg, &bad, &resolve, &copy_place).is_err());
+    assert_eq!(fs::read_to_string(home.join("version.txt")).unwrap(), "v0.9.0");
+    assert!(!home.join("plugins.txt").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn explicit_stable_restore_keeps_ed25519_mandatory() {
+    let root = temp_root("restore");
+    let (work, home) = (root.join("work"), root.join("home"));
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("version.txt"), "v0.8.9").unwrap();
+    let target = root.join("WinRust.exe");
+    fs::write(&target, b"dev-bytes").unwrap();
+    let base = "https://example.test/releases";
+    let (transport, key) = build_release(base, "v0.8.9", &[("WinRust.exe", b"stable-bytes")]);
+    let cfg = ReleaseConfig { base, work: &work, home: &home, running_own: None, key: &key, approved: Some("v0.8.9") };
+
+    // Normal Stable check treats same version as up to date.
+    let res_normal = check_release(&cfg, &transport, &|_| vec![target.clone()], &copy_place).unwrap();
+    assert!(winrust_common::install::is_up_to_date(&res_normal));
+    assert_eq!(fs::read(&target).unwrap(), b"dev-bytes");
+
+    // Explicit restore with a wrong signing key is strictly refused.
+    let bad_key = "0".repeat(64);
+    let bad_cfg = ReleaseConfig { key: &bad_key, ..cfg };
+    assert!(engine::check_release_with_restore(&bad_cfg, true, &transport, &|_| vec![target.clone()], &copy_place).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"dev-bytes");
+
+    // Explicit restore with matching owner signature and exact approved version restores Stable.
+    assert!(engine::check_release_with_restore(&cfg, true, &transport, &|_| vec![target.clone()], &copy_place).is_ok());
+    assert_eq!(fs::read(&target).unwrap(), b"stable-bytes");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn wait_for_next_stable_allows_equal_semver_over_dev_build_but_refuses_downgrade() {
+    let root = temp_root("wait-equal");
+    let (work, home) = (root.join("work"), root.join("home"));
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("version.txt"), "v0.9.0").unwrap();
+    let dev = winrust_common::install::DevBuildIdentity {
+        commit_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        run_id: 700, run_number: 4500, arch: winrust_common::dev_updates::Arch::X64, version: "v0.9.0".into(),
+    };
+    winrust_common::install::write_dev_build_in(&home, &dev).unwrap();
+    let target = root.join("WinRust.exe");
+    fs::write(&target, b"dev-090").unwrap();
+    let base = "https://example.test/releases";
+    let (transport, key) = build_release(base, "v0.9.0", &[("WinRust.exe", b"stable-090")]);
+
+    // Probe allows equal semver only when allow_equal = true.
+    assert_eq!(engine::available_version_for(base, &work, &key, "v0.9.0", false, &transport).unwrap(), None);
+    assert_eq!(engine::available_version_for(base, &work, &key, "v0.9.0", true, &transport).unwrap().as_deref(), Some("v0.9.0"));
+
+    // Baseline v0.9.0 suppresses v0.9.0; baseline v0.8.10 allows replacing dev v0.9.0 with Stable v0.9.0.
+    let cfg = ReleaseConfig { base, work: &work, home: &home, running_own: None, key: &key, approved: None };
+    let skipped = engine::check_release_with_policy(&cfg, false, Some("v0.9.0"), &transport, &|_| vec![target.clone()], &copy_place).unwrap();
+    assert!(winrust_common::install::is_up_to_date(&skipped));
+    assert_eq!(fs::read(&target).unwrap(), b"dev-090");
+
+    let replaced = engine::check_release_with_policy(&cfg, false, Some("v0.8.10"), &transport, &|_| vec![target.clone()], &copy_place).unwrap();
+    assert!(replaced.contains("WinRust.exe"));
+    assert_eq!(fs::read(&target).unwrap(), b"stable-090");
+
+    // Older Stable v0.8.9 is still refused as Rollback even with a wait baseline of v0.8.8.
+    let (old_transport, old_key) = build_release(base, "v0.8.9", &[("WinRust.exe", b"old-089")]);
+    let old_cfg = ReleaseConfig { key: &old_key, ..cfg };
+    assert!(engine::check_release_with_policy(&old_cfg, false, Some("v0.8.8"), &old_transport, &|_| vec![target.clone()], &copy_place).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"stable-090");
     let _ = fs::remove_dir_all(&root);
 }

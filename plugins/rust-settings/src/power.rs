@@ -12,17 +12,21 @@ fn same(a: &GUID, b: &GUID) -> bool {
 }
 
 pub fn size(bytes: u64) -> String {
-    const GB: f64 = (1u64 << 30) as f64;
+    const MB: f64 = (1u64 << 20) as f64;
+    const GB: f64 = 1024.0 * MB;
     let b = bytes as f64;
-    if b >= 1024.0 * GB { format!("{:.2} TB", b / (1024.0 * GB)) } else { format!("{:.1} GB", b / GB) }
+    if b >= 1024.0 * GB { format!("{:.2} TB", b / (1024.0 * GB)) }
+    else if b >= GB { format!("{:.1} GB", b / GB) }
+    else if b >= MB { format!("{:.1} MB", b / MB) }
+    else { format!("{} KB", bytes.div_ceil(1024)) }
 }
 
 /// "73%, on battery" / "100%, plugged in" / "No battery".
 pub fn battery(on_ac: u8, flag: u8, percent: u8) -> String {
     if flag == 128 || flag == 255 || percent > 100 {
-        return t!("Нет батареи", "No battery", ja: "バッテリーなし", pt: "Sem bateria", zh: "无电池", es: "Sin batería", de: "Kein Akku", fr: "Aucune batterie", tr: "Pil yok", tw: "無電池", uk: "Немає батареї").into();
+        return t!("Нет батареи", "No battery", ar: "لا توجد بطارية", ja: "バッテリーなし", pt: "Sem bateria", zh: "无电池", es: "Sin batería", de: "Kein Akku", fr: "Aucune batterie", tr: "Pil yok", tw: "無電池", uk: "Немає батареї", pl: "Brak baterii").into();
     }
-    let src = if on_ac == 1 { t!("от сети", "plugged in", ja: "電源接続中", pt: "conectado à tomada", zh: "已接通电源", es: "enchufado", de: "am Netz", fr: "branché sur secteur", tr: "prize takılı", tw: "已接上電源", uk: "від мережі") } else { t!("от батареи", "on battery", ja: "バッテリー駆動", pt: "na bateria", zh: "使用电池", es: "con batería", de: "im Akkubetrieb", fr: "sur batterie", tr: "pilden çalışıyor", tw: "使用電池", uk: "від батареї") };
+    let src = if on_ac == 1 { t!("от сети", "plugged in", ar: "موصّل بالكهرباء", ja: "電源接続中", pt: "conectado à tomada", zh: "已接通电源", es: "enchufado", de: "am Netz", fr: "branché sur secteur", tr: "prize takılı", tw: "已接上電源", uk: "від мережі", pl: "zasilanie sieciowe") } else { t!("от батареи", "on battery", ar: "على البطارية", ja: "バッテリー駆動", pt: "na bateria", zh: "使用电池", es: "con batería", de: "im Akkubetrieb", fr: "sur batterie", tr: "pilden çalışıyor", tw: "使用電池", uk: "від батареї", pl: "zasilanie z baterii") };
     format!("{percent}%, {src}")
 }
 
@@ -32,6 +36,12 @@ pub fn battery_text() -> String {
         return "?".into();
     }
     battery(s.ACLineStatus, s.BatteryFlag, s.BatteryLifePercent)
+}
+
+/// The battery's charge; None without a battery.
+pub fn percent() -> Option<u8> {
+    let mut s: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    (unsafe { GetSystemPowerStatus(&mut s) } != 0 && s.BatteryFlag & 128 == 0 && s.BatteryLifePercent <= 100).then_some(s.BatteryLifePercent)
 }
 
 /// Fixed drives as (letter, free, total).
@@ -104,6 +114,18 @@ pub fn set_plan(i: usize) {
     }
 }
 
+/// The kind of plan the active one is or was made from: 0 power saver, 1 high performance, 2 balanced.
+pub fn plan_personality() -> Option<u32> {
+    const NO_SUBGROUP: GUID = GUID::from_u128(0xfea3413e_7e05_4911_9a71_700331f1c294);
+    const PERSONALITY: GUID = GUID::from_u128(0x245d8541_3943_4422_b025_13a784f679b7);
+    read_value((&NO_SUBGROUP, &PERSONALITY), on_battery())
+}
+
+pub fn has_battery() -> bool {
+    let mut c: SYSTEM_POWER_CAPABILITIES = unsafe { std::mem::zeroed() };
+    unsafe { GetPwrCapabilities(&mut c) && c.SystemBatteriesPresent }
+}
+
 /// Screen-off and sleep timeouts of the active plan (seconds; 0 = never).
 #[derive(Clone, Copy)]
 pub enum Timeout {
@@ -151,12 +173,17 @@ pub fn timeout_text(t: Timeout) -> String {
     timeout(t).map_or("?".into(), secs_text)
 }
 
+/// "5 min", "1 h 30 min", "30 s": every part of a value set elsewhere (powercfg) shows.
 fn secs_text(s: u32) -> String {
-    match s {
-        0 => t!("Никогда", "Never", ja: "なし", pt: "Nunca", zh: "从不", es: "Nunca", de: "Nie", fr: "Jamais", tr: "Asla", tw: "永不", uk: "Ніколи").into(),
-        s if s < 3600 => tf!("{} мин", "{} min", ja: "{} 分", pt: "{} min", zh: "{} min", de: "{} Min.", tr: "{} dk", tw: "{} 分鐘", uk: "{} хв", s / 60),
-        s => tf!("{} ч", "{} h", ja: "{} 時間", pt: "{} h", zh: "{} h", de: "{} Std.", tr: "{} sa", tw: "{} 小時", uk: "{} год", s / 3600),
+    if s == 0 {
+        return t!("Никогда", "Never", ar: "أبدًا", ja: "なし", pt: "Nunca", zh: "从不", es: "Nunca", de: "Nie", fr: "Jamais", tr: "Asla", tw: "永不", uk: "Ніколи", pl: "Nigdy").into();
     }
+    let (h, m, s) = (s / 3600, s % 3600 / 60, s % 60);
+    let mut parts = vec![];
+    if h > 0 { parts.push(tf!("{} ч", "{} h", ja: "{} 時間", de: "{} Std.", tr: "{} sa", tw: "{} 小時", uk: "{} год", pl: "{} godz.", h)); }
+    if m > 0 { parts.push(tf!("{} мин", "{} min", ja: "{} 分", de: "{} Min.", tr: "{} dk", tw: "{} 分鐘", uk: "{} хв", pl: "{} min", m)); }
+    if s > 0 { parts.push(tf!("{} с", "{} s", ja: "{} 秒", de: "{} Sek.", tr: "{} sn", tw: "{} 秒", uk: "{} с", pl: "{} s", s)); }
+    parts.join(" ")
 }
 
 /// The timeouts to pick from and the index of the current one (None: an unusual value set elsewhere).
@@ -196,10 +223,10 @@ pub fn lid_actions() -> Option<LidActions> {
 
 fn lid_name(value: u32) -> &'static str {
     match value {
-        0 => t!("Ничего не делать", "Do nothing", ja: "何もしない", pt: "Não fazer nada", cs: "Nedělat nic", es: "No hacer nada", de: "Nichts unternehmen", tr: "Hiçbir şey yapma", tw: "不執行動作", ko: "아무 작업 안 함", zh: "不采取任何操作", fr: "Ne rien faire", uk: "Нічого не робити"),
-        1 => t!("Сон", "Sleep", ja: "スリープ", pt: "Suspender", cs: "Režim spánku", es: "Suspender", de: "Energie sparen", tr: "Uyku", tw: "睡眠", ko: "절전", zh: "睡眠", fr: "Veille", uk: "Сон"),
-        2 => t!("Гибернация", "Hibernate", ja: "休止状態", pt: "Hibernar", cs: "Hibernovat", es: "Hibernar", de: "Ruhezustand", tr: "Hazırda beklet", tw: "休眠", ko: "최대 절전 모드", zh: "休眠", fr: "Veille prolongée", uk: "Гібернація"),
-        3 => t!("Завершение работы", "Shut down", ja: "シャットダウン", pt: "Desligar", cs: "Vypnout", es: "Apagar", de: "Herunterfahren", tr: "Kapat", tw: "關機", ko: "종료", zh: "关机", fr: "Arrêter", uk: "Завершити роботу"),
+        0 => t!("Ничего не делать", "Do nothing", ar: "لا تفعل شيئًا", ja: "何もしない", pt: "Não fazer nada", cs: "Nedělat nic", es: "No hacer nada", de: "Nichts unternehmen", tr: "Hiçbir şey yapma", tw: "不執行動作", ko: "아무 작업 안 함", zh: "不采取任何操作", fr: "Ne rien faire", uk: "Нічого не робити", pl: "Nic nie rób"),
+        1 => t!("Сон", "Sleep", ar: "السكون", ja: "スリープ", pt: "Suspender", cs: "Režim spánku", es: "Suspender", de: "Energie sparen", tr: "Uyku", tw: "睡眠", ko: "절전", zh: "睡眠", fr: "Veille", uk: "Сон", pl: "Uśpij"),
+        2 => t!("Гибернация", "Hibernate", ar: "الإسبات", ja: "休止状態", pt: "Hibernar", cs: "Hibernovat", es: "Hibernar", de: "Ruhezustand", tr: "Hazırda beklet", tw: "休眠", ko: "최대 절전 모드", zh: "休眠", fr: "Veille prolongée", uk: "Гібернація", pl: "Hibernuj"),
+        3 => t!("Завершение работы", "Shut down", ar: "إيقاف التشغيل", ja: "シャットダウン", pt: "Desligar", cs: "Vypnout", es: "Apagar", de: "Herunterfahren", tr: "Kapat", tw: "關機", ko: "종료", zh: "关机", fr: "Arrêter", uk: "Завершити роботу", pl: "Zamknij system"),
         _ => "?",
     }
 }
@@ -228,14 +255,53 @@ impl LidActions {
     }
 }
 
+const ENERGY_SAVER: GUID = GUID::from_u128(0xde830923_a562_41af_a086_e3a2c6bad2da);
+const SAVER_THRESHOLD: GUID = GUID::from_u128(0xe69653ca_cf7f_4f05_aa73_cb833fa90ad4);
+const SAVER_LEVELS: [u32; 7] = [0, 10, 20, 30, 40, 50, 100]; // the ones Windows Settings offers
+
+/// The battery level at which Windows itself turns energy saver on (0 = never), in the active plan. It is a value of the
+/// power plan, not of Explorer, and only the one for running on battery. None: no battery or no such setting.
+pub fn saver_at() -> Option<u32> {
+    let mut c: SYSTEM_POWER_CAPABILITIES = unsafe { std::mem::zeroed() };
+    (unsafe { GetPwrCapabilities(&mut c) } && c.SystemBatteriesPresent).then(|| read_value((&ENERGY_SAVER, &SAVER_THRESHOLD), true)).flatten()
+}
+
+fn saver_name(level: u32) -> String {
+    match level {
+        0 => secs_text(0), // Never
+        100.. => t!("Всегда", "Always", ar: "دائمًا", ja: "常に", pt: "Sempre", zh: "始终", cs: "Vždy", es: "Siempre", de: "Immer", fr: "Toujours", tr: "Her zaman", tw: "一律", ko: "항상", uk: "Завжди", pl: "Zawsze").into(),
+        n => format!("{n}%"),
+    }
+}
+
+pub fn saver_text() -> String {
+    saver_at().map_or("?".into(), saver_name)
+}
+
+/// The levels to pick from and the index of the current one (None: an unusual value set elsewhere).
+pub fn saver_levels() -> (Vec<String>, Option<usize>) {
+    let cur = saver_at();
+    (SAVER_LEVELS.iter().map(|&l| saver_name(l)).collect(), SAVER_LEVELS.iter().position(|&l| Some(l) == cur))
+}
+
+/// Sets entry `i` of `saver_levels()`; false when a group policy holds the setting or Windows refused it.
+pub fn set_saver_at(i: usize) -> bool {
+    SAVER_LEVELS.get(i).is_some_and(|&v| {
+        let allowed = unsafe { PowerSettingAccessCheck(ACCESS_DC_POWER_SETTING_INDEX, &SAVER_THRESHOLD) } == ERROR_SUCCESS;
+        allowed && write_value((&ENERGY_SAVER, &SAVER_THRESHOLD), true, v)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn sizes_read_in_gb_and_tb() {
+    fn sizes_read_in_kb_to_tb() {
         assert_eq!(size(500 << 30), "500.0 GB");
         assert_eq!(size(2 << 40), "2.00 TB");
+        assert_eq!((size(1 << 30), size(12 << 20)), ("1.0 GB".into(), "12.0 MB".into()));
+        assert_eq!((size(1500), size(1), size(0)), ("2 KB".into(), "1 KB".into(), "0 KB".into()));
     }
 
     #[test]
@@ -254,10 +320,17 @@ mod tests {
     }
 
     #[test]
+    fn energy_saver_levels_read_as_in_windows_settings() {
+        assert_eq!(SAVER_LEVELS.map(saver_name), ["Никогда", "10%", "20%", "30%", "40%", "50%", "Всегда"]);
+        assert_eq!(saver_name(25), "25%"); // set elsewhere (powercfg, a vendor's tool)
+    }
+
+    #[test]
     fn timeout_names() {
         assert_eq!(secs_text(0), "Никогда");
         assert_eq!(secs_text(300), "5 мин");
         assert_eq!(secs_text(3600), "1 ч");
+        assert_eq!((secs_text(5400), secs_text(30), secs_text(90)), ("1 ч 30 мин".into(), "30 с".into(), "1 мин 30 с".into()));
         assert_eq!(STEPS.len(), 10);
     }
 }
