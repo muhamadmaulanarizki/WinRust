@@ -6,6 +6,7 @@ mod journal;
 mod layout;
 mod plan;
 mod rules;
+mod watch;
 
 use std::path::Path;
 use windows_sys::Win32::Foundation::HWND;
@@ -36,4 +37,9 @@ pub(super) fn label() -> &'static str {
 /// Opens the native WinRust Smart File Organizer dialog for `dir`.
 pub(super) fn start(h: HWND, dir: &Path) {
     dialog::open(h, dir);
+}
+
+/// Starts the optional Auto Radar background watcher if any folder is enabled.
+pub(super) fn start_radar() {
+    watch::start_if_enabled();
 }

@@ -69,7 +69,8 @@ mod clipcue; // the cue on files waiting on the clipboard: cut = dimmed icon, co
 mod share; mod ownstyle; // ownstyle: the file manager's own theme (#1426)
 mod thumbq; // which picture is made next: the rows on screen first
 mod viewmode; mod selmenu; mod compact; // compact (#1786): "Decrease space between items", spacing numbers, pure and tested
-mod organize; // Smart File Organizer (preview + Undo Journal)
+mod organize; // Smart File Organizer (preview + Undo Journal + Auto Radar)
+mod cloud; // Cloud Hub (rclone-backed Google Drive / OneDrive / Dropbox)
 mod folder_dates; mod folders; // each folder's sort order, view and how often it is opened
 mod wm; mod runtime_guard; // custom: crash breadcrumbs and a message pump that survives GetMessageW errors
 use wm::{WM_DESKCHANGED, WM_DESTHUMB, WM_DIRSIZE, WM_GO, WM_JOB, WM_LABEL_FULL, WM_LOOK, WM_NAV, WM_NET, WM_PICTURE, WM_RENAMED, WM_RETRY, WM_SEARCH, WM_SELECT, WM_TAB, WM_TAB_DRAG, WM_TAB_DRAG_LEAVE, WM_TAB_MOVE, WM_THUMB, WM_THUMB_ICON};
@@ -195,7 +196,8 @@ fn main() {
             });
             // a folder opened from another app came up behind the window in front: Windows refused it the foreground (#272)
             if IsIconic(win) == 0 && GetForegroundWindow() != win { winrust_common::fg::force(win); }
-            jump_list::refresh(); win
+            jump_list::refresh();
+            organize::start_radar(); win
         };
         let mut msg = std::mem::zeroed();
         while runtime_guard::next_message(&mut msg) {

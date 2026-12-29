@@ -5,6 +5,7 @@ use super::journal;
 use super::layout::{Hot, Lay, ROW, lay};
 use super::plan::{FileEntry, MoveItem, build_plan, read_entries};
 use super::rules::RuleOptions;
+use super::watch;
 use crate::*;
 use std::cell::Cell;
 use windows_sys::Win32::{
@@ -22,6 +23,7 @@ struct Dlg {
     plan: Vec<MoveItem>,
     first: usize,
     can_undo: bool,
+    radar_on: bool,
     status: String,
     changed: bool,
     done: bool,
@@ -35,6 +37,7 @@ impl Dlg {
         self.plan = build_plan(&self.dir, &self.entries, self.opts, cur_exe.as_deref(), |p| p.exists());
         self.first = 0;
         self.can_undo = journal::has_batch_for(&self.dir);
+        self.radar_on = watch::is_watched(&self.dir);
     }
 }
 
@@ -70,8 +73,9 @@ unsafe fn draw(dc: HDC, rc: RECT, d: &Dlg) {
 
         SelectObject(dc, small as _);
         let toggles = [
-            (l.date_toggle, d.opts.date_subfolders, d.hot == Hot::DateToggle, t!("Подпапки по дате (YYYY-MM)", "Date subfolders (YYYY-MM)", id: "Subfolder tanggal (YYYY-MM)")),
-            (l.large_toggle, d.opts.isolate_large, d.hot == Hot::LargeToggle, t!("Крупные файлы (>100 МБ)", "Large files (>100 MB)", id: "File besar (>100 MB)")),
+            (l.date_toggle, d.opts.date_subfolders, d.hot == Hot::DateToggle, t!("Дата (YYYY-MM)", "Date (YYYY-MM)", id: "Tanggal (YYYY-MM)")),
+            (l.large_toggle, d.opts.isolate_large, d.hot == Hot::LargeToggle, t!("Крупные (>100 МБ)", "Large (>100 MB)", id: "Besar (>100 MB)")),
+            (l.radar_toggle, d.radar_on, d.hot == Hot::RadarToggle, t!("Авто-радар", "Auto Radar", id: "Auto Radar")),
         ];
         for (r, on, hot, lbl) in toggles {
             let bg = if on { mix(p.bg, p.accent, 0.25) } else { mix(p.bg, p.text, if hot { 0.11 } else { 0.05 }) };
@@ -214,6 +218,18 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> isiz
                     with(|d| { d.opts.isolate_large = !d.opts.isolate_large; d.status.clear(); d.rebuild(); });
                     InvalidateRect(hw, ptr::null(), 0);
                 }
+                Hot::RadarToggle => {
+                    with(|d| {
+                        let on = watch::toggle(&d.dir);
+                        d.radar_on = on;
+                        d.status = if on {
+                            t!("Авто-радар включён для этой папки", "Auto Radar enabled for this folder", id: "Auto Radar aktif untuk folder ini").to_string()
+                        } else {
+                            t!("Авто-радар выключен для этой папки", "Auto Radar disabled for this folder", id: "Auto Radar dimatikan untuk folder ini").to_string()
+                        };
+                    });
+                    InvalidateRect(hw, ptr::null(), 0);
+                }
                 Hot::Apply => do_apply(hw),
                 Hot::Undo => do_undo(hw),
                 Hot::Cancel => { with(|d| d.done = true); }
@@ -255,6 +271,7 @@ pub(super) fn open(h: HWND, dir: &Path) {
             plan: Vec::new(),
             first: 0,
             can_undo: false,
+            radar_on: false,
             status: String::new(),
             changed: false,
             done: false,
