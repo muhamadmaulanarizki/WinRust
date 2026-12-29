@@ -16,7 +16,9 @@
 // Side effect worth knowing: Edge shows "managed by your organization" while its two policies below are set.
 mod apply;
 mod catalog;
+mod cleaner;
 mod probe;
+mod regclean;
 mod undo;
 
 use apply::{apply, plan};
@@ -29,6 +31,22 @@ fn main() {
     winrust_common::launch::trust_env();
     winrust_common::utf8_console();
     let args: Vec<String> = winrust_common::launch::args().skip(1).collect();
+    if let Some(first) = args.first().map(String::as_str) {
+        if first == "clean" {
+            if let Err(e) = cleaner::run_cli(&args[1..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        if first == "regclean" {
+            if let Err(e) = regclean::run_cli(&args[1..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     let names: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let mut groups = vec![];
     for g in &names {
