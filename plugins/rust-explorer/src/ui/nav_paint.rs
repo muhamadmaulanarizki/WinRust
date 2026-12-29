@@ -39,7 +39,7 @@ pub(crate) unsafe fn paint_nav(hwnd: HWND) {
     let right = cr.right - sc(8) - nav_bar::room(&cr); // where the rows end
     NAV.with_borrow(|n| {
         let here = n.iter().enumerate().filter(|(_, it)| !it.path.as_os_str().is_empty() && is_inside(&cur, &it.path.to_string_lossy().to_lowercase())).max_by_key(|(_, it)| (it.path.as_os_str().len(), it.glyph != FAVORITE_GLYPH)).map(|(i, _)| i);
-        for (i, it, y) in pane_rows(n, cr.bottom, NAVSCROLL.get()) {
+        for (i, it, y) in pane_rows(n, (cr.bottom - sc(nav_gear::FOOTER_H)).max(0), NAVSCROLL.get()) {
             if this_pc(&it.path) { fill(dc, rc(sc(12), y, cr.right - sc(12), y + 1), pal().line, 0); }
             if it.path.as_os_str().is_empty() {
                 paint_heading(dc, it, i, y, right, hot, pin_hot, f_head, f_glyph);
@@ -91,6 +91,7 @@ pub(crate) unsafe fn paint_nav(hwnd: HWND) {
         }
     });
     nav_bar::paint(dc, &cr);
+    nav_gear::paint(dc, &cr);
     let grip = hv(4999, NAV_DRAG.get().is_some() || NAV_GRIP_HOT.get());
     let gw = if grip > 0.05 { sc(2).max(2) } else { 1 };
     fill(dc, rc(cr.right - gw, 0, cr.right, cr.bottom), mix(pal().line, pal().accent, grip), 0); // hairline/splitter between the pane and the list
@@ -167,12 +168,16 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             if nav_bar::drag(h, y) { return 0; }
-            let grip = NAVDRAG.get().is_none() && nav_on_grip(h, x);
-            let bar = nav_bar::point(h, NAVDRAG.get().is_none() && nav_bar::hit(h, x));
-            let k = if grip || bar { -1 } else { nav_row_at(y).map_or(-1, |i| i as i32) };
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            let gear = NAVDRAG.get().is_none() && nav_gear::hit_coords(&cr, x, y);
+            let grip = !gear && NAVDRAG.get().is_none() && nav_on_grip(h, x);
+            let bar = !gear && nav_bar::point(h, NAVDRAG.get().is_none() && nav_bar::hit(h, x));
+            let k = if gear || grip || bar { -1 } else { nav_row_at(y).map_or(-1, |i| i as i32) };
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
-            if NAVHOT.replace(k) != k || NAV_GRIP_HOT.replace(grip) != grip { InvalidateRect(h, ptr::null(), 0); }
+            let gear_changed = nav_gear::set_hot(gear);
+            if gear_changed || NAVHOT.replace(k) != k || NAV_GRIP_HOT.replace(grip) != grip { InvalidateRect(h, ptr::null(), 0); }
             // a pressed pin or favorite that moves past the drag distance is being dragged to another place in its list
             if let Some((i, y0, moving)) = NAVDRAG.get() {
                 if moving || (y - y0).abs() >= GetSystemMetrics(SM_CYDRAG) {
@@ -186,6 +191,7 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             NAVHOT.set(-1);
             NAV_GRIP_HOT.set(false);
             nav_bar::point(h, false);
+            nav_gear::clear_hot();
             InvalidateRect(h, ptr::null(), 0);
         }
         // one wheel notch (120) = two rows
@@ -260,6 +266,12 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONUP => {
             if nav_bar::release(h) { return 0; }
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            if NAV_DRAG.get().is_none() && NAVDRAG.get().is_none() && nav_gear::hit_coords(&cr, x, y) {
+                PostMessageW(GetParent(h), WM_UI, 36, h as isize);
+                return 0;
+            }
             if NAV_DRAG.take().is_some() {
                 ReleaseCapture();
                 places::save_nav_w(nav_w_cur());

@@ -10,6 +10,7 @@ mod app_menu;
 mod menu;
 pub(crate) mod shadow;
 pub(super) use menu::bg_menu;
+pub(crate) use menu::gear_menu;
 
 thread_local! {
     pub(super) static DESK_IL: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };

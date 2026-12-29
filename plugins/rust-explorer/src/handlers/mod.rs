@@ -197,6 +197,7 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
 }
             20 => { if let Some(p) = ui::nav_path(lp as usize) { if is_bin(&p) { activate(h, p, true); } else { open_path(h, p); } } } // a folder in the left pane
             23 => bg_menu(h, None), // the folder menu: a long list leaves no empty spot to right-click (#320)
+            36 => desktop::gear_menu(h, unsafe { ui::nav_gear::anchor_screen(lp as HWND) }),
             24 => new_menu(h, ui::new_menu_anchor()), // the New button's drop-down
             25 => {
                 let dir = cur_dir();

@@ -32,6 +32,7 @@ mod drives;
 mod nav_sections;
 pub(crate) mod drive_tiles;
 mod nav_bar;
+pub(crate) mod nav_gear;
 mod nav_layout;
 mod nav_paint;
 pub(crate) mod nav_icons;
