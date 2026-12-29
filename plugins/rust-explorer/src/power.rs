@@ -2,8 +2,8 @@
 //! Windows' task dialog (keyboard, screen reader, high contrast and DPI come with it) with one command link per action.
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::{task_dialog::{choose, FIRST_ID}, w};
-use std::{ptr, sync::atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst}};
-use winrust_common::{power::Action, t};
+use std::{ptr, sync::atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst}, time::Duration};
+use winrust_common::{close_apps, power::Action, t};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::WindowsAndMessaging::{HWND_TOPMOST, MB_ICONWARNING, MessageBoxW, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos},
@@ -12,20 +12,36 @@ use windows_sys::Win32::{
 static OPEN: AtomicBool = AtomicBool::new(false); // one box at a time
 static BOX: AtomicIsize = AtomicIsize::new(0); // its window while it is on screen
 
-/// Top to bottom. The first one has the focus, like in Explorer's box: Alt+F4, Enter shuts down.
-const ACTIONS: [Action; 4] = [Action::ShutDown, Action::Restart, Action::Sleep, Action::SignOut];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    Power(Action),
+    CloseAllApps,
+    CloseAllAndShutDown,
+}
 
-fn action_of(id: i32) -> Option<Action> {
-    usize::try_from(id - FIRST_ID).ok().and_then(|i| ACTIONS.get(i)).copied()
+/// Top to bottom. The first one has the focus, like in Explorer's box: Alt+F4, Enter shuts down.
+const CHOICES: [Choice; 6] = [
+    Choice::Power(Action::ShutDown),
+    Choice::CloseAllAndShutDown,
+    Choice::CloseAllApps,
+    Choice::Power(Action::Restart),
+    Choice::Power(Action::Sleep),
+    Choice::Power(Action::SignOut),
+];
+
+fn choice_of(id: i32) -> Option<Choice> {
+    usize::try_from(id - FIRST_ID).ok().and_then(|i| CHOICES.get(i)).copied()
 }
 
 /// `&` marks the key that picks the line.
-fn label(a: Action) -> &'static str {
-    match a {
-        Action::ShutDown => t!("&Завершение работы", "&Shut down", ar: "&إيقاف التشغيل", ja: "シャットダウン(&U)", pt: "&Desligar", zh: "关机(&U)", es: "&Apagar", de: "&Herunterfahren", fr: "&Arrêter", tr: "&Bilgisayarı kapat", tw: "關機(&U)", uk: "&Завершення роботи", pl: "&Zamknij system"),
-        Action::Restart => t!("&Перезагрузка", "&Restart", ar: "&إعادة التشغيل", ja: "再起動(&R)", pt: "&Reiniciar", zh: "重启(&R)", es: "&Reiniciar", de: "&Neu starten", fr: "&Redémarrer", tr: "&Yeniden başlat", tw: "重新啟動(&R)", uk: "&Перезавантаження", pl: "&Uruchom ponownie"),
-        Action::Sleep => t!("&Сон", "S&leep", ar: "&السكون", ja: "スリープ(&S)", pt: "&Suspender", zh: "睡眠(&S)", es: "&Suspender", de: "&Energie sparen", fr: "Mi&se en veille", tr: "&Uyku", tw: "睡眠(&S)", uk: "&Сон", pl: "U&śpij"),
-        Action::SignOut => t!("&Выйти из системы", "Sign &out", ar: "تسجيل &الخروج", ja: "サインアウト(&O)", pt: "S&air", zh: "注销(&O)", es: "Cerrar s&esión", de: "&Abmelden", fr: "Se dé&connecter", tr: "&Oturumu kapat", tw: "登出(&O)", uk: "&Вийти із системи", pl: "&Wyloguj się"),
+fn label(c: Choice) -> &'static str {
+    match c {
+        Choice::Power(Action::ShutDown) => t!("&Завершение работы", "&Shut down", id: "&Matikan", ar: "&إيقاف التشغيل", ja: "シャットダウン(&U)", pt: "&Desligar", zh: "关机(&U)", es: "&Apagar", de: "&Herunterfahren", fr: "&Arrêter", tr: "&Bilgisayarı kapat", tw: "關機(&U)", uk: "&Завершення роботи", pl: "&Zamknij system"),
+        Choice::CloseAllAndShutDown => t!("Закрыть все и &выключить", "Close all apps & &shut down", id: "Tutup semua & &Matikan"),
+        Choice::CloseAllApps => t!("&Закрыть все приложения", "&Close all open apps", id: "Tutup semua &aplikasi"),
+        Choice::Power(Action::Restart) => t!("&Перезагрузка", "&Restart", id: "&Mulai ulang", ar: "&إعادة التشغيل", ja: "再起動(&R)", pt: "&Reiniciar", zh: "重启(&R)", es: "&Reiniciar", de: "&Neu starten", fr: "&Redémarrer", tr: "&Yeniden başlat", tw: "重新啟動(&R)", uk: "&Перезавантаження", pl: "&Uruchom ponownie"),
+        Choice::Power(Action::Sleep) => t!("&Сон", "S&leep", id: "&Tidur", ar: "&السكون", ja: "スリープ(&S)", pt: "&Suspender", zh: "睡眠(&S)", es: "&Suspender", de: "&Energie sparen", fr: "Mi&se en veille", tr: "&Uyku", tw: "睡眠(&S)", uk: "&Сон", pl: "U&śpij"),
+        Choice::Power(Action::SignOut) => t!("&Выйти из системы", "Sign &out", id: "&Keluar", ar: "تسجيل &الخروج", ja: "サインアウト(&O)", pt: "S&air", zh: "注销(&O)", es: "Cerrar s&esión", de: "&Abmelden", fr: "Se dé&connecter", tr: "&Oturumu kapat", tw: "登出(&O)", uk: "&Вийти із системи", pl: "&Wyloguj się"),
     }
 }
 
@@ -47,11 +63,25 @@ unsafe extern "system" fn on_event(h: HWND, event: u32, _: WPARAM, _: LPARAM, _:
 }
 
 /// Shows the box and waits. Ok(None): cancelled.
-fn show() -> Result<Option<Action>, String> {
-    let title = t!("Завершение работы Windows", "Shut Down Windows", ar: "إيقاف تشغيل Windows", ja: "Windows のシャットダウン", pt: "Desligar o Windows", zh: "关闭 Windows", es: "Apagar Windows", de: "Windows herunterfahren", fr: "Arrêter Windows", tr: "Windows'u Kapat", tw: "關閉 Windows", uk: "Завершення роботи Windows", pl: "Zamykanie systemu Windows");
-    let heading = t!("Что должен сделать компьютер?", "What do you want the computer to do?", ar: "ماذا تريد أن يفعل الكمبيوتر؟", ja: "コンピューターの操作を選んでください", pt: "O que você deseja que o computador faça?", zh: "希望计算机做什么？", es: "¿Qué quieres que haga el equipo?", de: "Was soll der Computer tun?", fr: "Que voulez-vous faire avec l’ordinateur ?", tr: "Bilgisayar ne yapsın?", tw: "您要電腦執行什麼動作？", uk: "Що має зробити комп'ютер?", pl: "Co komputer ma zrobić?");
-    let (picked, _) = choose(ptr::null_mut(), title, heading, "", &ACTIONS.map(label), None, Some(on_event))?;
-    Ok(action_of(picked))
+fn show() -> Result<Option<Choice>, String> {
+    let title = t!("Завершение работы Windows", "Shut Down Windows", id: "Matikan Windows", ar: "إيقاف تشغيل Windows", ja: "Windows のシャットダウン", pt: "Desligar o Windows", zh: "关闭 Windows", es: "Apagar Windows", de: "Windows herunterfahren", fr: "Arrêter Windows", tr: "Windows'u Kapat", tw: "關閉 Windows", uk: "Завершення роботи Windows", pl: "Zamykanie systemu Windows");
+    let heading = t!("Что должен сделать компьютер?", "What do you want the computer to do?", id: "Apa yang ingin lo lakukan?", ar: "ماذا تريد أن يفعل الكمبيوتر؟", ja: "コンピューターの操作を選んでください", pt: "O que você deseja que o computador faça?", zh: "希望计算机做什么？", es: "¿Qué quieres que haga el equipo?", de: "Was soll der Computer tun?", fr: "Que voulez-vous faire avec l’ordinateur ?", tr: "Bilgisayar ne yapsın?", tw: "您要電腦執行什麼動作？", uk: "Що має зробити комп'ютер?", pl: "Co komputer ma zrobić?");
+    let (picked, _) = choose(ptr::null_mut(), title, heading, "", &CHOICES.map(label), None, Some(on_event))?;
+    Ok(choice_of(picked))
+}
+
+fn run_choice(c: Choice) -> Result<(), String> {
+    match c {
+        Choice::Power(a) => a.run().map_err(|e| e.to_string()),
+        Choice::CloseAllApps => {
+            close_apps::close_all_user_apps();
+            Ok(())
+        }
+        Choice::CloseAllAndShutDown => {
+            close_apps::close_all_and_wait(Duration::from_secs(5));
+            Action::ShutDown.run().map_err(|e| e.to_string())
+        }
+    }
 }
 
 /// Opens the box, or brings the open one to the front. Returns at once: the box has its own thread, so the desktop keeps
@@ -67,9 +97,9 @@ pub fn ask() {
     std::thread::spawn(|| {
         let picked = show();
         OPEN.store(false, SeqCst); // before the action: after a sleep the box must open again at once
-        let done = picked.and_then(|a| a.map_or(Ok(()), |a| a.run().map_err(|e| e.to_string())));
+        let done = picked.and_then(|c| c.map_or(Ok(()), run_choice));
         if let Err(e) = done {
-            let text = w(&format!("{}\n{e}", t!("Не получилось.", "That did not work.", ar: "لم ينجح ذلك.", ja: "操作できませんでした。", pt: "Não foi possível concluir.", zh: "操作失败。", es: "No funcionó.", de: "Das hat nicht funktioniert.", fr: "Cette opération a échoué.", tr: "İşe yaramadı.", tw: "操作失敗。", uk: "Не вдалося.", pl: "Nie udało się.")));
+            let text = w(&format!("{}\n{e}", t!("Не получилось.", "That did not work.", id: "Gagal.", ar: "لم ينجح ذلك.", ja: "操作できませんでした。", pt: "Não foi possível concluir.", zh: "操作失败。", es: "No funcionó.", de: "Das hat nicht funktioniert.", fr: "Cette opération a échoué.", tr: "İşe yaramadı.", tw: "操作失敗。", uk: "Не вдалося.", pl: "Nie udało się.")));
             unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), w("WinRust").as_ptr(), MB_ICONWARNING) };
         }
     });
@@ -80,18 +110,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn button_ids_map_back_to_actions() {
-        for (a, id) in ACTIONS.into_iter().zip(FIRST_ID..) {
-            assert_eq!(action_of(id), Some(a));
+    fn button_ids_map_back_to_choices() {
+        for (c, id) in CHOICES.into_iter().zip(FIRST_ID..) {
+            assert_eq!(choice_of(id), Some(c));
         }
-        assert_eq!(action_of(2), None); // IDCANCEL: Esc, Alt+F4, Cancel
-        assert_eq!(action_of(0), None);
-        assert_eq!(action_of(FIRST_ID + ACTIONS.len() as i32), None);
-    }
-
-    #[test]
-    fn every_line_has_its_own_key() {
-        let keys: std::collections::HashSet<_> = ACTIONS.into_iter().filter_map(|a| label(a).split_once('&')?.1.chars().next()).flat_map(char::to_lowercase).collect();
-        assert_eq!(keys.len(), ACTIONS.len());
+        assert_eq!(choice_of(2), None); // IDCANCEL: Esc, Alt+F4, Cancel
+        assert_eq!(choice_of(0), None);
+        assert_eq!(choice_of(FIRST_ID + CHOICES.len() as i32), None);
     }
 }

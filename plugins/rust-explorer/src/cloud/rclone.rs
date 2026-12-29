@@ -120,7 +120,7 @@ pub fn list_remotes(rclone: &Path) -> Result<Vec<String>, String> {
 pub fn list_files(rclone: &Path, remote: &str, subpath: &str) -> Result<Vec<RemoteEntry>, String> {
     let spec = remote_spec(remote, subpath);
     let out = Command::new(rclone)
-        .args(["lsf", "--format", "ps", "--separator", "\t", &spec])
+        .args(["lsf", "--format", "ps", "--separator", "\t", "--contimeout", "5s", "--timeout", "10s", "--retries", "1", "--low-level-retries", "1", &spec])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| e.to_string())?;

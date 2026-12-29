@@ -147,7 +147,7 @@ unsafe fn draw(dc: HDC, rc: RECT, d: &Dlg) {
         ui::fill(dc, l.download, dl_bg, ui::sc(8));
         ui::text(dc, t!("Скачать в Downloads", "Download to Downloads", id: "Unduh ke Downloads"), l.download, if can_dl { on_accent() } else { p.dim }, DT_CENTER);
 
-        let can_del = d.rclone.is_some() && d.active.is_some() && !d.busy;
+        let can_del = d.rclone.is_some() && d.active.is_some();
         ui::fill(dc, l.disconnect, mix(p.bg, p.text, if can_del && d.hot == Hot::Disconnect { 0.14 } else { 0.07 }), ui::sc(8));
         ui::text(dc, t!("Удалить аккаунт", "Remove account", id: "Hapus akun"), l.disconnect, if can_del { p.text } else { p.dim }, DT_CENTER);
 
@@ -278,8 +278,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> isiz
                 }
             }
             WM_LBUTTONUP => {
-                if with(|d| d.busy).unwrap_or(false) { return 0; }
-                match hit() {
+                let target = hit();
+                if with(|d| d.busy).unwrap_or(false) && !matches!(target, Hot::Disconnect | Hot::Close) { return 0; }
+                match target {
                     Hot::Install => spawn_task(hw, t!("Скачивание rclone…", "Downloading rclone…", id: "Mengunduh rclone…"), || TaskResult::Installed(rclone::install_rclone())),
                     Hot::Provider(i) => {
                         if let Some((rc, prov)) = with(|d| d.rclone.clone().map(|r| (r, PROVIDERS[i]))).flatten() {

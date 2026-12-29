@@ -19,6 +19,7 @@ pub mod barmenu;
 pub mod brightness;
 pub mod bt;
 pub mod calm;
+pub mod close_apps;
 pub mod crash;
 pub mod desktop;
 pub mod deskicons;
