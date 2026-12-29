@@ -82,6 +82,7 @@ pub fn nav_init(h: HWND) {
     if !section_folded(Section::Drives) {
         v.extend(drives.iter().filter(|d| d.icon != SIID_DRIVENET).map(drive_item));
     }
+    v.push(NavItem { title: "Cloud Hub".into(), path: PathBuf::from(crate::cloud::CLOUD_HUB), glyph: "\u{E753}", cap: None, sec: None });
     v.push(head(Section::Network, network_label()));
     if !section_folded(Section::Network) {
         v.push(NavItem { title: t!("Компьютеры в сети", "Network computers", ar: "أجهزة الشبكة", ja: "ネットワークのコンピューター", pt: "Computadores da rede", zh: "网络计算机", cs: "Počítače v síti", es: "Equipos de la red", de: "Netzwerkcomputer", fr: "Ordinateurs du réseau", tr: "Ağdaki bilgisayarlar", tw: "網路電腦", ko: "네트워크 컴퓨터", uk: "Комп'ютери в мережі", pl: "Komputery w sieci").into(), path: crate::NETWORK.into(), glyph: "\u{E968}", cap: None, sec: None });
