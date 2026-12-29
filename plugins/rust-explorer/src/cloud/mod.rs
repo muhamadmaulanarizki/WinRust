@@ -7,11 +7,27 @@ mod path;
 mod rclone;
 
 use crate::Row;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HWND;
 
 pub(crate) use path::{REMOTE_PREFIX, cloud_address, cloud_label, cloud_parent, is_cloud, split_cloud};
+
+const DIR_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn dir_cache() -> &'static Mutex<HashMap<(String, String), (Instant, Vec<Row>)>> {
+    static DIR_CACHE: OnceLock<Mutex<HashMap<(String, String), (Instant, Vec<Row>)>>> = OnceLock::new();
+    DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clears the cached listing for a single cloud folder (used on explicit Refresh / F5).
+pub(crate) fn invalidate_dir(remote: &str, subpath: &str) {
+    if let Ok(mut g) = dir_cache().lock() {
+        g.remove(&(remote.to_string(), subpath.to_string()));
+    }
+}
 
 /// Folder Tools menu id (disjoint from `selmenu` 67..=69, `organize` 70, `cleaner_ui` 72, `viewmode`, `ownstyle`).
 pub(super) const MENU_ID: usize = 71;
@@ -54,10 +70,19 @@ pub(super) fn set_cached_remotes(remotes: Vec<String>) {
 }
 
 /// Lists entries inside a cloud remote folder as Explorer `Row`s (runs on listing worker thread).
+/// Uses a short 60s in-memory cache so revisiting folders is instant; F5 invalidates the cache.
 pub(crate) fn list_rows(remote: &str, subpath: &str) -> Result<Vec<Row>, String> {
+    let key = (remote.to_string(), subpath.to_string());
+    if let Ok(g) = dir_cache().lock() {
+        if let Some((at, rows)) = g.get(&key) {
+            if at.elapsed() < DIR_CACHE_TTL {
+                return Ok(rows.clone());
+            }
+        }
+    }
     let exe = rclone::find_rclone().ok_or_else(|| "rclone.exe not found".to_string())?;
     let entries = rclone::list_files(&exe, remote, subpath)?;
-    Ok(entries
+    let rows: Vec<Row> = entries
         .into_iter()
         .map(|e| Row {
             display_date: None,
@@ -70,7 +95,11 @@ pub(crate) fn list_rows(remote: &str, subpath: &str) -> Result<Vec<Row>, String>
             hdr: false,
             grp: -1,
         })
-        .collect())
+        .collect();
+    if let Ok(mut g) = dir_cache().lock() {
+        g.insert(key, (Instant::now(), rows.clone()));
+    }
+    Ok(rows)
 }
 
 fn downloads_dir() -> PathBuf {

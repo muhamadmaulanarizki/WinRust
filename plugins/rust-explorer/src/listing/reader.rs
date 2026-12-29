@@ -81,7 +81,7 @@ pub(crate) fn go(h: HWND, dir: PathBuf) { go_then(h, dir, || ()); }
 /// `go`, and `then` once the folder is on screen.
 pub(crate) fn go_then(h: HWND, dir: PathBuf, then: impl FnOnce() + 'static) {
     let dir = folder_path::normalize(dir);
-    if is_network(&dir) { return front(h, dir, Box::new(then)); } // Windows looks for computers for seconds: the page says so meanwhile
+    if is_network(&dir) || cloud::is_cloud(&dir) { return front(h, dir, Box::new(then)); } // slow remote listing: show Loading… at once
     let here = |then: Box<dyn FnOnce()>| { load(h, dir.clone()); if cur_dir() == dir { then(); } };
     if ui_only(&dir) || dir == cur_dir() { return here(Box::new(then)); }
     if open(h, To::Here { trail: NAV.load(Relaxed) }, dir.clone(), Box::new(then)).is_err() { here(Box::new(|| ())); } // no thread to be had
@@ -161,6 +161,9 @@ pub(crate) fn reload_kept(h: HWND) {
 /// `reload`, and `then` once the new rows are on screen; not at all if the window went to another folder first.
 pub(crate) fn reload_then(h: HWND, then: impl FnOnce() + 'static) {
     let dir = cur_dir();
+    if let Some((remote, sub)) = cloud::split_cloud(&dir) {
+        cloud::invalidate_dir(&remote, &sub);
+    }
     if ui_only(&dir) { load(h, dir); return then(); }
     let (request, search) = (RELOADS.get().wrapping_add(1), ui::searching());
     RELOADS.set(request);
