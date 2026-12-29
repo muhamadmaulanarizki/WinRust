@@ -118,6 +118,7 @@ pub(crate) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         let tools = CreatePopupMenu();
         if real_dir { menu::item(tools, organize::MENU_ID, "\u{E8F1}", organize::label(), false); }
         menu::item(tools, cleaner_ui::MENU_ID, "\u{E74D}", cleaner_ui::label(), false);
+        menu::item(tools, cloud::MENU_ID, "\u{E753}", cloud::label(), false);
         if disk.is_some() { menu::item(tools, 6, "\u{EDA2}", t!("Занятое место (WinRust Disk)", "Disk usage (WinRust Disk)", ar: "استخدام القرص (WinRust Disk)", ja: "ディスク使用量 (WinRust Disk)", pt: "Uso do disco (WinRust Disk)", zh: "磁盘占用（WinRust Disk）", es: "Uso del disco (WinRust Disk)", de: "Speicherbelegung (WinRust Disk)", fr: "Utilisation du disque (WinRust Disk)", tr: "Disk kullanımı (WinRust Disk)", tw: "磁碟使用量（WinRust Disk）", uk: "Зайняте місце (WinRust Disk)", pl: "Użycie dysku (WinRust Disk)"), false); }
         if can_calc_folder_sizes(&cur_dir()) && ST.with_borrow(|st| st.rows.iter().chain(st.hidden.iter().flatten()).any(|r| r.dir && !r.hdr)) {
             menu::item(tools, 46, "\u{E9D9}", calc_all_sizes_label(), false);
@@ -293,6 +294,10 @@ pub(crate) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
             cleaner_ui::start(h, &dir);
             return;
         }
+        id if id == cloud::MENU_ID as i32 && !desk() => {
+            cloud::start_remote(h, None);
+            return;
+        }
         5 => properties(&dir),
         id if id == MENU_MORE as i32 && !desk() && real_dir => {
             try_shell_bg(h, &dir, false, menu_at);
@@ -347,7 +352,7 @@ mod tests {
         let bg_ids: &[usize] = &[
             1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
             20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 57, 58, 60, 61, 62, 63, 64, 65, 66, organize::MENU_ID, cleaner_ui::MENU_ID, 90, 91,
+            45, 46, 47, 48, 49, 57, 58, 60, 61, 62, 63, 64, 65, 66, organize::MENU_ID, cloud::MENU_ID, cleaner_ui::MENU_ID, 90, 91,
         ];
         for &id in bg_ids {
             assert!(!(viewmode::FIRST..=viewmode::CHECKS).contains(&id), "bg_menu id {id} collides with viewmode");

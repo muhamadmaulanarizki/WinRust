@@ -26,6 +26,7 @@ struct Dlg {
     rclone: Option<PathBuf>,
     remotes: Vec<String>,
     active: Option<usize>,
+    initial_remote: Option<String>,
     subpath: String,
     entries: Vec<RemoteEntry>,
     selected: Option<usize>,
@@ -198,16 +199,23 @@ unsafe fn handle_done(hw: HWND) {
         TaskResult::Connected(Ok(())) => load_remotes(hw),
         TaskResult::Connected(Err(e)) => { with(|d| d.status = format!("Connect error: {e}")); }
         TaskResult::Remotes(Ok(list)) => {
-            let first = list.first().cloned();
+            super::set_cached_remotes(list.clone());
+            let preferred = with(|d| d.initial_remote.take()).flatten();
+            let chosen_idx = preferred
+                .as_deref()
+                .and_then(|name| list.iter().position(|r| r.eq_ignore_ascii_case(name)))
+                .or_else(|| (!list.is_empty()).then_some(0));
+            let chosen_name = chosen_idx.and_then(|i| list.get(i).cloned());
             with(|d| {
                 d.remotes = list;
-                d.active = first.as_ref().map(|_| 0);
+                d.active = chosen_idx;
                 d.subpath.clear();
                 d.entries.clear();
                 d.selected = None;
                 d.status = if d.remotes.is_empty() { t!("Нет подключённых аккаунтов", "No remotes connected", id: "Belum ada akun terhubung").into() } else { String::new() };
             });
-            if let Some(r) = first { load_files(hw, r, String::new()); }
+            ui::nav_refresh();
+            if let Some(r) = chosen_name { load_files(hw, r, String::new()); }
         }
         TaskResult::Remotes(Err(e)) => { with(|d| d.status = format!("rclone error: {e}")); }
         TaskResult::Files(remote, subpath, Ok(entries)) => {
@@ -326,7 +334,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> isiz
 }
 
 /// Opens the native WinRust Cloud Hub dialog.
-pub(super) fn open(h: HWND) {
+pub(super) fn open(h: HWND, initial_remote: Option<String>) {
     unsafe {
         if let Some(win) = with(|d| d.win) { SetForegroundWindow(win); return; }
         let (inst, class) = (GetModuleHandleW(ptr::null()), w("RxCloudHub"));
@@ -339,7 +347,7 @@ pub(super) fn open(h: HWND) {
         let win = CreateWindowExW(ex, class.as_ptr(), w("Cloud Hub").as_ptr(), style, x, y, r.right - r.left, r.bottom - r.top, owner, ptr::null_mut(), inst, ptr::null());
         if win.is_null() { return; }
         let found = rclone::find_rclone();
-        DLG.set(Some(Dlg { win, rclone: found.clone(), remotes: Vec::new(), active: None, subpath: String::new(), entries: Vec::new(), selected: None, first: 0, busy: false, status: String::new(), rx: None, done: false, hot: Hot::None, tracking: false }));
+        DLG.set(Some(Dlg { win, rclone: found.clone(), remotes: Vec::new(), active: None, initial_remote, subpath: String::new(), entries: Vec::new(), selected: None, first: 0, busy: false, status: String::new(), rx: None, done: false, hot: Hot::None, tracking: false }));
         ui::dark_title(win);
         if !owner.is_null() { EnableWindow(owner, 0); }
         ShowWindow(win, SW_SHOW);
