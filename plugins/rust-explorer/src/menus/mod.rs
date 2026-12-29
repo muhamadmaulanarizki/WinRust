@@ -166,9 +166,35 @@ fn a_search_hit_is_worked_on_in_its_own_folder() {
     assert_eq!(item_folder(desktop, public, false), desktop);
 }
 
+/// The menu for rows inside a cloud folder.
+pub(super) fn cloud_menu(h: HWND, paths: &[PathBuf], at: Option<POINT>) {
+    let id = unsafe {
+        let m = CreatePopupMenu();
+        menu::item(m, 1, "\u{E8E5}", t!("Открыть", "Open", id: "Buka"), false);
+        menu::item(m, 2, "\u{E896}", t!("Скачать в Downloads", "Download to Downloads", id: "Unduh ke Downloads"), false);
+        menu::item(m, 3, "\u{E72C}", t!("Обновить", "Refresh", id: "Refresh"), false);
+        menu::track_at(h, m, at)
+    };
+    match id {
+        1 => if let [p] = paths {
+            let is_dir = ST.with_borrow(|st| st.rows.iter().any(|r| r.dir && crate::exact::row_path(&st.dir, &r.name) == *p));
+            unsafe { activate(h, p.clone(), is_dir) };
+        },
+        2 => for p in paths {
+            if let Some((remote, sub)) = cloud::split_cloud(p) {
+                let is_dir = ST.with_borrow(|st| st.rows.iter().any(|r| r.dir && crate::exact::row_path(&st.dir, &r.name) == *p));
+                cloud::download_item(h, remote, sub, String::new(), is_dir, false);
+            }
+        },
+        3 => reload_kept(h),
+        _ => {}
+    }
+}
+
 /// The menu for the selection: the short one first, the shell's own behind "Show more options".
 pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
     if zipx::split_zip(dir).is_some() { return zip_menu(h, paths, at); }
+    if cloud::is_cloud(dir) { return cloud_menu(h, paths, at); }
     let screens = match paths { [p] if is_wallpaper_image(p) => screen_wallpaper_items(), _ => Vec::new() };
     let mut extra = vec![
         (MENU_CMD, cmd_label()),

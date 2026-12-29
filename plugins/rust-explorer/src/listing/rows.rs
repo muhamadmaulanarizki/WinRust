@@ -161,6 +161,11 @@ fn read_sorted(dir: &PathBuf, (col, asc): (usize, bool), complete: bool) -> Resu
         sort_rows(&mut rows, col, asc, None);
         return Ok(rows);
     }
+    if let Some((remote, sub)) = cloud::split_cloud(dir) {
+        let mut rows = cloud::list_rows(&remote, &sub).map_err(|_| None)?;
+        sort_rows(&mut rows, col, asc, by);
+        return Ok(rows);
+    }
     if !desk() && !complete {
         if let Some((arc, inner)) = zipx::split_zip(dir) { // inside a .zip: its entries are the rows
             let mut rows: Vec<Row> = zipx::list_dir(&arc, &inner).map_err(|_| None)?.into_iter().map(|i| Row { display_date: None, name: i.name, dir: i.dir, size: if i.dir { SIZE_UNKNOWN } else { i.size }, time: zipx::dos_to_filetime(i.time), icon: -1, thumb: -2, hdr: false, grp: -1 }).collect();

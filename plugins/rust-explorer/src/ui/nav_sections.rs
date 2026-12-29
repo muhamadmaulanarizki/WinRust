@@ -10,7 +10,7 @@ mod save;
 pub(crate) use save::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Section { Quick, Drives, Network }
+pub enum Section { Quick, Drives, Cloud, Network }
 
 thread_local! { static FOLDED: Cell<u8> = const { Cell::new(0) }; }
 
@@ -81,14 +81,20 @@ pub fn nav_init(h: HWND) {
     v.push(head(Section::Drives, drives_label()));
     if !section_folded(Section::Drives) {
         v.extend(drives.iter().filter(|d| d.icon != SIID_DRIVENET).map(drive_item));
-        for remote in crate::cloud::cached_remotes() {
-            v.push(NavItem {
-                title: remote.clone(),
-                path: PathBuf::from(format!("{}{}", crate::cloud::REMOTE_PREFIX, remote)),
-                glyph: "\u{E753}",
-                cap: None,
-                sec: None,
-            });
+    }
+    let cloud_remotes = crate::cloud::cached_remotes();
+    if !cloud_remotes.is_empty() {
+        v.push(head(Section::Cloud, "Cloud Hub"));
+        if !section_folded(Section::Cloud) {
+            for remote in cloud_remotes {
+                v.push(NavItem {
+                    title: remote.clone(),
+                    path: PathBuf::from(format!("{}{}", crate::cloud::REMOTE_PREFIX, remote)),
+                    glyph: "\u{E753}",
+                    cap: None,
+                    sec: None,
+                });
+            }
         }
     }
     v.push(head(Section::Network, network_label()));

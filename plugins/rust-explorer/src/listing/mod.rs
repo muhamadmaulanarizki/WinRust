@@ -151,7 +151,7 @@ pub(super) fn same_path(a: &str, b: &str) -> bool { a.trim_end_matches(['\\', '/
 /// and the folder menu can switch grouping on everywhere (or off in Downloads).
 pub(super) fn group_by(dir: &Path) -> Option<Group> {
     if cfg!(test) || desk() || this_pc(dir) || ui::searching() { return None; }
-    if sh::is_portable(&dir.to_path_buf()) { return None; }
+    if sh::is_portable(&dir.to_path_buf()) || cloud::is_cloud(dir) { return None; }
     let downloads = is_downloads(dir);
     group_of_markers(downloads, if downloads { group_off_marker() } else { group_marker() }.exists(), group_type_marker(downloads).exists())
 }

@@ -102,7 +102,7 @@ pub(super) fn open_path(h: HWND, p: PathBuf) {
     } else if p.is_absolute() && !remote(&p) && p.is_file() && zipx::split_zip(&p).is_none() {
         unsafe { activate(h, p, false) }; // a file's path opens the file, as in Explorer
     // a full path is no command: `go` reads it on a worker, asking here would freeze the window on a mapped drive that is offline
-    } else if p.is_absolute() || no_folder(&p) || is_bin(&p) || sh::is_portable(&p) || zipx::split_zip(&p).is_some() {
+    } else if p.is_absolute() || no_folder(&p) || is_bin(&p) || sh::is_portable(&p) || cloud::is_cloud(&p) || zipx::split_zip(&p).is_some() {
         go(h, p);
     } else if !run_address_cmd(h, &p.to_string_lossy(), &cur_dir()) { go(h, typed::missing(p, &cur_dir())); }
 }

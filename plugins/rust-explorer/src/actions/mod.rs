@@ -200,6 +200,10 @@ pub(super) unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
     // a namespace row of the desktop (Recycle Bin, This PC, Control Panel, Network): desk_sys opens it, the rest of
     // this function only ever sees real files
     if activate_row(h, &p) { return; }
+    if let Some((remote, subpath)) = cloud::split_cloud(&p) {
+        if is_dir { return go(h, p); }
+        return cloud::download_item(h, remote, subpath, String::new(), false, true);
+    }
     // a file inside a zip: a real copy in the temp folder first
     if !is_dir && taken_by_job(h, std::slice::from_ref(&p), true) { return; }
     let p = match zip_names(std::slice::from_ref(&p)) {
