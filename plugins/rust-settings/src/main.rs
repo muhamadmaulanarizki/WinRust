@@ -139,6 +139,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--nightlight") {
         return ext::night_helper(); // the colour filter's background process, see ext.rs
     }
+    if args.get(1).map(String::as_str) == Some("--restore-wall") {
+        return live::restore_last(); // replay last Wallpaper Engine selection at sign-in
+    }
     // the bar's quick settings tile switches the same filter as the Display page
     if let [_, cmd, k] = &args[..] {
         if cmd == "--nightset" {

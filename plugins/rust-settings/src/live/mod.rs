@@ -9,11 +9,13 @@ use winrust_common::live_wallpaper::{Live, displays};
 
 
 mod engine;
+mod engine_persist;
 mod grid;
 use grid::grid;
 pub(crate) use grid::{PER_LINE, tile, toggle_all, trash};
 mod remove;
 pub use engine::{engine, open_engine};
+pub use engine_persist::restore_last;
 use engine::{engine_play, engine_preview, engine_rows, engine_shown, same};
 pub use remove::remove;
 pub(crate) use remove::{in_own, remove_hit};
