@@ -132,6 +132,7 @@ pub(crate) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         if can_calc_folder_sizes(&cur_dir()) && ST.with_borrow(|st| st.rows.iter().chain(st.hidden.iter().flatten()).any(|r| r.dir && !r.hdr)) {
             menu::item(m, 46, "\u{E9D9}", calc_all_sizes_label(), false);
         }
+        if real_dir { menu::item(m, organize::MENU_ID, "\u{E8F1}", organize::label(), false); }
         menu::item(m, 4, "\u{E72C}", t!("Обновить", "Refresh", ar: "التحديث", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理", uk: "Оновити", pl: "Odśwież"), false);
         if disk.is_some() { menu::item(m, 6, "\u{EDA2}", t!("Занятое место (WinRust Disk)", "Disk usage (WinRust Disk)", ar: "استخدام القرص (WinRust Disk)", ja: "ディスク使用量 (WinRust Disk)", pt: "Uso do disco (WinRust Disk)", zh: "磁盘占用（WinRust Disk）", es: "Uso del disco (WinRust Disk)", de: "Speicherbelegung (WinRust Disk)", fr: "Utilisation du disque (WinRust Disk)", tr: "Disk kullanımı (WinRust Disk)", tw: "磁碟使用量（WinRust Disk）", uk: "Зайняте місце (WinRust Disk)", pl: "Użycie dysku (WinRust Disk)"), false); }
         menu::item(m, 5, "\u{E946}", t!("Свойства", "Properties", ar: "خصائص", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容", uk: "Властивості", pl: "Właściwości"), false);
@@ -280,6 +281,10 @@ pub(crate) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         }
         28 => return undo_last(h),
         29 => return redo_last(h),
+        id if id == organize::MENU_ID as i32 && !desk() && real_dir => {
+            organize::start(h, &dir);
+            return;
+        }
         5 => properties(&dir),
         id if id == MENU_MORE as i32 && !desk() && real_dir => {
             try_shell_bg(h, &dir, false, menu_at);
@@ -334,7 +339,7 @@ mod tests {
         let bg_ids: &[usize] = &[
             1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
             20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 57, 58, 60, 61, 62, 63, 64, 65, 66, 90, 91,
+            45, 46, 47, 48, 49, 57, 58, 60, 61, 62, 63, 64, 65, 66, organize::MENU_ID, 90, 91,
         ];
         for &id in bg_ids {
             assert!(!(viewmode::FIRST..=viewmode::CHECKS).contains(&id), "bg_menu id {id} collides with viewmode");
