@@ -19,6 +19,7 @@ enum TaskResult {
     Remotes(Result<Vec<String>, String>),
     Files(String, String, Result<Vec<RemoteEntry>, String>),
     Downloaded(Result<String, String>),
+    Deleted(String, Result<(), String>),
 }
 
 struct Dlg {
@@ -146,6 +147,10 @@ unsafe fn draw(dc: HDC, rc: RECT, d: &Dlg) {
         ui::fill(dc, l.download, dl_bg, ui::sc(8));
         ui::text(dc, t!("Скачать в Downloads", "Download to Downloads", id: "Unduh ke Downloads"), l.download, if can_dl { on_accent() } else { p.dim }, DT_CENTER);
 
+        let can_del = d.rclone.is_some() && d.active.is_some() && !d.busy;
+        ui::fill(dc, l.disconnect, mix(p.bg, p.text, if can_del && d.hot == Hot::Disconnect { 0.14 } else { 0.07 }), ui::sc(8));
+        ui::text(dc, t!("Удалить аккаунт", "Remove account", id: "Hapus akun"), l.disconnect, if can_del { p.text } else { p.dim }, DT_CENTER);
+
         ui::fill(dc, l.refresh, mix(p.bg, p.text, if d.hot == Hot::Refresh && !d.busy { 0.14 } else { 0.07 }), ui::sc(8));
         ui::text(dc, t!("Обновить", "Refresh", id: "Refresh"), l.refresh, if d.rclone.is_some() { p.text } else { p.dim }, DT_CENTER);
 
@@ -224,6 +229,12 @@ unsafe fn handle_done(hw: HWND) {
         TaskResult::Files(_, _, Err(e)) => { with(|d| d.status = format!("List error: {e}")); }
         TaskResult::Downloaded(Ok(name)) => { with(|d| d.status = tf!("Скачано: {} → Downloads", "Downloaded: {} → Downloads", id: "Terunduh: {} → Downloads", name)); }
         TaskResult::Downloaded(Err(e)) => { with(|d| d.status = format!("Download error: {e}")); }
+        TaskResult::Deleted(name, Ok(())) => {
+            super::invalidate_remote(&name);
+            with(|d| d.status = tf!("Аккаунт удалён: {}", "Removed account: {}", id: "Akun dihapus: {}", name));
+            load_remotes(hw);
+        }
+        TaskResult::Deleted(_, Err(e)) => { with(|d| d.status = format!("Delete error: {e}")); }
     }
     unsafe { InvalidateRect(hw, ptr::null(), 0); }
 }
@@ -314,6 +325,19 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: usize, lp: isize) -> isiz
                             spawn_task(hw, t!("Скачивание…", "Downloading…", id: "Mengunduh…"), move || TaskResult::Downloaded(rclone::download_entry(&rc, &remote, &sub, &entry, &downloads_dir()).map(|_| name)));
                         }
                     }
+                    Hot::Disconnect => {
+                        if let Some((rc, name)) = with(|d| {
+                            let rc = d.rclone.clone()?;
+                            let name = d.active.and_then(|i| d.remotes.get(i).cloned())?;
+                            Some((rc, name))
+                        }).flatten() {
+                            let label = name.clone();
+                            spawn_task(hw, tf!("Удаление {}…", "Removing {}…", id: "Menghapus {}…", label), move || {
+                                let res = rclone::delete_remote(&rc, &name);
+                                TaskResult::Deleted(name, res)
+                            });
+                        }
+                    }
                     Hot::Refresh => {
                         if let Some((r, sub)) = with(|d| d.active.and_then(|i| d.remotes.get(i).cloned()).map(|r| (r, d.subpath.clone()))).flatten() {
                             load_files(hw, r, sub);
@@ -341,7 +365,7 @@ pub(super) fn open(h: HWND, initial_remote: Option<String>) {
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: class.as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         let owner = if desk() { ptr::null_mut() } else { GetAncestor(h, GA_ROOT) };
         let (style, ex) = (WS_POPUP | WS_CAPTION | WS_SYSMENU, WS_EX_DLGMODALFRAME);
-        let mut r = RECT { left: 0, top: 0, right: ui::sc(620), bottom: ui::sc(480) };
+        let mut r = RECT { left: 0, top: 0, right: ui::sc(680), bottom: ui::sc(480) };
         AdjustWindowRectEx(&mut r, style, 0, ex);
         let (x, y) = appchooser::centred(owner, r.right - r.left, r.bottom - r.top);
         let win = CreateWindowExW(ex, class.as_ptr(), w("Cloud Hub").as_ptr(), style, x, y, r.right - r.left, r.bottom - r.top, owner, ptr::null_mut(), inst, ptr::null());

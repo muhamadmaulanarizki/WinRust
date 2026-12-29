@@ -149,6 +149,19 @@ pub fn connect_provider(rclone: &Path, provider: Provider) -> Result<(), String>
     Ok(())
 }
 
+/// Deletes a configured `rclone` remote (`rclone config delete <name>`).
+pub fn delete_remote(rclone: &Path, name: &str) -> Result<(), String> {
+    let out = Command::new(rclone)
+        .args(["config", "delete", name])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 /// Copies a remote file or folder into `dest_dir`.
 pub fn download_entry(rclone: &Path, remote: &str, subpath: &str, entry: &RemoteEntry, dest_dir: &Path) -> Result<(), String> {
     let rel = if subpath.is_empty() { entry.name.clone() } else { format!("{}/{}", subpath.trim_matches('/'), entry.name) };

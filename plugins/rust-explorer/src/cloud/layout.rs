@@ -14,6 +14,7 @@ pub(super) enum Hot {
     Up,
     Row(usize),
     Download,
+    Disconnect,
     Refresh,
     Close,
 }
@@ -25,6 +26,7 @@ pub(super) struct Lay {
     pub(super) up_btn: RECT,
     pub(super) list: RECT,
     pub(super) download: RECT,
+    pub(super) disconnect: RECT,
     pub(super) refresh: RECT,
     pub(super) close: RECT,
 }
@@ -59,6 +61,7 @@ impl Lay {
                 if idx < row_count { return Hot::Row(idx); }
             }
             if can_dl && inside(self.download) { return Hot::Download; }
+            if remote_count > 0 && inside(self.disconnect) { return Hot::Disconnect; }
             if inside(self.refresh) { return Hot::Refresh; }
         }
         if inside(self.close) { Hot::Close } else { Hot::None }
@@ -83,6 +86,7 @@ pub(super) fn lay(w: i32, h: i32) -> Lay {
     let close = RECT { left: w - pad - ui::sc(92), top: btn_y, right: w - pad, bottom: btn_y + btn_h };
     let refresh = RECT { left: close.left - gap - ui::sc(96), top: btn_y, right: close.left - gap, bottom: btn_y + btn_h };
     let download = RECT { left: pad, top: btn_y, right: pad + ui::sc(168), bottom: btn_y + btn_h };
+    let disconnect = RECT { left: download.right + gap, top: btn_y, right: download.right + gap + ui::sc(112), bottom: btn_y + btn_h };
     let list = RECT { left: pad, top: up_btn.bottom + ui::sc(8), right: w - pad, bottom: btn_y - ui::sc(28) };
-    Lay { install, providers, remotes_row, up_btn, list, download, refresh, close }
+    Lay { install, providers, remotes_row, up_btn, list, download, disconnect, refresh, close }
 }

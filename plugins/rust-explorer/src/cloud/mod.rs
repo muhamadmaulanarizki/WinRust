@@ -22,10 +22,17 @@ fn dir_cache() -> &'static Mutex<HashMap<(String, String), (Instant, Vec<Row>)>>
     DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Clears the cached listing for a single cloud folder (used on explicit Refresh / F5).
+/// Clears cached listings for a single cloud folder (used on explicit Refresh / F5).
 pub(crate) fn invalidate_dir(remote: &str, subpath: &str) {
     if let Ok(mut g) = dir_cache().lock() {
         g.remove(&(remote.to_string(), subpath.to_string()));
+    }
+}
+
+/// Clears all cached listings for a remote (used when disconnecting an account).
+pub(super) fn invalidate_remote(remote: &str) {
+    if let Ok(mut g) = dir_cache().lock() {
+        g.retain(|(r, _), _| !r.eq_ignore_ascii_case(remote));
     }
 }
 
